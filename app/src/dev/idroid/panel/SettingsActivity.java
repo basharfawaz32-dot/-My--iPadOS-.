@@ -10,6 +10,7 @@ import android.os.Bundle;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
+import android.widget.CompoundButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -161,7 +162,25 @@ public final class SettingsActivity extends Activity {
 
     private void main() {
         title.setText(R.string.settings_title);
-        LinearLayout g = group(null);
+        LinearLayout g = group(getString(R.string.panel_options));
+        toggle(g, getString(R.string.panel_sound), PanelSettings.prefs(this).getBoolean(PanelSettings.SOUND, true),
+                (b, on) -> PanelSettings.prefs(this).edit().putBoolean(PanelSettings.SOUND, on).apply());
+        toggle(g, getString(R.string.panel_keep_on), PanelSettings.prefs(this).getBoolean(PanelSettings.KEEP_ON, true),
+                (b, on) -> PanelSettings.prefs(this).edit().putBoolean(PanelSettings.KEEP_ON, on).apply());
+        toggle(g, getString(R.string.panel_back_home), PanelSettings.prefs(this).getBoolean(PanelSettings.BACK_HOME, false),
+                (b, on) -> PanelSettings.prefs(this).edit().putBoolean(PanelSettings.BACK_HOME, on).apply());
+        g = group(null);
+        boolean cpu = PanelSettings.cpuOnly(this);
+        toggle(g, getString(cpu ? R.string.mode_cpu : R.string.mode_gpu), cpu, (b, on) -> {
+            try {
+                PanelSettings.cpuOnly(this, on);
+            } catch (IOException e) {
+                b.setChecked(!on);
+                android.widget.Toast.makeText(this, R.string.setting_failed, android.widget.Toast.LENGTH_LONG).show();
+            }
+        });
+        label(g, getString(R.string.mode_hint), 13, GREY).setPadding(dp(16), 0, dp(16), dp(12));
+        g = group(null);
         updateDetail = row(g, getString(R.string.settings_update), getString(R.string.settings_version, version()), v -> checkUpdate());
         if (checking) updateDetail.setText(R.string.update_checking);
         g = group(getString(R.string.settings_device));
@@ -305,8 +324,13 @@ public final class SettingsActivity extends Activity {
                 .setPositiveButton(android.R.string.ok, (dialog, which) -> {
                     final android.content.Context app = getApplicationContext();
                     new Thread(() -> {
-                        Kernel.switchTo(app, d);
+                        boolean switched = Kernel.switchTo(app, d);
                         runOnUiThread(() -> {
+                            if (!switched) {
+                                android.widget.Toast.makeText(this, R.string.power_off_failed,
+                                        android.widget.Toast.LENGTH_LONG).show();
+                                return;
+                            }
                             startActivity(new android.content.Intent(app, MainActivity.class)
                                     .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
                                             | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK));
@@ -558,6 +582,12 @@ public final class SettingsActivity extends Activity {
     /** A card of rows, with a heading above it if one is given. */
     private LinearLayout group(String heading) {
         return ui.card(body, heading);
+    }
+
+    /** A row of a card with a switch. The change listener receives the switch, so a failed write
+     * can put it back. */
+    private void toggle(LinearLayout group, String label, boolean on, CompoundButton.OnCheckedChangeListener change) {
+        ui.switchRow(group, label, null, on, change);
     }
 
     /** A row of a card: its label, a line under it if given (returned, to change), and a chevron. */

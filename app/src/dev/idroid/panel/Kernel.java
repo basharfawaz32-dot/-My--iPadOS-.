@@ -242,36 +242,37 @@ final class Kernel {
      * Makes the app another device: the one that runs is powered off and the choice is kept,
      * both under boot's lock, so a boot asked for meanwhile (an activity that came back while
      * the switch ran) waits and then starts the new device, never the old one again, and
-     * never takes the old one's last moments for the new one running.
+     * never takes the old one's last moments for the new one running. False, and the app stays
+     * this device, while the old one's panel link is still served after the wait.
      */
-    static synchronized void switchTo(Context c, Device d) {
+    static synchronized boolean switchTo(Context c, Device d) {
         if (process == null) panelPort = savedPort(c);
-        ExitReport.finish();
-        killAll();
-        stats = null;
-        process = null;
-        // The processes are ending, not ended: until the old system's panel link is gone a
-        // boot would take it for a running system of the new device and start nothing.
-        long deadline = android.os.SystemClock.uptimeMillis() + PANEL_GONE_MS;
-        while (panelAnswers() && android.os.SystemClock.uptimeMillis() < deadline)
-            android.os.SystemClock.sleep(50);
+        if (!shutdown()) return false;
         Device.select(c, d);
+        return true;
     }
 
-    /** Finish a requested restart even if its activity goes away while the guest stops. */
-    static synchronized void restartPhone(Context c) {
-        if (Device.current(c) != Device.PHONE || !hasFirmware(c)) return;
-        switchTo(c, Device.PHONE);
-        boot(c);
-    }
-
-    /** Powers the phone off: ends every guest process. */
-    static synchronized void shutdown() {
+    /**
+     * Powers the phone off: ends every guest process, and says whether the system's panel link
+     * has gone with them. The processes are ending, not ended: until the link is gone a boot
+     * would take it for a running system and start nothing.
+     */
+    static synchronized boolean shutdown() {
         ExitReport.finish();
         TorchLink.turnOff();
         killAll();
         stats = null;
         process = null;
+        long deadline = android.os.SystemClock.uptimeMillis() + PANEL_GONE_MS;
+        while (panelAnswers() && android.os.SystemClock.uptimeMillis() < deadline)
+            android.os.SystemClock.sleep(50);
+        return !panelAnswers();
+    }
+
+    /** Finish a requested restart even if its activity goes away while the guest stops. */
+    static synchronized void restartPhone(Context c) {
+        if (Device.current(c) != Device.PHONE || GuestPower.state(c) != GuestPower.ON || !hasFirmware(c)) return;
+        if (switchTo(c, Device.PHONE)) boot(c);
     }
 
     /**
