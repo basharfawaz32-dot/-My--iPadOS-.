@@ -15,13 +15,34 @@ final class PanelSettings {
         return c.getSharedPreferences("panel", Context.MODE_PRIVATE);
     }
 
-    // Also used by command-line boots of the app. One setting for both interfaces.
-    private static File cpuMarker(Context c) { return new File(Kernel.home(c), "no-gpu"); }
-    static boolean cpuOnly(Context c) { return cpuMarker(c).exists(); }
-    static void cpuOnly(Context c, boolean cpu) throws IOException {
-        File marker = cpuMarker(c);
-        if (cpu) marker.createNewFile();
-        else if (marker.exists() && !marker.delete()) throw new IOException("cannot remove " + marker);
+    private static String renderKey(File home) { return "render-mode-" + home.getName(); }
+    private static File cpuMarker(File home) { return new File(home, "no-gpu"); }
+
+    static synchronized RenderMode renderMode(Context c, File home) {
+        RenderMode saved = RenderMode.parse(prefs(c).getString(renderKey(home), null));
+        return RenderMode.effective(saved, cpuMarker(home).exists());
+    }
+
+    static synchronized void setRenderMode(Context c, File home, RenderMode mode) throws IOException {
+        // Keep the command-line override and the UI in agreement. Don't save a GPU choice
+        // until its existing no-gpu marker can actually be removed.
+        File marker = cpuMarker(home);
+        boolean previousMarker = marker.exists();
+        SharedPreferences prefs = prefs(c);
+        String key = renderKey(home), previous = prefs.getString(key, null);
+        boolean cpu = mode == RenderMode.CPU;
+        if (previousMarker != cpu) setCpuMarker(marker, cpu);
+        if (!prefs.edit().putString(key, mode.name()).commit()) {
+            // A failed commit can still have changed SharedPreferences' in-memory value.
+            prefs.edit().putString(key, previous).apply();
+            if (previousMarker != cpu) setCpuMarker(marker, previousMarker);
+            throw new IOException("cannot save renderer preference");
+        }
+    }
+
+    private static void setCpuMarker(File marker, boolean enabled) throws IOException {
+        if (enabled) marker.createNewFile();
+        else if (!marker.delete() && marker.exists()) throw new IOException("cannot remove " + marker);
     }
 
     private PanelSettings() { }

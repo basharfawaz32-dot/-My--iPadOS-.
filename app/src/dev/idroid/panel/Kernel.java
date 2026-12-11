@@ -32,6 +32,30 @@ final class Kernel {
     private static volatile int generation;  // one more for each boot, to tell a watcher its boot is gone
     private static final Object bootLock = new Object();  // a boot beginning and a watcher reporting do not cross
 
+    // Published together, only by a boot this Android process launched.
+    private static volatile Rendering rendering;
+
+    static final class Rendering {
+        final File home;
+        final Process guest;
+        final Gpu.Start start;
+        final boolean fellBack;
+
+        Rendering(File home, Process guest, Gpu.Start start, RenderMode requested) {
+            this.home = home;
+            this.guest = guest;
+            this.start = start;
+            this.fellBack = start.actual == RenderMode.CPU
+                    && (requested == RenderMode.SYSTEM || requested == RenderMode.TURNIP);
+        }
+    }
+
+    static Rendering activeRendering(File home) {
+        Rendering value = rendering;
+        return value != null && home.equals(value.home) && value.guest.isAlive()
+                && (value.start.host == null || value.start.host.isAlive()) ? value : null;
+    }
+
     enum State { NO_FIRMWARE, RUNNING, FAILED }
 
     private Kernel() { }
@@ -61,6 +85,7 @@ final class Kernel {
         BootStats boot = new BootStats(android.os.SystemClock.elapsedRealtime(), DisplayLink.frames());
         stats = boot;
         File home = home(c);
+        rendering = null;
         java.util.List<String> extra = lines(new File(home, "ikernel.args"));
         Integer override = overridePort(extra);
         int port = override != null ? override : freePorts();
@@ -100,9 +125,10 @@ final class Kernel {
             cmd.add("--touch-rotate");
             cmd.add("0");
         }
-        java.util.List<String> gpu = Gpu.start(c, home, display);
-        cmd.addAll(gpu);
-        if (device.ios() && gpu.isEmpty()) {
+        RenderMode requested = PanelSettings.renderMode(c, home);
+        Gpu.Start gpu = Gpu.start(c, home, requested, display);
+        cmd.addAll(gpu.args);
+        if (device.ios() && gpu.actual == RenderMode.CPU) {
             // Drawn on the CPU, going Home from an app can abort backboardd ("found !=
             // slist->end ()", push_surface, ogl-context.cpp, under
             // CA::OGL::AsynchronousNode::retain_surface), and SpringBoard starts again. It
@@ -136,6 +162,9 @@ final class Kernel {
             ExitReport.watch(c, process);
             panelPort = port;
             savePort(c, port);
+            // Custom GPU arguments can point at another host or recorded device.
+            if (!extra.contains("--gpu") && !extra.contains("--gpu-record") && !extra.contains("--panel-port"))
+                rendering = new Rendering(home, process, gpu, requested);
             Log.i(TAG, "booted: " + ikernel);
             return State.RUNNING;
         } catch (IOException e) {
@@ -263,6 +292,7 @@ final class Kernel {
         killAll();
         stats = null;
         process = null;
+        rendering = null;
         long deadline = android.os.SystemClock.uptimeMillis() + PANEL_GONE_MS;
         while (panelAnswers() && android.os.SystemClock.uptimeMillis() < deadline)
             android.os.SystemClock.sleep(50);

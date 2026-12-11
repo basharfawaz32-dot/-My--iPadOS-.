@@ -18,6 +18,7 @@ import android.widget.TextView;
 import android.window.OnBackInvokedDispatcher;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 
@@ -41,7 +42,18 @@ public final class SettingsActivity extends Activity {
     private TextView back, title;
     private LinearLayout body;
     private ScrollView scroll;
-    private TextView updateDetail, logsDetail;
+    private TextView updateDetail, logsDetail, renderStatus;
+    private File renderHome;
+    private final Runnable refreshRenderer = new Runnable() {
+        @Override public void run() {
+            if (page == Page.MAIN && renderStatus != null) {
+                if (!Kernel.home(SettingsActivity.this).equals(renderHome)) go(Page.MAIN);
+                else updateRendererStatus();
+            }
+            scroll.postDelayed(this, 1000);
+        }
+    };
+
     private final BootDiagnostics diagnostics = new BootDiagnostics();
     private AlertDialog crashes;
 
@@ -115,6 +127,18 @@ public final class SettingsActivity extends Activity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        refreshRenderer.run();
+    }
+
+    @Override
+    protected void onPause() {
+        scroll.removeCallbacks(refreshRenderer);
+        super.onPause();
+    }
+
+    @Override
     protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
         out.putString("page", page.name());
@@ -149,7 +173,7 @@ public final class SettingsActivity extends Activity {
 
     private void render() {
         body.removeAllViews();
-        updateDetail = logsDetail = null;
+        updateDetail = logsDetail = renderStatus = null;
         switch (page) {
             case MAIN: main(); break;
             case ABOUT: about(); break;
@@ -170,16 +194,15 @@ public final class SettingsActivity extends Activity {
         toggle(g, getString(R.string.panel_back_home), PanelSettings.prefs(this).getBoolean(PanelSettings.BACK_HOME, false),
                 (b, on) -> PanelSettings.prefs(this).edit().putBoolean(PanelSettings.BACK_HOME, on).apply());
         g = group(null);
-        boolean cpu = PanelSettings.cpuOnly(this);
-        toggle(g, getString(cpu ? R.string.mode_cpu : R.string.mode_gpu), cpu, (b, on) -> {
-            try {
-                PanelSettings.cpuOnly(this, on);
-            } catch (IOException e) {
-                b.setChecked(!on);
-                android.widget.Toast.makeText(this, R.string.setting_failed, android.widget.Toast.LENGTH_LONG).show();
-            }
-        });
-        label(g, getString(R.string.mode_hint), 13, GREY).setPadding(dp(16), 0, dp(16), dp(12));
+        renderHome = Kernel.home(this);
+        RenderMode selected = PanelSettings.renderMode(this, renderHome);
+        row(g, getString(R.string.render_mode), getString(R.string.render_next, getString(renderName(selected))),
+                v -> chooseRenderer());
+        renderStatus = label(g, "", 13, GREY);
+        renderStatus.setPadding(dp(16), 0, dp(16), dp(6));
+        updateRendererStatus();
+        label(g, getString(Device.current(this).ios() ? R.string.mode_hint : R.string.render_switch_hint),
+                13, GREY).setPadding(dp(16), 0, dp(16), dp(12));
         g = group(null);
         updateDetail = row(g, getString(R.string.settings_update), getString(R.string.settings_version, version()), v -> checkUpdate());
         if (checking) updateDetail.setText(R.string.update_checking);
@@ -295,6 +318,57 @@ public final class SettingsActivity extends Activity {
         g = group(null);
         row(g, getString(R.string.settings_about), null, v -> go(Page.ABOUT));
         row(g, getString(R.string.settings_licenses), null, v -> go(Page.LICENSES));
+    }
+
+    private static int renderName(RenderMode mode) {
+        switch (mode) {
+            case SYSTEM: return R.string.render_system;
+            case TURNIP: return R.string.render_turnip;
+            case CPU: return R.string.render_cpu;
+            default: return R.string.render_unset;
+        }
+    }
+
+    private void updateRendererStatus() {
+        Kernel.Rendering current = Kernel.activeRendering(renderHome);
+        String active = current == null ? getString(R.string.render_unknown)
+                : getString(current.fellBack ? R.string.render_cpu_fallback : renderName(current.start.actual));
+        String text = getString(R.string.render_current, active);
+        if (!TextUtils.equals(renderStatus.getText(), text)) renderStatus.setText(text);
+    }
+
+    private void chooseRenderer() {
+        File home = Kernel.home(this);
+        if (!home.equals(renderHome)) {
+            go(Page.MAIN);
+            return;
+        }
+        RenderMode selected = PanelSettings.renderMode(this, home);
+        RenderMode[] modes = {RenderMode.SYSTEM, RenderMode.TURNIP, RenderMode.CPU};
+        String[] names = new String[modes.length];
+        int checked = -1;
+        for (int i = 0; i < modes.length; i++) {
+            names[i] = getString(renderName(modes[i]));
+            if (modes[i] == selected) checked = i;
+        }
+        new android.app.AlertDialog.Builder(this)
+                .setTitle(R.string.render_mode)
+                .setSingleChoiceItems(names, checked, (dialog, which) -> {
+                    dialog.dismiss();
+                    if (!home.equals(Kernel.home(this))) {
+                        go(Page.MAIN);
+                        return;
+                    }
+                    try {
+                        PanelSettings.setRenderMode(this, home, modes[which]);
+                        go(Page.MAIN);
+                    } catch (IOException e) {
+                        android.widget.Toast.makeText(this, R.string.setting_failed,
+                                android.widget.Toast.LENGTH_LONG).show();
+                    }
+                })
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
     }
 
     private void chooseTurnipMode(Gpu.TurnipMode current) {

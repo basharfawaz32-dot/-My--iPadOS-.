@@ -60,6 +60,20 @@ final class Gpu {
     /** Beside the root: the driver the last host that took a device had, "turnip" or "system". */
     private static final String DRIVER = "gpu-driver";
 
+    static final class Start {
+        final List<String> args;
+        final RenderMode actual;
+        final Process host;
+
+        Start(List<String> args, RenderMode actual, Process host) {
+            this.args = args;
+            this.actual = actual;
+            this.host = host;
+        }
+    }
+
+    private static final Start SOFTWARE = new Start(Collections.emptyList(), RenderMode.CPU, null);
+
     enum TurnipMode {
         SAFE(R.string.settings_turnip_safe, "TU_DEBUG=noubwc"),
         UBWC_HINT(R.string.settings_turnip_ubwc_hint, "TU_DEBUG=", "FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1"),
@@ -87,21 +101,26 @@ final class Gpu {
     }
 
     /**
-     * Starts the host and returns ikernel's options for a boot that draws with it; none
-     * where there is no host to start (a package built without it, a file `no-gpu` beside
-     * the root, a GPU the library does not take): iOS then draws on the CPU. The driver the
-     * last boot's host had is tried first, then the other, where the package carries Turnip.
-     * A watch's system asks less of a GPU than a phone's: where no driver's device is over
-     * metal2vulkan's floor, its host is tried once more under the small floor (floor.rs,
-     * `small`: ARM's Mali-G78 is over that one), and then draws for the apps alone, the window
-     * server compositing on the CPU (`--gpu-not backboardd`; the translator refuses the
-     * two-plane blends it composites with).
+     * Starts the host for the mode the next boot asked for and returns ikernel's options for a
+     * boot that draws with it; none where there is no host to start (a package built without
+     * it, CPU rendering asked for, a GPU the library does not take): iOS then draws on the CPU.
+     * The mode not chosen is the probe: the driver the last boot's host had, then the other,
+     * where the package carries Turnip. A watch's system asks less of a GPU than a phone's:
+     * where no driver's device is over metal2vulkan's floor, its host is tried once more under
+     * the small floor (floor.rs, `small`: ARM's Mali-G78 is over that one), and then draws for
+     * the apps alone, the window server compositing on the CPU (`--gpu-not backboardd`; the
+     * translator refuses the two-plane blends it composites with).
      */
-    static List<String> start(Context c, File home, PhoneDisplay display) {
-        if (!supportsHost()) return Collections.emptyList();
+    static Start start(Context c, File home, RenderMode mode, PhoneDisplay display) {
+        if (!supportsHost()) return SOFTWARE;
         String libs = c.getApplicationInfo().nativeLibraryDir;
         File host = new File(libs, HOST);
-        if (!host.exists() || new File(home, "no-gpu").exists()) return Collections.emptyList();
+        if (!host.isFile() || mode == RenderMode.CPU) return SOFTWARE;
+        List<RenderMode> order = drivers(c, home, mode);
+        if (order.isEmpty()) {
+            Log.w(TAG, "the APK has no bundled Turnip: drawing on the CPU");
+            return SOFTWARE;
+        }
         File dir = new File(home, "gpu"), log = new File(home, "gpu-host.log");
         new File(dir, "tmp").mkdirs();
         try {
@@ -111,14 +130,14 @@ final class Gpu {
             if (!installBundle(c, bundleAsset, bundleDst)) {
                 boolean hasMacBundle = device == Device.MAC
                         && new File(bundleDst, "Contents/MacOS/reims-graphics").exists();
-                if (!hasMacBundle) return Collections.emptyList();
+                if (!hasMacBundle) return SOFTWARE;
             }
-            List<Boolean> order = drivers(c, home);
             log.delete();
             boolean watch = device == Device.WATCH;
             boolean stuck = false;
             for (int pass = 0; pass < (watch ? 2 : 1) && !stuck; pass++)
-            for (boolean turnip : order) {
+            for (RenderMode attempt : order) {
+                boolean turnip = attempt == RenderMode.TURNIP;
                 boolean small = pass == 1;
                 // The frames go to this app's window through the relay the package carries for a
                 // host of another user (the development boot's): for this one it only connects.
@@ -147,13 +166,13 @@ final class Gpu {
                 long from = log.length();
                 Process p = launch(cmd, dir, log, small);
                 // It listens once it has its device: a moment where there is one.
-                if (listens(p, log, from, SOCKET)) {
+                if (listens(p, log, from, SOCKET) && matchesLoader(attempt, log, from)) {
                     Log.i(TAG, "the GPU's host is up (" + (turnip ? "Turnip" : "the device's driver")
                             + (small ? ", for the apps alone" : "") + ")");
                     remember(c, home, turnip);
                     List<String> o = options(c, home);
                     if (small) Collections.addAll(o, "--gpu-not", "backboardd");
-                    return o;
+                    return new Start(o, attempt, p);
                 }
                 boolean ended = end(p);
                 Log.w(TAG, "the GPU's host did not start with " + (turnip ? "Turnip" : "the device's driver"));
@@ -164,7 +183,7 @@ final class Gpu {
         } catch (IOException | InterruptedException e) {
             Log.w(TAG, "no GPU's host: drawing on the CPU", e);
         }
-        return Collections.emptyList();
+        return SOFTWARE;
     }
 
     /** APPS: for the apps alone, the window server compositing on the CPU (the second pass of `start`). */
@@ -188,14 +207,15 @@ final class Gpu {
             boolean watch = Device.current(c) == Device.WATCH;
             boolean stuck = false;
             for (int pass = 0; pass < (watch ? 2 : 1) && !stuck; pass++)
-            for (boolean turnip : drivers(c, null)) {
+            for (RenderMode attempt : drivers(c, null, RenderMode.AUTO)) {
+                boolean turnip = attempt == RenderMode.TURNIP;
                 List<String> cmd = new ArrayList<>();
                 cmd.add(host.getPath());
                 cmd.addAll(driver(c, turnip));
                 Collections.addAll(cmd, "-v", SOCKET + "-probe");
                 long from = log.length();
                 Process p = launch(cmd, dir, log, pass == 1);
-                boolean up = listens(p, log, from, SOCKET + "-probe");
+                boolean up = listens(p, log, from, SOCKET + "-probe") && matchesLoader(attempt, log, from);
                 boolean ended = end(p);
                 if (up) {
                     remember(c, home, turnip);
@@ -211,19 +231,16 @@ final class Gpu {
     }
 
     /**
-     * The drivers to try, in order: false for the device's own, true for Turnip. Turnip only
-     * where the package carries it; first if it worked last or macOS lost the system GPU early, with
+     * Automatic probing only: Turnip is tried where the package carries it, first if it
+     * worked last or macOS lost the system GPU early, with
      * this package and this system (`home`'s record, stamped: an update of either can change
      * which driver takes the device, the device's own first again then; none given: the device's
      * own first).
      */
-    private static List<Boolean> drivers(Context c, File home) {
+    private static List<RenderMode> drivers(Context c, File home, RenderMode mode) {
         boolean carried = carriesTurnip(c);
         boolean preferTurnip = carried && home != null && preferTurnip(home, stamp(c), Device.current(c));
-        List<Boolean> order = new ArrayList<>();
-        order.add(preferTurnip);
-        if (carried) order.add(!preferTurnip);
-        return order;
+        return mode.driverOrder(carried, preferTurnip);
     }
 
     static boolean preferTurnip(File home, String stamp, Device device) {
@@ -365,6 +382,12 @@ final class Gpu {
         }
         return outcome.name() + "\n" + (detail.length() == 0
                 ? c.getString(R.string.gpu_detail_missing) : detail.toString());
+    }
+
+    /** The shim can load system Vulkan when loading the requested custom driver fails. */
+    private static boolean matchesLoader(RenderMode mode, File log, long from) {
+        return mode.matchesLoader(says(log, from, "libidroid_vulkan: the driver "),
+                says(log, from, "libidroid_vulkan: no driver "));
     }
 
     /** What scripts/boot-gpu.sh gives ikernel, and why, is said there. */
