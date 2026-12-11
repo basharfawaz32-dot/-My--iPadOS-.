@@ -994,7 +994,16 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         applyRate(effectiveHz(saver));
     }
 
-    /** Asks for `hz`: the layer's rate at once, the window's mode on the main thread. */
+    /**
+     * Asks for `hz`: the layer's rate at once, the window's mode on the main thread.
+     *
+     * The rate alone where that can say it: a mode ID outranks the rate in the window's vote
+     * (RefreshRatePolicy.updateFrameRateVote), so with one set the rate was never read. The
+     * rate still keeps the size, because DisplayModeDirector takes the mode of the default
+     * display's size at that rate (findDefaultModeByRefreshRateLocked). A screen of one size
+     * gets the rate. A screen of many sizes gets the mode, because a rate alone cannot say
+     * which size the window is in.
+     */
     private void applyRate(int hz) {
         if (hz <= 0) return;
         DisplayLink.frameRate(this, hz);
@@ -1002,10 +1011,15 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             Display display = getDisplay();
             if (display == null || !(getContext() instanceof Activity)) return;
             Display.Mode now = display.getMode(), best = null;
+            boolean oneSize = true;
             for (Display.Mode m : display.getSupportedModes()) {
-                if (m.getPhysicalWidth() != now.getPhysicalWidth() || m.getPhysicalHeight() != now.getPhysicalHeight())
+                if (m.getPhysicalWidth() != now.getPhysicalWidth()
+                        || m.getPhysicalHeight() != now.getPhysicalHeight()) {
+                    oneSize = false;
                     continue;
-                boolean enough = m.getRefreshRate() > hz - 1, bestEnough = best != null && best.getRefreshRate() > hz - 1;
+                }
+                boolean enough = m.getRefreshRate() > hz - 1;
+                boolean bestEnough = best != null && best.getRefreshRate() > hz - 1;
                 if (best == null || (enough && !bestEnough)
                         || (enough == bestEnough && (enough ? m.getRefreshRate() < best.getRefreshRate()
                                                             : m.getRefreshRate() > best.getRefreshRate())))
@@ -1014,8 +1028,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (best == null) return;
             Window window = ((Activity) getContext()).getWindow();
             WindowManager.LayoutParams attrs = window.getAttributes();
-            if (attrs.preferredDisplayModeId == best.getModeId()) return;
-            attrs.preferredDisplayModeId = best.getModeId();
+            int modeId = oneSize ? 0 : best.getModeId();
+            float rate = oneSize ? best.getRefreshRate() : 0;
+            if (attrs.preferredDisplayModeId == modeId && attrs.preferredRefreshRate == rate) return;
+            attrs.preferredDisplayModeId = modeId;
+            attrs.preferredRefreshRate = rate;
             window.setAttributes(attrs);
         });
     }
