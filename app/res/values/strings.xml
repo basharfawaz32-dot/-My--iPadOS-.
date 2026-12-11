@@ -239,6 +239,7 @@
     <string name="panel_sound">Play iOS audio</string>
     <string name="panel_keep_on">Keep the screen on</string>
     <string name="panel_back_home">Android Back goes to the iOS Home Screen</string>
+    <string name="panel_show_button">Show floating navigation button</string>
 
     <string name="diag_title">Boot and display diagnostics</string>
     <string name="diag_none">No local boot recorded in this app session.</string>

@@ -27,6 +27,10 @@ final class QuickButton extends ImageButton {
     private int insetLeft, insetTop, insetRight, insetBottom;
     private boolean dragging, dockRight;
 
+    private final SharedPreferences.OnSharedPreferenceChangeListener visibilityListener = (prefs, key) -> {
+        if (PanelSettings.SHOW_BUTTON.equals(key)) place();
+    };
+
     QuickButton(FrameLayout panel, OnClickListener click) {
         super(panel.getContext());
         this.panel = panel;
@@ -50,8 +54,15 @@ final class QuickButton extends ImageButton {
         window.setAnimationStyle(0);
         if (android.os.Build.VERSION.SDK_INT >= 29) window.setIsLaidOutInScreen(true);
         panel.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
-            @Override public void onViewAttachedToWindow(View v) { panel.post(QuickButton.this::place); }
-            @Override public void onViewDetachedFromWindow(View v) { dragging = false; window.dismiss(); }
+            @Override public void onViewAttachedToWindow(View v) {
+                prefs.registerOnSharedPreferenceChangeListener(visibilityListener);
+                panel.post(QuickButton.this::place);
+            }
+            @Override public void onViewDetachedFromWindow(View v) {
+                prefs.unregisterOnSharedPreferenceChangeListener(visibilityListener);
+                dragging = false;
+                window.dismiss();
+            }
         });
         panel.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob) -> place());
         panel.setOnApplyWindowInsetsListener((v, insets) -> {
@@ -80,6 +91,11 @@ final class QuickButton extends ImageButton {
 
     private void place() {
         if (!panel.isAttachedToWindow() || panel.getWidth() == 0 || panel.getHeight() == 0) return;
+        if (!PanelSettings.prefs(getContext()).getBoolean(PanelSettings.SHOW_BUTTON, true)) {
+            dragging = false;
+            window.dismiss();
+            return;
+        }
         int w = panel.getWidth(), h = panel.getHeight();
         posX = dragging ? clamp(dragX, minX(), maxX(w)) : dockRight ? maxX(w) : minX();
         posY = clamp(dragging ? dragY : minY() + heightFraction * (maxY(h) - minY()), minY(), maxY(h));

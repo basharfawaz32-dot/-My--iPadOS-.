@@ -236,6 +236,7 @@
     <string name="panel_sound">播放 iOS 声音</string>
     <string name="panel_keep_on">保持屏幕常亮</string>
     <string name="panel_back_home">Android 返回键直接回到 iOS 主屏幕</string>
+    <string name="panel_show_button">显示悬浮导航按钮</string>
 
     <string name="diag_title">启动与显示诊断</string>
     <string name="diag_none">本次应用运行期间没有本地启动记录。</string>

@@ -11,6 +11,8 @@ import java.io.IOException;
 final class PanelSettings {
     static final String SOUND = "sound", KEEP_ON = "keep-on", BACK_HOME = "back-home";
 
+    static final String SHOW_BUTTON = "show-floating-navigation";
+
     static SharedPreferences prefs(Context c) {
         return c.getSharedPreferences("panel", Context.MODE_PRIVATE);
     }

@@ -191,6 +191,8 @@ public final class SettingsActivity extends Activity {
                 (b, on) -> PanelSettings.prefs(this).edit().putBoolean(PanelSettings.SOUND, on).apply());
         toggle(g, getString(R.string.panel_keep_on), PanelSettings.prefs(this).getBoolean(PanelSettings.KEEP_ON, true),
                 (b, on) -> PanelSettings.prefs(this).edit().putBoolean(PanelSettings.KEEP_ON, on).apply());
+        toggle(g, getString(R.string.panel_show_button), PanelSettings.prefs(this).getBoolean(PanelSettings.SHOW_BUTTON, true),
+                (b, on) -> PanelSettings.prefs(this).edit().putBoolean(PanelSettings.SHOW_BUTTON, on).apply());
         toggle(g, getString(R.string.panel_back_home), PanelSettings.prefs(this).getBoolean(PanelSettings.BACK_HOME, false),
                 (b, on) -> PanelSettings.prefs(this).edit().putBoolean(PanelSettings.BACK_HOME, on).apply());
         g = group(null);
