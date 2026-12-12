@@ -474,6 +474,12 @@ struct Client {
   uint64_t lat_count = 0, lat_sum_ms = 0, lat_max_ms = 0, lat_run_ns = 0, lat_first_ns = 0;
   std::map<uint64_t, std::pair<uint64_t, uint64_t>> calls_noted;  // op << 32 | selector -> count, microseconds
   std::map<uint32_t, uint64_t> submits_noted;  // -v: a Submit's message type -> count
+  // TEMP: compute pipeline creates in the window, by function name and by the message minus its
+  // ids, to tell a loop of equal creates from many different ones.
+  std::map<std::string, uint64_t> pipe_names;
+  std::map<uint64_t, uint64_t> pipe_hashes;
+  std::map<uint64_t, uint64_t> pipe_seen;  // TEMP: messages seen in the client so far
+  uint64_t pipe_before = 0;                // TEMP: creates whose message the client saw before
   uint64_t refusal_cache_hits = 0;             // -v: cached pipeline refusals answered without posting
   std::chrono::steady_clock::time_point calls_since;
   // And what was in the command buffers it posted meanwhile: encoders by kind, draws, bytes.
@@ -1428,6 +1434,12 @@ class Host {
   // fills every second, with the screen still or at its full rate.
   void note_call(Client& c, uint32_t op, uint32_t selector, uint64_t micros) {
     const auto now = std::chrono::steady_clock::now();
+    // TEMP: the library's counts and rt's pipeline metrics every 10 s.
+    static std::atomic<int64_t> counts_at{-1000000};
+    const int64_t secs =
+        std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count();
+    int64_t was = counts_at.load();
+    if (secs - was >= 10 && counts_at.compare_exchange_strong(was, secs)) rvg_write_counts();
     if (c.calls_noted.empty()) c.calls_since = now;
     auto& one = c.calls_noted[(uint64_t{op} << 32) | selector];
     one.first++;
@@ -1450,6 +1462,24 @@ class Host {
     if (!c.submits_noted.empty()) all += "; submits by type";
     for (const auto& [type, n] : c.submits_noted) all += " " + std::to_string(type) + ":" + std::to_string(n);
     c.submits_noted.clear();
+    // TEMP: the compute creates of the window by name, and how many repeated a message.
+    if (!c.pipe_names.empty()) {
+      std::vector<std::pair<uint64_t, std::string>> top;
+      for (const auto& [name, n] : c.pipe_names) top.push_back({n, name});
+      std::sort(top.begin(), top.end(), std::greater<>());
+      all += "; creates";
+      for (size_t i = 0; i < top.size() && i < 8; i++)
+        all += " " + top[i].second + ":" + std::to_string(top[i].first);
+      uint64_t creates = 0, repeats = 0;
+      for (const auto& [hash, n] : c.pipe_hashes) {
+        creates += n;
+        if (n > 1) repeats += n - 1;
+      }
+      all += "; distinct " + std::to_string(c.pipe_hashes.size()) + " of " + std::to_string(creates) +
+             ", repeats " + std::to_string(repeats) + ", seen before " + std::to_string(c.pipe_before);
+      c.pipe_names.clear();
+      c.pipe_hashes.clear();
+    }
     if (c.refusal_cache_hits) {
       all += "; refusal cache hits " + std::to_string(c.refusal_cache_hits);
       c.refusal_cache_hits = 0;
@@ -1779,6 +1809,25 @@ class Host {
           // For the client's `calls:` line: which messages still come one a call.
           std::lock_guard<std::mutex> hold(lock_);
           c.submits_noted[type]++;
+          // TEMP: what a compute create is, by name, and whether its message repeats.
+          if (type == RGFX_CMD_COMPUTE_PIPELINE_CREATE && size >= sizeof(RgfxComputePipelineCreate)) {
+            RgfxComputePipelineCreate m;
+            memcpy(&m, struct_in, sizeof m);
+            std::string name;
+            if (m.name_offset <= size && m.name_len <= size - m.name_offset)
+              name.assign(reinterpret_cast<const char*>(struct_in) + m.name_offset, m.name_len);
+            if (name.empty()) name = "(unnamed)";
+            if (name.size() > 40) name.resize(40);
+            c.pipe_names[name]++;
+            uint64_t hash = 1469598103934665603ull;
+            const uint8_t* p = struct_in;
+            for (uint32_t i = 0; i < size; i++) {
+              if (i >= 8 && i < 24) continue;  // seqno, obj_id
+              hash = (hash ^ p[i]) * 1099511628211ull;
+            }
+            c.pipe_hashes[hash]++;
+            if (c.pipe_seen[hash]++ != 0) c.pipe_before++;
+          }
         }
         std::vector<uint8_t> reply;
         uint64_t seqno = 0;
