@@ -91,11 +91,13 @@ if command -v go >/dev/null; then
   # The licenses of what it links, Go's and the modules' (the module cache writes a capital
   # as "!" and the small letter), for the settings' license page (SettingsActivity).
   MODS="$(go env GOMODCACHE)"
+  GO_ROOT="$(go env GOROOT)"
   mkdir -p "$O/assets"
   {
     echo "== Go $(go env GOVERSION)"
     go_lic=""
-    for cand in "$(go env GOROOT)/LICENSE" /usr/share/licenses/golang/LICENSE /usr/share/doc/golang/copyright; do
+    # Homebrew places the Go license beside libexec, its GOROOT.
+    for cand in "$GO_ROOT/LICENSE" "$GO_ROOT/../LICENSE" /usr/share/licenses/golang/LICENSE /usr/share/doc/golang/copyright; do
       if [ -f "$cand" ]; then go_lic="$cand"; break; fi
     done
     if [ -n "$go_lic" ]; then cat "$go_lic"; else echo "(Go BSD-3-Clause license: https://go.dev/LICENSE)"; fi
