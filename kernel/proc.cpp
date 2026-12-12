@@ -90,6 +90,7 @@ struct Proc {
   bool sandboxed;                 // a sandbox profile was applied to it (inherited); see set_sandboxed
   uint32_t child_exited;          // nonzero when a child exited (for lock-free SIGCHLD autoreap)
   char container[512];            // sandbox data container path, if containerized
+  char pending_container[512];    // issued to this pid, not inherited on fork or spawn
 };
 
 struct Table {
@@ -1021,6 +1022,21 @@ void set_container(int32_t pid, const char* path) {
   if (!p) return;
   if (path && path[0]) snprintf(p->container, sizeof p->container, "%s", path);
   else p->container[0] = 0;
+}
+
+void issue_container(int32_t pid, const char* path) {
+  if (pid <= 0 || path[0] != '/' || strlen(path) >= sizeof(Proc::pending_container)) return;
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (p) snprintf(p->pending_container, sizeof p->pending_container, "%s", path);
+}
+
+void consume_container(const char* path) {
+  shm::Hold h(g->lock);
+  Proc& p = self();
+  if (!p.pending_container[0] || strcmp(path, p.pending_container)) return;
+  snprintf(p.container, sizeof p.container, "%s", p.pending_container);
+  p.pending_container[0] = 0;
 }
 
 bool container_of_pid(int32_t pid, char* out, size_t cap) {
