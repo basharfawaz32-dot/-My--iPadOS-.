@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <mutex>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -877,8 +878,89 @@ bool ipv4_route() {
   return ok;
 }
 
+// An NECP descriptor's clients, as XNU's necp_fd_data keeps them. The descriptor is
+// readable while one of them has a result its process has not read: Network.framework's
+// path monitors wait for that, then read what changed with COPY_UPDATED_RESULT. A
+// descriptor is an eventfd, signalled while that holds. The state is the process's own, as
+// its descriptors are; fork copies it.
+struct NecpClient {
+  int fd;
+  uint8_t id[16];
+  bool read;  // the process has read its result
+  bool up;    // the route its last result reported
+};
+struct NecpFlow {
+  int fd;
+  uint8_t id[16], client[16];
+};
+std::mutex g_necp_lock;
+std::vector<NecpClient> g_necp_clients;
+std::vector<NecpFlow> g_necp_flows;
+std::vector<int> g_necp_signalled;  // descriptors whose eventfd holds a count
+
+NecpClient* necp_client(int fd, const uint8_t* id) {
+  for (auto& c : g_necp_clients)
+    if (c.fd == fd && !memcmp(c.id, id, 16)) return &c;
+  for (auto& f : g_necp_flows)
+    if (f.fd == fd && !memcmp(f.id, id, 16)) return necp_client(fd, f.client);
+  return nullptr;
+}
+
+// Makes the eventfd readable exactly while the descriptor has an unread client.
+void necp_sync(int fd) {
+  bool unread = std::any_of(g_necp_clients.begin(), g_necp_clients.end(),
+                            [fd](const NecpClient& c) { return c.fd == fd && !c.read; });
+  auto at = std::find(g_necp_signalled.begin(), g_necp_signalled.end(), fd);
+  bool signalled = at != g_necp_signalled.end();
+  if (unread == signalled) return;
+  uint64_t count = 1;
+  if (unread) {
+    if (write(fd, &count, sizeof count) == sizeof count) g_necp_signalled.push_back(fd);
+  } else {
+    (void)!read(fd, &count, sizeof count);
+    g_necp_signalled.erase(at);
+  }
+}
+
+// A new descriptor at a number an earlier one had starts with no clients.
+Sys necp_open() {
+  int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+  if (fd < 0) return host(fd);
+  std::lock_guard<std::mutex> lock(g_necp_lock);
+  std::erase_if(g_necp_clients, [fd](const NecpClient& c) { return c.fd == fd; });
+  std::erase_if(g_necp_flows, [fd](const NecpFlow& f) { return f.fd == fd; });
+  std::erase(g_necp_signalled, fd);
+  return Sys::ok(static_cast<uint64_t>(fd));
+}
+
+// A client's result in XNU's order (necp_update_client_result): its flags, its id, the
+// policy result, then, with a route, the interface it routes through, the effective MTU and
+// that interface again, as its generation and index. TLVs have a one-byte type and a 32-bit length.
+size_t necp_result(const uint8_t* id, bool up, uint8_t* out) {
+  size_t n = 0;
+  auto put = [&](uint8_t type, const void* value, uint32_t length) {
+    out[n] = type;
+    memcpy(out + n + 1, &length, 4);
+    memcpy(out + n + 5, value, length);
+    n += 5 + length;
+  };
+  auto put32 = [&](uint8_t type, uint32_t value) { put(type, &value, 4); };
+  put32(7, up ? 0x24u : 0u);  // FLAGS: HAS_IPV4 | SATISFIED
+  put(1, id, 16);             // CLIENT_ID
+  put32(2, 1);                // POLICY_RESULT: pass
+  if (up) {
+    put32(5, kInterfaceIndex);  // INTERFACE_INDEX
+    put32(10, 1500);            // EFFECTIVE_MTU
+    const uint32_t iface[2] = {1, kInterfaceIndex};  // INTERFACE: generation, index
+    put(8, iface, sizeof iface);
+  }
+  return n;
+}
+constexpr size_t kNecpResultMax = 3 * 5 + 16 + 4 + 4 + 3 * 5 + 4 + 4 + 8;
+
 Sys necp_action(const uint64_t* a) {
-  if (fcntl(static_cast<int>(a[0]), F_GETFD) < 0) return Sys::fail(d::EBADF_);
+  const int fd = static_cast<int>(a[0]);
+  if (fcntl(fd, F_GETFD) < 0) return Sys::fail(d::EBADF_);
   auto* id = gp<uint8_t>(a[2]);
   auto* buf = gp<uint8_t>(a[4]);
   size_t size = a[5];
@@ -900,31 +982,75 @@ Sys necp_action(const uint64_t* a) {
     memcpy(buf, &iface, sizeof iface);
     return Sys::ok();
   }
-  if (a[3] != 16) return Sys::fail(d::EINVAL_);
-  switch (a[1]) {
-    case 1:  // ADD
-      if (!fill_random(id, 16)) return Sys::fail(d::EIO_);
-      id[9] &= ~1;
-      return Sys::ok();
-    case 2: case 18: return Sys::ok();
-    case 4: case 16: case 26: {
-      static constexpr uint8_t empty[16]{};
-      if (!memcmp(id, empty, 16)) return Sys::fail(d::ENOENT_);
-      // NECP results use packed TLVs with a one-byte type and a native 32-bit length.
-      struct __attribute__((packed)) Field { uint8_t type; uint32_t length, value; };
-      bool up = ipv4_route();
-      Field result[] = {{7, 4, up ? 0x24u : 0u}, {2, 4, 1}, {5, 4, kInterfaceIndex}, {10, 4, 1500}};
-      if (size < sizeof result) return Sys::fail(d::ERANGE_);
-      memcpy(buf, result, sizeof result);
-      return Sys::ok(sizeof result);
+  const uint64_t action = a[1];
+  const bool copy = action == 4 || action == 16 || action == 26;
+  static constexpr uint8_t wildcard[16]{};
+  // A copy without an id is the wildcard; one with an id of another length is ERANGE.
+  if (copy && a[2] && a[3] != 16) return Sys::fail(d::ERANGE_);
+  if (!copy && a[3] != 16) return Sys::fail(d::EINVAL_);
+  const uint8_t* want = a[2] ? id : wildcard;
+
+  // The route is asked again at each action: a change makes every client unread.
+  const bool up = ipv4_route();
+  std::lock_guard<std::mutex> lock(g_necp_lock);
+  for (auto& c : g_necp_clients)
+    if (c.fd == fd && c.up != up) c.up = up, c.read = false;
+
+  Sys result = Sys::ok();
+  switch (action) {
+    case 1: {  // ADD: its first result is unread
+      if (!size) return Sys::fail(d::EINVAL_);
+      NecpClient c{fd, {}, false, up};
+      if (!fill_random(c.id, 16)) return Sys::fail(d::EIO_);
+      c.id[9] &= ~1;  // a client's id, not a flow's
+      memcpy(id, c.id, 16);
+      g_necp_clients.push_back(c);
+      break;
     }
-    case 17:  // ADD_FLOW
+    case 2:  // REMOVE
+      std::erase_if(g_necp_flows, [&](const NecpFlow& f) { return f.fd == fd && !memcmp(f.client, id, 16); });
+      std::erase_if(g_necp_clients, [&](const NecpClient& c) { return c.fd == fd && !memcmp(c.id, id, 16); });
+      break;
+    case 18:  // REMOVE_FLOW
+      std::erase_if(g_necp_flows, [&](const NecpFlow& f) { return f.fd == fd && !memcmp(f.id, id, 16); });
+      break;
+    case 4: case 16: case 26: {  // COPY_RESULT, COPY_UPDATED_RESULT(_FINAL)
+      if (!size || !a[4]) return Sys::fail(d::EINVAL_);
+      NecpClient* c = nullptr;
+      if (!memcmp(want, wildcard, 16)) {
+        for (auto& x : g_necp_clients)
+          if (x.fd == fd && !x.read) { c = &x; break; }
+      } else {
+        c = necp_client(fd, want);
+      }
+      if (!c) return Sys::fail(d::ENOENT_);
+      if (action != 4 && c->read) return Sys::ok();  // nothing new
+      uint8_t out[kNecpResultMax];
+      size_t n = necp_result(c->id, up, out);
+      if (size < n) {
+        if (action == 26) c->read = true;
+        necp_sync(fd);
+        return Sys::fail(d::EINVAL_);
+      }
+      memcpy(buf, out, n);
+      c->read = true;
+      result = Sys::ok(n);
+      break;
+    }
+    case 17: {  // ADD_FLOW
       if (size < 36) return Sys::fail(d::EINVAL_);
       if (!fill_random(buf + 16, 16)) return Sys::fail(d::EIO_);
-      buf[25] |= 1;
-      return Sys::ok();
+      buf[25] |= 1;  // a flow's id
+      NecpFlow f{fd, {}, {}};
+      memcpy(f.id, buf + 16, 16);
+      memcpy(f.client, id, 16);
+      g_necp_flows.push_back(f);
+      break;
+    }
     default: return Sys::fail(d::ENOTSUP_);
   }
+  necp_sync(fd);
+  return result;
 }
 // Minimal RFC 1035 IPv4 A-record resolver against /etc/resolv.conf for plain Linux hosts
 // (where Android's /dev/socket/dnsproxyd does not exist and static glibc NSS is unavailable).
@@ -1314,7 +1440,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
     case B_getsockopt: case B_setsockopt:
       *out = socket_option(fd, a, n == B_getsockopt);
       return true;
-    case B_necp_open: *out = host(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)); return true;
+    case B_necp_open: *out = necp_open(); return true;
     case B_necp_client_action: *out = necp_action(a); return true;
     default: return false;
   }
