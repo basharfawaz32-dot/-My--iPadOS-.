@@ -171,12 +171,15 @@ final class FirmwareInstall {
             }
             process = null;
             if (socketPath != null) socketPath.delete();
-            if (local != null) {
+            if (local != null)
                 new File(FirmwareDownload.dir(context), device.deviceTree() + ".local").delete();
-                if (status.phase != Phase.DONE) deleteTree(staging);
-            }
+            // A removed image is downloaded again first: free what was unpacked so far, which
+            // the guide's storage check would otherwise count against that download.
+            if ((local != null || redownload) && status.phase != Phase.DONE) deleteTree(staging);
         }
     }
+
+    private boolean redownload;     // a damaged downloaded image was removed
 
     private String integrityError(Device device, String error) {
         if (error == null) return null;
@@ -189,8 +192,9 @@ final class FirmwareInstall {
                 if (!causes[i].equals(FirmwareDownload.file(context, member).getPath())) continue;
                 // fwprep labels images from a local IPSW with the same path as downloaded images.
                 if (local != null) return context.getString(R.string.install_corrupt_local);
-                return FirmwareDownload.deleteMember(context, member)
-                        ? context.getString(R.string.install_corrupt_download) : null;
+                if (!FirmwareDownload.deleteMember(context, member)) return null;
+                redownload = true;
+                return context.getString(R.string.install_corrupt_download);
             }
         }
         return null;
