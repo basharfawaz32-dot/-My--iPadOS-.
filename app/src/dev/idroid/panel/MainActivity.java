@@ -135,16 +135,18 @@ public final class MainActivity extends Activity {
             macControls.setKeyboardOpen(false);
             return;
         }
-        if (mac || panel == null || !panel.showsIos()) {
+        boolean home = backGoesHome();
+        // A watch has no bottom-edge Home gesture; its Digital Crown is on the case.
+        if (mac || panel == null || !panel.showsIos() || (home && watch)) {
             moveTaskToBack(true);
             return;
         }
-        if (backGoesHome()) panel.home(false);
+        if (home) panel.home(false);
         else panel.back();
     }
 
     /**
-     * Before Android 14, Back does not report a swipe edge. Without a gesture,
+     * Before Android 14, Back does not report a swipe edge. Unless Back-to-Home is enabled,
      * use only a right-edge touch seen by the panel or a Back with no known touch on a device
      * with a Back button. The middle of the left edge belongs to iOS itself.
      */
@@ -154,7 +156,7 @@ public final class MainActivity extends Activity {
             return;
         }
         int edge = panel.takenEdge();
-        if (edge == PanelView.EDGE_RIGHT || (edge == PanelView.EDGE_NONE && hasBackButton()))
+        if (backGoesHome() || edge == PanelView.EDGE_RIGHT || (edge == PanelView.EDGE_NONE && hasBackButton()))
             backWithoutGesture();
     }
 
@@ -201,7 +203,7 @@ public final class MainActivity extends Activity {
                 }).show();
     }
 
-    /** Follow Android's left-edge gesture in iOS. */
+    /** Follow Android's left-edge gesture in iOS unless Back is configured to go Home. */
     @android.annotation.TargetApi(34)
     private void followBackGestures() {
         getOnBackInvokedDispatcher().registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT,
@@ -211,7 +213,8 @@ public final class MainActivity extends Activity {
 
                     @Override
                     public void onBackStarted(BackEvent e) {
-                        fromLeft = !mac && e.getSwipeEdge() == BackEvent.EDGE_LEFT;
+                        // Android 14 can also report a Back button as a left-edge gesture.
+                        fromLeft = !mac && !backGoesHome() && e.getSwipeEdge() == BackEvent.EDGE_LEFT;
                         following = fromLeft && panel != null && panel.backStart(e.getTouchX(), e.getTouchY());
                     }
 
