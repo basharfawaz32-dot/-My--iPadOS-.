@@ -50,6 +50,7 @@ final class AudioLink {
     }
 
     private void run() {
+        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO);
         byte[] header = new byte[16];
         while (running) {
             AudioTrack track = null;
@@ -101,7 +102,11 @@ final class AudioLink {
                         // rather than the sound staying late.
                         int skip = Math.min(in.available(), ahead * frame + in.available() - tenth);
                         skip -= skip % frame;
-                        while (skip > 0) skip -= in.skipBytes(Math.min(skip, samples.length));
+                        while (skip > 0) {
+                            int skipped = in.skipBytes(Math.min(skip, samples.length));
+                            if (skipped <= 0) break;
+                            skip -= skipped;
+                        }
                     }
                     // The phone's clock and this device's are not one (the emulator's differ
                     // by a thousandth): the track plays up to half a percent slower or

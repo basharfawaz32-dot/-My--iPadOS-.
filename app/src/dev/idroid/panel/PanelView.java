@@ -213,11 +213,22 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private long splashStart;          // guarded by lock; when the animation began, 0 while it is not shown
     private long splashFade;           // guarded by lock; when it began to fade into the picture, or 0
     private boolean ticking;           // main thread: a frame callback is pending
+    private final Runnable readyFallback = () -> {
+        draw();
+        keepMoving();
+    };
     private final Choreographer.FrameCallback tick = nanos -> {
         ticking = false;
         draw();
         keepMoving();
     };
+
+    private void cancelTick() {
+        if (ticking) {
+            Choreographer.getInstance().removeFrameCallback(tick);
+            ticking = false;
+        }
+    }
 
     PanelView(Context context) {
         super(context);
@@ -253,6 +264,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     @Override
     protected void onDetachedFromWindow() {
+        cancelTick();
+        removeCallbacks(readyFallback);
+        removeCallbacks(controlsRefresh);
+        controlsRefreshQueued.set(false);
         DisplayManager dm = getContext().getSystemService(DisplayManager.class);
         if (dm != null) dm.unregisterDisplayListener(displayListener);
         getContext().getContentResolver().unregisterContentObserver(saverObserver);
@@ -371,6 +386,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
+        cancelTick();
         DisplayLink.surface(this, null);
         synchronized (lock) {
             surfaceReady = false;
@@ -907,7 +923,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             connectedAt = now;
             if (wasUp) downSince = now;
         }
-        if (isConnected) postDelayed(() -> { draw(); keepMoving(); }, readyAtLatest);
+        removeCallbacks(readyFallback);
+        if (isConnected) postDelayed(readyFallback, readyAtLatest);
         if (!isConnected) java.util.Arrays.fill(pointerOfFinger, -1);
         draw();
         post(this::keepMoving);
@@ -984,11 +1001,20 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     private void send(long nanos, int finger, int phase, float px, float py) {
-        float x, y;
+        float sl, st, sw, sh;
         synchronized (lock) {
-            x = (px - screen.left) / screen.width();
-            y = (py - screen.top) / screen.height();
+            sl = screen.left;
+            st = screen.top;
+            sw = screen.width();
+            sh = screen.height();
         }
+        sendMapped(nanos, finger, phase, px, py, sl, st, sw, sh);
+    }
+
+    private void sendMapped(long nanos, int finger, int phase, float px, float py,
+                            float sl, float st, float sw, float sh) {
+        float x = (px - sl) / sw;
+        float y = (py - st) / sh;
         fingerX[finger] = Math.max(0f, Math.min(1f, x));
         fingerY[finger] = Math.max(0f, Math.min(1f, y));
         link.touch(nanos, finger, phase, fingerX[finger], fingerY[finger]);
@@ -1178,20 +1204,30 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 if (f >= 0) send(timeOf(e), f, PanelLink.DOWN, e.getX(i), atRim(e.getY(i)));
                 break;
             }
-            case MotionEvent.ACTION_MOVE:
+            case MotionEvent.ACTION_MOVE: {
                 // Every sample the system batched, so fast swipes keep their shape, each with
                 // its own time and in the order of those: they all arrive in one moment.
-                for (int h = 0; h <= e.getHistorySize(); ++h) {
-                    boolean last = h == e.getHistorySize();
+                float sl, st, sw, sh;
+                synchronized (lock) {
+                    sl = screen.left;
+                    st = screen.top;
+                    sw = screen.width();
+                    sh = screen.height();
+                }
+                int historySize = e.getHistorySize();
+                int pointerCount = e.getPointerCount();
+                for (int h = 0; h <= historySize; ++h) {
+                    boolean last = h == historySize;
                     long at = last ? timeOf(e) : timeOf(e, h);
-                    for (int i = 0; i < e.getPointerCount(); ++i) {
+                    for (int i = 0; i < pointerCount; ++i) {
                         int f = fingerOf(e.getPointerId(i), false);
                         if (f < 0) continue;
-                        if (last) send(at, f, PanelLink.MOVE, e.getX(i), e.getY(i));
-                        else send(at, f, PanelLink.MOVE, e.getHistoricalX(i, h), e.getHistoricalY(i, h));
+                        if (last) sendMapped(at, f, PanelLink.MOVE, e.getX(i), e.getY(i), sl, st, sw, sh);
+                        else sendMapped(at, f, PanelLink.MOVE, e.getHistoricalX(i, h), e.getHistoricalY(i, h), sl, st, sw, sh);
                     }
                 }
                 break;
+            }
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_POINTER_UP: {
                 int i = e.getActionIndex();

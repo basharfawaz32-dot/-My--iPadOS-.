@@ -424,12 +424,17 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
     } else {
       ASurfaceTransaction_setBuffer(t, g_layer->control, buffer, fence);
       struct Shown* shown = calloc(1, sizeof *shown);
-      shown->generation = g_generation;
-      shown->replaced = g_on_screen;
-      shown->replaced_seq = g_on_screen_seq;
-      shown->layer = g_layer;
-      ++g_layer->holds;
-      ASurfaceTransaction_setOnComplete(t, shown, on_complete);
+      if (shown) {
+        shown->generation = g_generation;
+        shown->replaced = g_on_screen;
+        shown->replaced_seq = g_on_screen_seq;
+        shown->layer = g_layer;
+        ++g_layer->holds;
+        ASurfaceTransaction_setOnComplete(t, shown, on_complete);
+      } else if (g_on_screen) {
+        const struct FrameRelease failed = {.generation = g_generation};
+        abort_release(&failed);
+      }
     }
     if (!g_transparency_set) {
       ASurfaceTransaction_setBufferTransparency(t, g_layer->control, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
@@ -471,10 +476,12 @@ static void tell_frame_size(void) {
   if ((*g_vm)->GetEnv(g_vm, (void**)&env, JNI_VERSION_1_6) != JNI_OK) {
     if ((*g_vm)->AttachCurrentThread(g_vm, (void**)&env, NULL) != JNI_OK) return;
     (*env)->CallStaticVoidMethod(env, g_display_link, g_on_frame_size);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
     (*g_vm)->DetachCurrentThread(g_vm);
     return;
   }
   (*env)->CallStaticVoidMethod(env, g_display_link, g_on_frame_size);
+  if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
 }
 
 static void serve(int fd) {
@@ -711,9 +718,14 @@ JNIEXPORT jboolean JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* 
     if (!set && g_on_screen && g_client >= 0) {
       // Removing the layer is the transaction that releases its last buffer.
       struct Shown* shown = malloc(sizeof *shown);
-      *shown = (struct Shown){g_generation, g_on_screen_seq, 1, g_layer};
-      ++g_layer->holds;
-      ASurfaceTransaction_setOnComplete(t, shown, on_complete);
+      if (shown) {
+        *shown = (struct Shown){g_generation, g_on_screen_seq, 1, g_layer};
+        ++g_layer->holds;
+        ASurfaceTransaction_setOnComplete(t, shown, on_complete);
+      } else {
+        const struct FrameRelease failed = {.generation = g_generation};
+        abort_release(&failed);
+      }
     }
     ASurfaceTransaction_apply(t);
     ASurfaceTransaction_delete(t);
@@ -759,7 +771,10 @@ JNIEXPORT jboolean JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* 
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    pthread_create(&t, &attr, listen_main, NULL);
+    if (pthread_create(&t, &attr, listen_main, NULL) != 0) {
+      g_started = 0;
+      LOGW("display link: failed to start listener thread: %s", strerror(errno));
+    }
     pthread_attr_destroy(&attr);
   }
   jboolean ok = (surface == NULL || g_layer != NULL) ? JNI_TRUE : JNI_FALSE;

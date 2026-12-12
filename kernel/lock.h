@@ -39,6 +39,7 @@ class Lock {
     if (__builtin_expect(s_.exchange(0, std::memory_order_release) == 2, 0))
       futex_call(&s_, FUTEX_WAKE_PRIVATE, 1);
   }
+  void reset_after_fork() { s_.store(0, std::memory_order_relaxed); }
 
  private:
   std::atomic<int> s_{0};

@@ -50,7 +50,7 @@ final class PanelLink {
     private final Listener listener;
     private final android.content.Context context;
     private MotionSensors sensors;
-    private final LinkedBlockingQueue<byte[]> outgoing = new LinkedBlockingQueue<>();
+    private final LinkedBlockingQueue<byte[]> outgoing = new LinkedBlockingQueue<>(1024);
     private volatile boolean running = true;
     private boolean started;
     private int port = PORT;
@@ -99,11 +99,8 @@ final class PanelLink {
      * 0: now, as the server gets it.
      */
     synchronized void touch(long nanos, int finger, int phase, float x, float y) {
-        if (nanos != touchTime) {
-            touchTime = nanos;
-            send(packet(TIME).putLong(nanos).putLong(0));
-        }
-        send(packet(TOUCH).putInt(finger).putInt(phase).putFloat(x).putFloat(y));
+        time(nanos);
+        send(packet20(TOUCH, finger, phase, Float.floatToRawIntBits(x), Float.floatToRawIntBits(y)));
     }
 
     /** A motion sensor's sample (MotionSensors), taken at `nanos` of the monotonic clock. */
@@ -112,22 +109,27 @@ final class PanelLink {
         // orientation is sent only when it changes: never left out.
         if (sensor != MotionSensors.ORIENTATION && outgoing.size() > 8) return;
         time(nanos);
-        send(packet(SENSOR).putInt(sensor).putFloat(x).putFloat(y).putFloat(z));
+        send(packet20(SENSOR, sensor, Float.floatToRawIntBits(x), Float.floatToRawIntBits(y),
+                Float.floatToRawIntBits(z)));
     }
 
     /** Device motion: attitude x, y, z, w, rotation rate, user acceleration (hostlink.h). */
     synchronized void deviceMotion(long nanos, float[] m) {
         if (outgoing.size() > 8) return;
         time(nanos);
-        ByteBuffer b = ByteBuffer.allocate(48).order(ByteOrder.LITTLE_ENDIAN).putInt(DEVICE_MOTION);
-        for (float v : m) b.putFloat(v);
-        send(b.putInt(0));
+        byte[] p = new byte[48];
+        putIntLE(p, 0, DEVICE_MOTION);
+        for (int i = 0; i < m.length; ++i) putIntLE(p, 4 + i * 4, Float.floatToRawIntBits(m[i]));
+        send(p);
     }
 
     private void time(long nanos) {
         if (nanos != touchTime) {
             touchTime = nanos;
-            send(packet(TIME).putLong(nanos).putLong(0));
+            byte[] p = new byte[20];
+            putIntLE(p, 0, TIME);
+            putLongLE(p, 4, nanos);
+            send(p);
         }
     }
 
@@ -137,7 +139,7 @@ final class PanelLink {
 
     /** Sends a HID key press/release on any usage page (0x07 keyboard, 0x0C consumer). */
     void hidKey(int page, int usage, boolean down) {
-        send(packet(KEY).putInt(page).putInt(usage).putInt(down ? 1 : 0).putInt(0));
+        send(packet20(KEY, page, usage, down ? 1 : 0, 0));
     }
 
     /** The ring/silent switch's position: at ring, or at silent. Each new server is told it. */
@@ -147,25 +149,44 @@ final class PanelLink {
     }
 
     private void sendRinger() {  // the telephony page's Ringer key, down at ring
-        send(packet(KEY).putInt(0x0B).putInt(0x2E).putInt(ringer ? 1 : 0).putInt(0));
+        send(packet20(KEY, 0x0B, 0x2E, ringer ? 1 : 0, 0));
     }
 
     /** A wheel's turn (a watch's Digital Crown), in a scroll event's units: positive scrolls down. */
     void wheel(float turn) {
-        send(packet(WHEEL).putFloat(turn).putInt(0).putInt(0).putInt(0));
+        send(packet20(WHEEL, Float.floatToRawIntBits(turn), 0, 0, 0));
     }
 
-    private static ByteBuffer packet(int magic) {
-        return ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN).putInt(magic);
+    private static byte[] packet20(int magic, int w0, int w1, int w2, int w3) {
+        byte[] p = new byte[20];
+        putIntLE(p, 0, magic);
+        putIntLE(p, 4, w0);
+        putIntLE(p, 8, w1);
+        putIntLE(p, 12, w2);
+        putIntLE(p, 16, w3);
+        return p;
     }
 
-    private void send(ByteBuffer packet) {
-        if (socket != null) outgoing.offer(packet.array());
+    private static void putIntLE(byte[] b, int off, int v) {
+        b[off] = (byte) v;
+        b[off + 1] = (byte) (v >>> 8);
+        b[off + 2] = (byte) (v >>> 16);
+        b[off + 3] = (byte) (v >>> 24);
+    }
+
+    private static void putLongLE(byte[] b, int off, long v) {
+        putIntLE(b, off, (int) v);
+        putIntLE(b, off + 4, (int) (v >>> 32));
+    }
+
+    private void send(byte[] packet) {
+        if (socket != null) outgoing.offer(packet);
     }
 
     private void readLoop() {
         ByteBuffer pixels = null;
         byte[] header = new byte[16];
+        ByteBuffer h = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN);
         while (running) {
             boolean notified = false;
             try (Socket s = new Socket()) {
@@ -178,14 +199,14 @@ final class PanelLink {
                     socket = s;
                 }
                 // The pictures the GPU's host shows come as its buffers (DisplayLink), not here.
-                if (DisplayLink.LOADED) send(packet(NO_PICTURES).putInt(1).putInt(0).putInt(0).putInt(0));
+                if (DisplayLink.LOADED) send(packet20(NO_PICTURES, 1, 0, 0, 0));
                 sendRinger();
                 listener.onConnection(this, true);
                 notified = true;
                 DataInputStream in = new DataInputStream(s.getInputStream());
                 while (running) {
                     in.readFully(header);
-                    ByteBuffer h = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN);
+                    h.clear();
                     int magic = h.getInt(), a = h.getInt(), b = h.getInt();
                     if (magic == POWER) {
                         if (b > 0) listener.onRefreshRate(b);

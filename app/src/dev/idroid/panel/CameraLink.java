@@ -93,6 +93,7 @@ final class CameraLink implements Closeable {
                 new Thread(() -> handleClient(peer), "camera-peer").start();
             } catch (IOException e) {
                 if (!closed) Log.w("iDroidCamera", "Capture listener closed", e);
+                break;
             }
         }
     }
