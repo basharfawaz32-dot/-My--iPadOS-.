@@ -155,6 +155,35 @@ int main() {
     check(p.alloc_size == vm::kPage, "multi-plane alloc_size rounded to page");
   }
 
+  // A 420v HEVC output: PlaneSize includes borders from PlaneBase, whereas
+  // PlaneOffset identifies the first visible pixel of that plane.
+  {
+    iosurface::Props in{};
+    in.width = 640;
+    in.height = 360;
+    in.bytes_per_row = 1888;
+    in.alloc_size = 679808;
+    in.pixel_format = 0x34323076;
+    in.plane_count = 2;
+    in.planes[0] = {640, 360, 64256, 896, 451712, 1, 1, 1, 512, true};
+    in.planes[1] = {320, 180, 484096, 896, 225920, 2, 1, 1, 452608, true};
+    for (uint32_t align : {64u, 256u}) {
+      gpu::g_rows = align;
+      auto p = in;
+      check(iosurface::layout(p), "HEVC 420v with extended pixels accepted");
+      check(p.planes[0].offset == 64256 && p.planes[1].offset == 484096 &&
+            p.planes[1].size == 225920 && p.planes[1].bytes_per_row == 896 &&
+            p.alloc_size == vm::round_up(679808), "extended layout preserves visible pixels and bounds");
+    }
+    gpu::g_rows = 64;
+    auto no_base = in;
+    no_base.planes[0].has_base = no_base.planes[1].has_base = false;
+    check(!iosurface::layout(no_base), "same allocation does not fit without extended plane bases");
+    auto short_plane = in;
+    short_plane.planes[1].size = 31488 + 179 * 896 + 640 - 1;
+    check(!iosurface::layout(short_plane), "visible rows must fit the storage after extended pixels");
+  }
+
   // Raw 1D alloc_size-only surface (0x0 dimensions).
   {
     iosurface::Props p{};

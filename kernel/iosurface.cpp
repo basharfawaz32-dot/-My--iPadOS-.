@@ -325,19 +325,29 @@ bool layout_at(Props& p, uint64_t row_align) {
   uint64_t backed = 0;
   if (p.plane_count) {
     uint64_t at = 0;
+    constexpr uint64_t kLimit = 1ull << 31;
     for (uint32_t i = 0; i < p.plane_count; ++i) {
       Plane& pl = p.planes[i];
       if (!pl.element_width) pl.element_width = 1;
       if (!pl.element_height) pl.element_height = 1;
       const bool bytes_known = pl.bytes_per_element != 0;
       if (!pl.bytes_per_element) pl.bytes_per_element = 1;
+      if (!pl.offset && (i || pl.has_base))
+        pl.offset = pl.has_base ? pl.base : align(at, row_align);
+      const uint64_t base = pl.has_base ? pl.base : pl.offset;
+      if (base > pl.offset || pl.offset > kLimit) return false;
+      // CoreVideo includes extended pixels in PlaneSize, starting at PlaneBase;
+      // the visible rows (and IOSurfaceGetBaseAddressOfPlane) start at PlaneOffset.
+      const uint64_t border = pl.offset - base;
+      if (pl.size > kLimit - base || (pl.size && pl.size < border)) return false;
+      uint64_t pixel_size = pl.size ? pl.size - border : 0;
       uint64_t extent;
       if (!layout_rows(pl.width, pl.height, pl.element_width, pl.element_height, pl.bytes_per_element,
-                       row_align, bytes_known, pl.bytes_per_row, pl.size, extent)) return false;
-      if (!pl.offset && i) pl.offset = align(at, row_align);
-      if (pl.offset > (1ull << 31) || pl.size > (1ull << 31) - pl.offset) return false;
-      if (extent > (1ull << 31) - pl.offset) return false;
-      at = std::max(at, pl.offset + pl.size);
+                       row_align, bytes_known, pl.bytes_per_row, pixel_size, extent)) return false;
+      if (extent > kLimit - pl.offset || pixel_size > kLimit - pl.offset) return false;
+      if (pl.size && pixel_size > pl.size - border) return false;
+      if (!pl.size) pl.size = border + pixel_size;
+      at = std::max(at, base + pl.size);
       backed = std::max(backed, pl.offset + extent);
     }
     if (!p.alloc_size) p.alloc_size = at;
@@ -374,7 +384,9 @@ bool planes_overlap(const Props& p) {
     for (uint32_t j = i + 1; j < p.plane_count; ++j) {
       const Plane& a = p.planes[i];
       const Plane& b = p.planes[j];
-      if (a.size && b.size && a.offset < b.offset + b.size && b.offset < a.offset + a.size) return true;
+      const uint64_t ab = a.has_base ? a.base : a.offset;
+      const uint64_t bb = b.has_base ? b.base : b.offset;
+      if (a.size && b.size && ab < bb + b.size && bb < ab + a.size) return true;
     }
   return false;
 }
