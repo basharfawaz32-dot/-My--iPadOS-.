@@ -79,8 +79,9 @@ static uint32_t g_frame_width, g_frame_height;  // of the frame on the screen
 static int g_size_changed;                     // the frames' size is not the one last told
 static struct Buffer g_buffers[kBuffers];
 static int g_started;
-static float g_rate;      // the pictures a second the layer gets at most (0: not said)
-static float g_rate_set;  // what the layer was last told
+static float g_rate;          // the pictures a second the layer asks for at most (0: not said)
+static float g_rate_set;      // what the layer was last told
+static float g_display_rate;  // the Android display's observed active refresh rate in Hz (0: unknown)
 // Cached layer state so steady-state 120 Hz frames only serialize changed properties into
 // SurfaceFlinger's ASurfaceTransaction (reset whenever g_layer is recreated).
 static int g_zorder_set;
@@ -207,7 +208,7 @@ static SetBufferWithRelease buffer_release_api(void) {  // g_lock held
 
 static void send_showing(void) {  // g_lock held
   if (g_client < 0) return;
-  uint32_t rate_mhz = g_rate > 0.0f ? (uint32_t)(g_rate * 1000.0f + 0.5f) : 0u;
+  uint32_t rate_mhz = g_display_rate > 0.0f ? (uint32_t)(g_display_rate * 1000.0f + 0.5f) : 0u;
   struct DisplayPacket p = {kDisplayShowing, g_layer != NULL, buffer_release_api() != NULL, kDisplayVersion, rate_mhz};
   ssize_t sent;
   do sent = send(g_client, &p, sizeof p, MSG_NOSIGNAL | MSG_DONTWAIT);
@@ -679,11 +680,21 @@ JNIEXPORT jboolean JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* 
   ASurfaceControl* control = g_window ? ASurfaceControl_createFromWindow(g_window, "iDroid panel") : NULL;
   if (g_window && !control) {
     LOGW("display link: ASurfaceControl_createFromWindow returned NULL");
+    ANativeWindow_release(g_window);
+    g_window = NULL;
   }
   if (control) {
     g_layer = calloc(1, sizeof *g_layer);
-    g_layer->control = control;
-    g_layer->holds = 1;
+    if (g_layer) {
+      g_layer->control = control;
+      g_layer->holds = 1;
+    } else {
+      ASurfaceControl_release(control);
+      if (g_window) {
+        ANativeWindow_release(g_window);
+        g_window = NULL;
+      }
+    }
   }
   g_rate_set = 0;  // a new layer has no rate yet
   g_zorder_set = 0;
@@ -708,12 +719,11 @@ JNIEXPORT jboolean JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* 
   return ok;
 }
 
-// How many pictures a second the host sends at most.
+// How many pictures a second the layer asks for at most (pacing preference).
 JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setFrameRate(JNIEnv* env, jclass cls, jfloat hz) {
   (void)env;
   (void)cls;
   pthread_mutex_lock(&g_lock);
-  float prev_rate = g_rate;
   g_rate = hz;
   // Only recorded here: the listener applies a changed target before the next frame it
   // reports (g_hint_applied_ns), so the session's calls stay on that one thread.
@@ -724,7 +734,18 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setFrameRate(JNIEnv* en
     ASurfaceTransaction_apply(t);
     ASurfaceTransaction_delete(t);
   }
-  if (g_rate != prev_rate) send_showing();
+  pthread_mutex_unlock(&g_lock);
+}
+
+// The Android display's observed active refresh rate in Hz (0 if unknown), reported to the host.
+JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setDisplayRefreshRate(JNIEnv* env, jclass cls, jfloat hz) {
+  (void)env;
+  (void)cls;
+  if (!(hz > 0.0f)) hz = 0.0f;
+  pthread_mutex_lock(&g_lock);
+  float prev = g_display_rate;
+  g_display_rate = hz;
+  if (hz != prev) send_showing();
   pthread_mutex_unlock(&g_lock);
 }
 

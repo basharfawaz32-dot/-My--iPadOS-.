@@ -74,9 +74,16 @@ final class DisplayLink {
         if (view == owner) setFrameRate(hz);
     }
 
+    /** The Android display's observed active refresh rate in Hz, reported to the host. */
+    static synchronized void displayRefreshRate(PanelView view, float hz) {
+        if (view == owner) setDisplayRefreshRate(hz);
+    }
+
     private static native boolean setSurface(Surface surface);
 
     private static native void setFrameRate(float hz);
+
+    private static native void setDisplayRefreshRate(float hz);
 
     private static native void setAlpha(float alpha);
 

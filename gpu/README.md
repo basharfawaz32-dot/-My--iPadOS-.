@@ -32,7 +32,7 @@ same thing as adb's shell user, for development.
 | `gpu/sources.lock` | the upstream sources and the commit of each this tree is made against |
 | `gpu/host/` | `gpu-host`, and `vulkan_shim.c`, the Vulkan loader of a host given `--driver` (Turnip through libadrenotools, [docs/gpu/adreno-740-turnip.md](../docs/gpu/adreno-740-turnip.md)) |
 | `gpu/bundle/compat/` | what the iOS SDK lacks for the bundle's build: a few headers, and the link stub of the private IOGPU framework; `watch/`: two constants of Metal that watchOS's does not export, for the watch's bundle (the same objects linked once more and marked as watchOS's, `build/gpu/bundle-watch`, which `build-apk.sh` packs as `assets/gpu-watch`) |
-| `gpu/record/` | `record-device.c` writes what a driver reads of a device before it opens a context; `adreno840.igdv` is that record of an Adreno 840 (ikernel `--gpu-record FILE` answers the bundle from it with no host: a device object and nothing drawn) |
+| `gpu/record/` | `record-device.c` writes what a driver reads of a device before it opens a context; `adreno840.igdv` and `xclipse940.igdv` are those records of an Adreno 840 and a Samsung Xclipse 940 (ikernel `--gpu-record FILE` answers the bundle from them with no host: a device object and nothing drawn) |
 | `gpu/tests/` | tests run on the device |
 | `gpu/perf/` | frame rate measurement |
 | `gpu/env.sh` | paths and the NDK's compilers, sourced by all of these |
@@ -61,8 +61,9 @@ Besides the device and build requirements ([README.md](../README.md),
   Tested on ARM Mali-G78 (Google Pixel 6 / Tensor, driver `v1.r54p3`), which a phone's
   system cannot use (it blends into `R32Float`). Samsung Xclipse 940 (Exynos 2400 /
   2400e, RDNA 3 mobile) is experimental: it has an offline `metal2vulkan` capability
-  profile (`samsung-xclipse-940`) with pinned golden shader coverage in CI, while live
-  on-device validation and a hardware `.igdv` capture are pending;
+  profile (`samsung-xclipse-940`), pinned golden shader coverage, and a committed
+  hardware device record (`gpu/record/xclipse940.igdv`) in CI, while live on-device
+  rendering validation is still in progress;
 - [rustup](https://rustup.rs). The reims-vgpu working copy names its toolchain (a dated
   nightly, installed on first use); that toolchain needs the Android target:
   `rustup target add aarch64-linux-android` run inside `work/src/reims-vgpu`.

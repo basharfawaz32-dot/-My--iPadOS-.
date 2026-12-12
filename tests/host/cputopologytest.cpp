@@ -54,14 +54,23 @@ void write_file(const std::string& path, const char* content) {
 }
 
 std::string make_temp_dir() {
-  char tmpl[] = "/tmp/idroid-topo-XXXXXX";
+  const char* tmp = getenv("TMPDIR");
+  if (!tmp || !*tmp) tmp = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
+  char tmpl[512];
+  int n = snprintf(tmpl, sizeof tmpl, "%s/idroid-topo-XXXXXX", tmp);
+  if (n <= 0 || static_cast<size_t>(n) >= sizeof tmpl) return std::string();
   char* d = mkdtemp(tmpl);
-  return d ? std::string(d) : std::string();
+  if (!d) {
+    perror("mkdtemp");
+    return std::string();
+  }
+  return std::string(d);
 }
 
 void test_exynos_2400_cpufreq() {
   std::string root = make_temp_dir();
   check(!root.empty(), "created temp dir for Exynos 2400 cpufreq tree");
+  if (root.empty()) return;
   write_file(root + "/cpufreq/policy0/cpuinfo_max_freq", "1958400\n");
   write_file(root + "/cpufreq/policy0/related_cpus", "0 1 2 3\n");
   write_file(root + "/cpufreq/policy4/cpuinfo_max_freq", "2592000\n");
@@ -98,6 +107,8 @@ void test_exynos_2400_cpufreq() {
 
 void test_cpu_capacity_fallback() {
   std::string root = make_temp_dir();
+  check(!root.empty(), "created temp dir for cpu_capacity fallback tree");
+  if (root.empty()) return;
   // No cpufreq directory: simulates SELinux blocking cpufreq policy nodes.
   const char* caps[10] = {"260\n", "260\n", "260\n", "260\n", "630\n",
                           "630\n", "630\n", "750\n", "750\n", "1024\n"};
@@ -119,6 +130,8 @@ void test_cpu_capacity_fallback() {
 
 void test_symmetric_and_missing() {
   std::string root = make_temp_dir();
+  check(!root.empty(), "created temp dir for symmetric CPU tree");
+  if (root.empty()) return;
   write_file(root + "/cpufreq/policy0/cpuinfo_max_freq", "2400000\n");
   write_file(root + "/cpufreq/policy0/related_cpus", "0-7\n");
   for (int c = 0; c < 8; ++c) {
@@ -180,8 +193,37 @@ bool has_log(const FakePerf& f, const char* sub) {
   return false;
 }
 
+void test_all_p_cores_offline() {
+  std::string root = make_temp_dir();
+  check(!root.empty(), "created temp dir for all-P-cores-offline tree");
+  if (root.empty()) return;
+  write_file(root + "/cpufreq/policy0/cpuinfo_max_freq", "1958400\n");
+  write_file(root + "/cpufreq/policy0/related_cpus", "0-3\n");
+  write_file(root + "/cpufreq/policy4/cpuinfo_max_freq", "2900000\n");
+  write_file(root + "/cpufreq/policy4/related_cpus", "4-9\n");
+  // cpu0 is non-hotpluggable (no online file), cpu1-3 (E-cores) online, cpu4-9 (P-cores) offline.
+  for (int c = 1; c < 10; ++c) {
+    write_file(root + "/cpu" + std::to_string(c) + "/online", c >= 4 ? "0\n" : "1\n");
+  }
+
+  CpuTopology topo;
+  cpu_topology_discover_at(root.c_str(), 10, 4, &topo);
+  check(topo.nperflevels == 2 && topo.p_cpus == 6 && topo.e_cpus == 4,
+        "all-P-cores-offline tree still discovers 6 P-cores and 4 E-cores");
+  int p_online = cpu_topology_perflevel0_online_at(root.c_str(), &topo, 4);
+  int e_online = cpu_topology_count_online_at(root.c_str(), &topo.e_mask, topo.e_cpus);
+  check(p_online == 0 && e_online == 4,
+        "all P-cores offline reports 0 online perflevel0 CPUs while E-cores stay 4");
+
+  // Unreadable sysfs online nodes still use the non-zero fallback estimate.
+  int p_fallback = cpu_topology_perflevel0_online_at("/nonexistent/idroid/sysfs", &topo, 4);
+  check(p_fallback == 4, "unreadable sysfs online nodes fall back to min(p_cpus, online_cpus)");
+}
+
 void test_gpu_perf() {
   std::string root = make_temp_dir();
+  check(!root.empty(), "created temp dir for GpuPerf tree");
+  if (root.empty()) return;
   const char* caps[10] = {"260\n", "260\n", "260\n", "260\n", "630\n",
                           "630\n", "630\n", "750\n", "750\n", "1024\n"};
   for (int c = 0; c < 10; ++c) {
@@ -247,6 +289,7 @@ int main() {
   test_exynos_2400_cpufreq();
   test_cpu_capacity_fallback();
   test_symmetric_and_missing();
+  test_all_p_cores_offline();
   test_gpu_perf();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);

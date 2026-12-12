@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -171,6 +172,7 @@ struct DisplayOutTestPeer {
     std::lock_guard<std::mutex> hold(out.lock_);
     return out.held_.size();
   }
+  static bool handle_packet(DisplayOut& out, int fd) { return out.handle_link_packet(fd); }
   static bool replace(DisplayOut& out) { return out.replace_reader(); }
   static AImageReader* reader(DisplayOut& out) {
     std::lock_guard<std::mutex> hold(out.lock_);
@@ -235,6 +237,42 @@ void test_display_out_usage_and_timeout_recovery() {
   DisplayOutTestPeer::cleanup(out);
 }
 
+void test_display_out_refresh_rate_plumbing() {
+  MockState mock;
+  g_mock = &mock;
+  DisplayOut out(mock_say, std::chrono::milliseconds(50));
+  int sv[2];
+  check(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0, "created socketpair for refresh test");
+
+  // Compatible kDisplayShowing with 120 Hz active refresh rate (120000 mHz).
+  DisplayPacket p1 = {kDisplayShowing, 1, 1, kDisplayVersion, 120000u};
+  check(send(sv[1], &p1, sizeof p1, MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof p1), "sent 120 Hz showing packet");
+  check(DisplayOutTestPeer::handle_packet(out, sv[0]), "handled 120 Hz showing packet");
+  check(mock.set_refresh_calls == 1 && std::fabs(mock.last_refresh_hz - 120.0) < 1e-6,
+        "rvg_android_set_refresh_hz invoked with 120.0 Hz");
+
+  // Subsequent display mode change to 60 Hz (60000 mHz).
+  DisplayPacket p2 = {kDisplayShowing, 1, 1, kDisplayVersion, 60000u};
+  check(send(sv[1], &p2, sizeof p2, MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof p2), "sent 60 Hz showing packet");
+  check(DisplayOutTestPeer::handle_packet(out, sv[0]), "handled 60 Hz showing packet");
+  check(mock.set_refresh_calls == 2 && std::fabs(mock.last_refresh_hz - 60.0) < 1e-6,
+        "rvg_android_set_refresh_hz updated to 60.0 Hz on display mode change");
+
+  // Unspecified rate (0) and incompatible protocol version must not invoke callback.
+  DisplayPacket p3 = {kDisplayShowing, 1, 1, kDisplayVersion, 0u};
+  check(send(sv[1], &p3, sizeof p3, MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof p3), "sent 0 Hz showing packet");
+  check(DisplayOutTestPeer::handle_packet(out, sv[0]), "handled 0 Hz showing packet");
+  check(mock.set_refresh_calls == 2, "unspecified refresh rate (0) does not invoke callback");
+
+  DisplayPacket p4 = {kDisplayShowing, 1, 1, 0u, 90000u};
+  check(send(sv[1], &p4, sizeof p4, MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof p4), "sent incompatible packet");
+  check(DisplayOutTestPeer::handle_packet(out, sv[0]), "handled incompatible showing packet");
+  check(mock.set_refresh_calls == 2, "incompatible protocol version does not invoke callback");
+
+  close(sv[0]);
+  close(sv[1]);
+}
+
 void test_lru_cache_eviction() {
   constexpr int kCap = 16;
   DisplayCacheEntry entries[kCap] = {};
@@ -270,6 +308,7 @@ void test_lru_cache_eviction() {
 
 int main() {
   test_display_out_usage_and_timeout_recovery();
+  test_display_out_refresh_rate_plumbing();
   test_lru_cache_eviction();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
