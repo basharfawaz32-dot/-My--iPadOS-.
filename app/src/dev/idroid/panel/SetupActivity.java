@@ -248,10 +248,15 @@ public final class SetupActivity extends Activity {
         render();  // Start and the rows wait
         final android.content.Context app = getApplicationContext();
         new Thread(() -> {
-            Kernel.switchTo(app, d);
+            boolean switched = Kernel.switchTo(app, d);
             runOnUiThread(() -> {
                 switching = false;
                 if (isFinishing() || isDestroyed()) return;
+                if (!switched) {
+                    android.widget.Toast.makeText(this, R.string.power_off_failed, android.widget.Toast.LENGTH_LONG).show();
+                    render();
+                    return;
+                }
                 if (!Setup.needed(app)) {  // set up already: the app opens as it
                     startActivity(new Intent(app, MainActivity.class)
                             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));

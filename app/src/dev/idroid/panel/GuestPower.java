@@ -13,7 +13,9 @@ import java.util.concurrent.Executors;
 /** Only the power worker changes the guest; the UI observes its requested power state. */
 final class GuestPower {
     static String key(Context c) {
-        return Device.current(c) == Device.WATCH ? "watch-power" : "guest-power";
+        Device device = Device.current(c);
+        // Keep existing phone and watch preferences when switching systems.
+        return device == Device.PHONE ? "guest-power" : device.name().toLowerCase(java.util.Locale.ROOT) + "-power";
     }
     static final int ON = 0, STOPPING = 1, OFF = 2, STOP_FAILED = 3;
     private static final ExecutorService worker = Executors.newSingleThreadExecutor();
