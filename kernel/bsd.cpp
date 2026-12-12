@@ -1812,6 +1812,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (policy && strcmp(policy, "Sandbox") == 0) return Sys::ok();
       if (policy && strcmp(policy, "Quarantine") == 0) {
         if (call == 87) return Sys::ok();  // qtn_proc_apply_to_self
+        // macOS xpcproxy sets up process responsibility here. Like call 87 this
+        // is a setter, not a query for an existing quarantine attribute.
+        if (call == 181) return Sys::ok();
         return Sys::fail(d::ENOATTR_);     // no quarantine attribute on proc/file
       }
       ILOG(kMissing, "__mac_syscall %s %u", policy ? policy : "?", call);
