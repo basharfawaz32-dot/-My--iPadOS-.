@@ -20,7 +20,8 @@
 #include <sys/time.h>
 #include <unistd.h>
 
-enum { ip_out_if = 0x25e0 };  // Darwin private IP_OUT_IF
+// Darwin private IP_OUT_IF and EVFILT_SOCK notifications.
+enum { ip_out_if = 0x25e0, sock_filter = -13, connected = 0x800, disconnected = 0x1000 };
 
 // Darwin arm64 layouts and constants from net/if_mib.h, net/route.h and sys/sockio.h.
 // The iOS SDK omits the routing headers. No external connection is required.
@@ -213,20 +214,45 @@ static int listener(void) {
   int ls = socket(AF_INET, SOCK_STREAM, 0);
   struct sockaddr_in addr = {.sin_len = sizeof addr, .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_ANY)};
   socklen_t size = sizeof addr;
-  if (ls < 0 || fcntl(ls, F_SETFL, O_NONBLOCK) || bind(ls, (struct sockaddr*)&addr, size) || listen(ls, 4) ||
+  int kq = kqueue();
+  struct kevent64_s ev = {.ident = ls, .filter = EVFILT_READ, .flags = EV_ADD | EV_ONESHOT};
+  struct timespec none = {0, 50000000}, wait = {3, 0};
+  if (ls < 0 || kq < 0 || fcntl(ls, F_SETFL, O_NONBLOCK) || bind(ls, (struct sockaddr*)&addr, size) ||
+      kevent64(kq, &ev, 1, NULL, 0, 0, NULL) || listen(ls, 4) ||
       getsockname(ls, (struct sockaddr*)&addr, &size)) { perror("listen"); return 1; }
   struct sockaddr_storage from;
   socklen_t len = sizeof from;
   if (accept(ls, (struct sockaddr*)&from, &len) != -1 || errno != EWOULDBLOCK) { perror("accept, nothing waiting"); return 1; }
-  int kq = kqueue();
-  struct kevent64_s ev = {.ident = ls, .filter = EVFILT_READ, .flags = EV_ADD};
-  struct timespec none = {0, 50000000}, wait = {3, 0};
-  if (kevent64(kq, &ev, 1, &ev, 1, 0, &none) != 0) { printf("TCP listen: readable with nothing waiting\n"); return 1; }
+  if (kevent64(kq, NULL, 0, &ev, 1, 0, &none) != 0) { printf("TCP listen: readable with nothing waiting\n"); return 1; }
+  // Network.framework registers for reads and connection events before connectx.
+  // A fresh TCP socket is not at EOF, even though Linux reports EPOLLHUP on it.
   int c = socket(AF_INET, SOCK_STREAM, 0);
+  int cq = kqueue();
+  struct kevent64_s changes[] = {
+      {.ident = c, .filter = EVFILT_READ, .flags = EV_ADD | EV_ONESHOT},
+      {.ident = c, .filter = sock_filter, .flags = EV_ADD | EV_ONESHOT, .fflags = connected | disconnected},
+  };
+  if (c < 0 || cq < 0 || fcntl(c, F_SETFL, O_NONBLOCK)) return 1;
+  struct kevent64_s writable = {.ident = c, .filter = EVFILT_WRITE, .flags = EV_ADD | EV_ONESHOT};
+  if (kevent64(kq, &writable, 1, &ev, 1, 0, &none) != 0 || kevent64(cq, changes, 2, &ev, 1, 0, &none) != 0) {
+    printf("TCP: event before connect, filter %d flags %#x\n", ev.filter, ev.flags);
+    return 1;
+  }
   addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  if (c < 0 || connect(c, (struct sockaddr*)&addr, sizeof addr)) { perror("connect"); return 1; }
-  if (kevent64(kq, NULL, 0, &ev, 1, 0, &wait) != 1 || ev.filter != EVFILT_READ || ev.data < 1) {
-    printf("TCP listen: not readable with a connection waiting\n");
+  sa_endpoints_t ep = {.sae_dstaddr = (struct sockaddr*)&addr, .sae_dstaddrlen = sizeof addr};
+  if (connectx(c, &ep, 0, 0, NULL, 0, NULL, NULL) && errno != EINPROGRESS) { perror("connectx"); return 1; }
+  if (kevent64(cq, NULL, 0, &ev, 1, 0, &wait) != 1 || ev.filter != sock_filter || ev.fflags != connected) {
+    printf("TCP: no connection event\n");
+    return 1;
+  }
+  int readable = 0, ready = 0;
+  for (int i = 0; i < 2; ++i) {
+    if (kevent64(kq, NULL, 0, &ev, 1, 0, &wait) != 1 || (ev.flags & EV_EOF)) break;
+    if (ev.filter == EVFILT_READ && ev.ident == (uint64_t)ls && ev.data >= 1) readable = 1;
+    if (ev.filter == EVFILT_WRITE && ev.ident == (uint64_t)c) ready = 1;
+  }
+  if (!readable || !ready) {
+    printf("TCP: listener readable %d, client writable %d\n", readable, ready);
     return 1;
   }
   len = sizeof from;
@@ -245,7 +271,13 @@ static int listener(void) {
   bad |= ioctl(c, 0xc0407398ul, &info) || info.index != 1 || info.error || !(info.flags & 2) ||
          info.src_len != sizeof dst || info.dst_len != sizeof dst || dst.sin_family != AF_INET ||
          dst.sin_port != addr.sin_port || dst.sin_addr.s_addr != addr.sin_addr.s_addr;
+  if (write(s, "pong", 4) != 4 || kevent64(cq, NULL, 0, &ev, 1, 0, &wait) != 1 ||
+      ev.filter != EVFILT_READ || (ev.flags & EV_EOF) || ev.data != 4 ||
+      read(c, buf, sizeof buf) != 4 || memcmp(buf, "pong", 4)) bad = 1;
+  if (shutdown(s, SHUT_WR) || kevent64(cq, changes, 1, &ev, 1, 0, &wait) != 1 ||
+      ev.filter != EVFILT_READ || !(ev.flags & EV_EOF)) bad = 1;
   printf("TCP listen: %s\n", bad ? "failed" : "ok");
+  close(cq);
   close(s);
   close(c);
   close(ls);
@@ -341,7 +373,6 @@ static int http(int port) {
   sa_endpoints_t ep = {.sae_dstaddr = (struct sockaddr*)&addr, .sae_dstaddrlen = sizeof addr};
   if (fd < 0 || fcntl(fd, F_SETFL, O_NONBLOCK)) return 1;
   // Network.framework registers the private EVFILT_SOCK before connecting.
-  enum { sock_filter = -13, connected = 0x800, disconnected = 0x1000 };
   int kq = kqueue();
   struct kevent64_s ev = {.ident = fd, .filter = sock_filter, .flags = EV_ADD | EV_ONESHOT,
                           .fflags = connected | disconnected};
