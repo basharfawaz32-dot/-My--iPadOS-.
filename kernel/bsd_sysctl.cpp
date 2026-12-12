@@ -54,22 +54,15 @@ int ncpu_online() {
   return n > 0 ? static_cast<int>(n) : ncpu_conf();
 }
 const CpuTopology& cpu_topo() {
-  static CpuTopology topo;
-  static bool ready = false;
-  if (!ready) {
-    cpu_topology_discover(&topo);
-    ready = true;
-  }
+  static const CpuTopology topo = [] {
+    CpuTopology t{};
+    cpu_topology_discover(&t);
+    return t;
+  }();
   return topo;
 }
 int perflevel0_online() {
-  const CpuTopology& t = cpu_topo();
-  const int onln = ncpu_online();
-  if (t.nperflevels < 2) return onln;
-  int p = cpu_topology_count_online_at("/sys/devices/system/cpu", &t.p_mask,
-                                       t.p_cpus < onln ? t.p_cpus : onln);
-  if (p > onln) p = onln;
-  return p > 0 ? p : 1;
+  return cpu_topology_perflevel0_online_at("/sys/devices/system/cpu", &cpu_topo(), ncpu_online());
 }
 int perflevel1_online() {
   const CpuTopology& t = cpu_topo();

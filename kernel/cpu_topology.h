@@ -341,6 +341,21 @@ static inline int cpu_topology_count_online_at(const char* sysfs_cpu_root, const
   return saw_any ? online : fallback_count;
 }
 
+// Counts online performance-tier (perflevel0) CPUs under `sysfs_cpu_root`, preserving a valid
+// zero count when sysfs online nodes report all P-cores offline while falling back to a non-zero
+// estimate when sysfs online nodes cannot be read.
+static inline int cpu_topology_perflevel0_online_at(const char* sysfs_cpu_root,
+                                                    const struct CpuTopology* topo,
+                                                    int online_cpus) {
+  if (online_cpus < 1) online_cpus = 1;
+  if (topo->nperflevels < 2) return online_cpus;
+  int fallback = topo->p_cpus < online_cpus ? topo->p_cpus : online_cpus;
+  if (fallback < 1) fallback = 1;
+  int p = cpu_topology_count_online_at(sysfs_cpu_root, &topo->p_mask, fallback);
+  if (p < 0) return fallback;
+  return p > online_cpus ? online_cpus : p;
+}
+
 #ifdef __cplusplus
 }
 #endif
