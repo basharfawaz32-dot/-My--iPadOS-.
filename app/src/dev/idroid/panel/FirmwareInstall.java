@@ -159,7 +159,8 @@ final class FirmwareInstall {
             return true;
         } catch (IOException | InterruptedException | RuntimeException e) {
             Log.e(TAG, "firmware install failed (files/fwprep.log)", e);
-            status.error = e.getMessage();
+            String message = stopped ? null : integrityError(device, lastError);
+            status.error = message != null ? message : context.getString(R.string.install_failed, e.getMessage());
             status.phase = stopped ? Phase.IDLE : Phase.FAILED;
             return false;
         } finally {
@@ -175,6 +176,24 @@ final class FirmwareInstall {
                 if (status.phase != Phase.DONE) deleteTree(staging);
             }
         }
+    }
+
+    private String integrityError(Device device, String error) {
+        if (error == null) return null;
+        String[] causes = error.split(": ");
+        for (int i = 0; i + 1 < causes.length; i++) {
+            String cause = causes[i + 1];
+            if (!(cause.startsWith("invalid ") && (cause.endsWith(" HMAC") || cause.contains(" checksum")))
+                    && !cause.startsWith("integrity check failed")) continue;
+            for (String member : device.members) {
+                if (!causes[i].equals(FirmwareDownload.file(context, member).getPath())) continue;
+                // fwprep labels images from a local IPSW with the same path as downloaded images.
+                if (local != null) return context.getString(R.string.install_corrupt_local);
+                return FirmwareDownload.deleteMember(context, member)
+                        ? context.getString(R.string.install_corrupt_download) : null;
+            }
+        }
+        return null;
     }
 
     // SCM_RIGHTS transfers the already-authorized descriptor without reopening its path.
