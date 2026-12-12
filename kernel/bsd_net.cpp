@@ -1045,7 +1045,7 @@ Sys necp_action(const uint64_t* a) {
       char name[24];
       uint32_t index, generation, type, delegate, flags, mtu;
     };
-    static_assert(sizeof(Interface) == 48);
+    static_assert(sizeof(Interface) == 48 && offsetof(Interface, type) == 32);
     if (a[3] != 4 || size < sizeof(Interface)) return Sys::fail(d::EINVAL_);
     uint32_t req_index = 0;
     memcpy(&req_index, id, sizeof req_index);
