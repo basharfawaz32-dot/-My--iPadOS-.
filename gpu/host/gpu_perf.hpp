@@ -90,8 +90,8 @@ struct GpuPerf {
   // the background shader compile pool ("reims-vgpu.graphics-compile-0..3") shares that prefix
   // and is no part of a frame.
   static bool is_frame_thread_comm(const char* comm) {
-    return strncmp(comm, "reims-vgpu.wind", 15) == 0 || strncmp(comm, "m2v-submit", 10) == 0 ||
-           strncmp(comm, "m2v-complete", 12) == 0;
+    return strncmp(comm, "reims-vgpu.wind", 15) == 0 || strncmp(comm, "reims-vgpu.rt-h", 15) == 0 ||
+           strncmp(comm, "m2v-submit", 10) == 0 || strncmp(comm, "m2v-complete", 12) == 0;
   }
 
   void apply_placement() {

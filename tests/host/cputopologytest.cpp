@@ -234,11 +234,11 @@ void test_gpu_perf() {
         "GpuPerf::init logs fallback when no P-cores are discovered");
 
   // Compile threads stay excluded from frame-thread placement.
-  check(GpuPerf::is_frame_thread_comm("reims-vgpu.wind") && GpuPerf::is_frame_thread_comm("m2v-submit") &&
-            GpuPerf::is_frame_thread_comm("m2v-complete") &&
+  check(GpuPerf::is_frame_thread_comm("reims-vgpu.wind") && GpuPerf::is_frame_thread_comm("reims-vgpu.rt-h") &&
+            GpuPerf::is_frame_thread_comm("m2v-submit") && GpuPerf::is_frame_thread_comm("m2v-complete") &&
             !GpuPerf::is_frame_thread_comm("reims-vgpu.grap") &&
             !GpuPerf::is_frame_thread_comm("reims-vgpu.graphics-compile-0"),
-        "frame thread matcher includes render/submit/complete and excludes shader compile threads");
+        "frame thread matcher includes render/handoff/submit/complete and excludes shader compile threads");
 }
 
 }  // namespace
