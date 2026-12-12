@@ -22,6 +22,20 @@ app and links are structured, and where everything lives in the repository.
   sockets use `pidfd_getfd` where available, or a Unix socket relay on older hosts.
   When another task drops the last right, the owner's IPC watcher releases its
   private descriptor even if the owner never uses a kqueue.
+- **BSD asynchronous file I/O** (`kernel/bsd_aio.cpp`) runs positional regular-file
+  reads and writes on a lazy, per-process worker. The supported interface is
+  `aio_read`/`aio_write` with zero priority and `SIGEV_NONE`, followed by polling
+  `aio_error` and reaping with `aio_return`. The limit is 32 unreaped requests and
+  1 MiB per request, returning `EAGAIN` when either limit is exceeded. The worker
+  holds its own file reference, snapshots submitted write data, and copies read
+  data out before publishing completion. Queued jobs are not inherited on fork,
+  and exec drops old jobs after any already-running I/O finishes. Closing the
+  submitting descriptor leaves already-submitted operations on the retained file
+  reference rather than implementing Darwin's cancel-and-wait-on-close behavior.
+  Private descriptor numbers are allocated from 2400 upward, and submitting returns
+  `EAGAIN` if the host's descriptor limit leaves no suitable number.
+  Notification, non-regular files, cancellation, suspend, sync and list operations return
+  `ENOTSUP`; this is not full POSIX AIO.
 - **One-time shared cache preparation (`fwprep cache`).** Ahead of boots, the dyld shared
   cache is rebased at slide 0 with thread-pointer reads rewritten. `arm64e` code runs with
   pointer-authentication keys switched off, so signed pointers behave as plain pointers.
