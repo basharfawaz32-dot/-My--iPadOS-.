@@ -577,9 +577,7 @@ public final class SetupActivity extends Activity {
             int permille = on ? (int) (i.done * 1000 / FirmwareInstall.total()) : 0;
             progress.setProgress(permille);
             progressText.setText(on ? installStep(this) + " · " + permille / 10 + " %" : "");
-            progressDetail.setText(on && i.rate > 0
-                    ? getString(R.string.time_left, Setup.duration(this, (long) ((FirmwareInstall.total() - i.done) / i.rate)))
-                    : on ? getString(R.string.install_keep_open) : "");
+            progressDetail.setText(on ? FirmwareInstall.progressDetail(this) : "");
             progressDetail.setTextColor(GREY);
             return;
         }

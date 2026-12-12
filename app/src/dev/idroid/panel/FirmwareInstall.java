@@ -49,7 +49,7 @@ final class FirmwareInstall {
         volatile Phase phase = Phase.IDLE;
         volatile int step = -1;     // index in STEPS
         volatile long done;         // in total()'s units
-        volatile double rate;       // units a second, smoothed
+        volatile long startedAt;    // System.nanoTime()
         volatile String error;
     }
 
@@ -79,6 +79,20 @@ final class FirmwareInstall {
         return s >= 0 && s < STEPS.length ? STEPS[s] : null;
     }
 
+    static String progressDetail(Context c) {
+        if (status.phase == Phase.RUNNING) {
+            long done = status.done, total = total();
+            double elapsed = (System.nanoTime() - status.startedAt) / 1e9;
+            if (elapsed >= 10 && done > 0 && done >= total / 100.0 && done < total) {
+                // Use the average since the start because fwprep reports progress unevenly.
+                double left = elapsed * (total - done) / done;
+                if (left <= 24 * 60 * 60)
+                    return c.getString(R.string.time_left, Setup.duration(c, (long) left));
+            }
+        }
+        return c.getString(R.string.install_keep_open);
+    }
+
     void stop() {
         stopped = true;
         Process p = process;
@@ -89,11 +103,11 @@ final class FirmwareInstall {
     boolean run() {
         final Device device = Device.current(context);
         final long[] WEIGHTS = weights = device.installWeights;
-        status.phase = Phase.RUNNING;
         status.step = -1;
         status.done = 0;
-        status.rate = 0;
+        status.startedAt = System.nanoTime();
         status.error = null;
+        status.phase = Phase.RUNNING;
         File home = Kernel.home(context), root = new File(home, "root"), staging = staging(context);
         String libs = context.getApplicationInfo().nativeLibraryDir;
         String lastError = null;
@@ -117,7 +131,7 @@ final class FirmwareInstall {
             process = b.start();
             if (stopped) process.destroyForcibly();
             if (fd != null && !stopped) sendFirmwareFd(socketPath, fd);
-            long base = 0, sampleAt = System.nanoTime(), sampleDone = 0;
+            long base = 0;
             boolean finished = false;
             try (BufferedReader r = new BufferedReader(new InputStreamReader(process.getInputStream()))) {
                 for (String line; (line = r.readLine()) != null; ) {
@@ -135,13 +149,6 @@ final class FirmwareInstall {
                         status.done = base + part;
                     } else if (w[0].equals("error")) {
                         lastError = line.substring(6);
-                    }
-                    long now = System.nanoTime();
-                    if (now - sampleAt >= 2_000_000_000L) {
-                        double rate = (status.done - sampleDone) * 1e9 / (now - sampleAt);
-                        status.rate = status.rate == 0 ? rate : 0.7 * status.rate + 0.3 * rate;
-                        sampleAt = now;
-                        sampleDone = status.done;
                     }
                 }
             }
