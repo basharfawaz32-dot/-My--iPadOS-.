@@ -81,6 +81,16 @@ static struct Buffer g_buffers[kBuffers];
 static int g_started;
 static float g_rate;      // the pictures a second the layer gets at most (0: not said)
 static float g_rate_set;  // what the layer was last told
+// Cached layer state so steady-state 120 Hz frames only serialize changed properties into
+// SurfaceFlinger's ASurfaceTransaction (reset whenever g_layer is recreated).
+static int g_zorder_set;
+static int g_transparency_set;
+static int g_geom_set;
+static uint32_t g_geom_src_w, g_geom_src_h;
+static int g_geom_left, g_geom_top, g_geom_width, g_geom_height;
+static int g_vis_set, g_vis_val;
+static int g_alpha_set;
+static float g_alpha_val;
 
 // The layer's frame rate goes with the next transaction where it changed (g_lock held).
 // Prefer Android 12's ASurfaceTransaction_setFrameRateWithChangeStrategy so the panel holds
@@ -329,9 +339,35 @@ static void on_complete(void* context, ASurfaceTransactionStats* stats) {
 // Shows or hides the layer, and how much (g_lock held, g_layer there).
 static void set_shown(ASurfaceTransaction* t) {
   int visible = g_shown && g_on_screen && g_alpha > 0;
-  ASurfaceTransaction_setVisibility(t, g_layer->control,
-                                    visible ? ASURFACE_TRANSACTION_VISIBILITY_SHOW : ASURFACE_TRANSACTION_VISIBILITY_HIDE);
-  if (visible) ASurfaceTransaction_setBufferAlpha(t, g_layer->control, g_alpha);
+  if (!g_vis_set || visible != g_vis_val) {
+    ASurfaceTransaction_setVisibility(
+        t, g_layer->control,
+        visible ? ASURFACE_TRANSACTION_VISIBILITY_SHOW : ASURFACE_TRANSACTION_VISIBILITY_HIDE);
+    g_vis_set = 1;
+    g_vis_val = visible;
+  }
+  if (visible && (!g_alpha_set || g_alpha != g_alpha_val)) {
+    ASurfaceTransaction_setBufferAlpha(t, g_layer->control, g_alpha);
+    g_alpha_set = 1;
+    g_alpha_val = g_alpha;
+  }
+}
+
+static void set_geometry_if_changed(ASurfaceTransaction* t, uint32_t width, uint32_t height) {
+  if (g_width <= 0 || g_height <= 0) return;
+  if (g_geom_set && g_geom_src_w == width && g_geom_src_h == height && g_geom_left == g_left &&
+      g_geom_top == g_top && g_geom_width == g_width && g_geom_height == g_height)
+    return;
+  ARect source = {0, 0, (int32_t)width, (int32_t)height};
+  ARect dest = {g_left, g_top, g_left + g_width, g_top + g_height};
+  ASurfaceTransaction_setGeometry(t, g_layer->control, &source, &dest, ANATIVEWINDOW_TRANSFORM_IDENTITY);
+  g_geom_set = 1;
+  g_geom_src_w = width;
+  g_geom_src_h = height;
+  g_geom_left = g_left;
+  g_geom_top = g_top;
+  g_geom_width = g_width;
+  g_geom_height = g_height;
 }
 
 // Places the layer and shows or hides it (g_lock held). With a buffer, a frame of it.
@@ -356,18 +392,21 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
       ++g_layer->holds;
       ASurfaceTransaction_setOnComplete(t, shown, on_complete);
     }
-    ASurfaceTransaction_setBufferTransparency(t, g_layer->control, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
-    ARect source = {0, 0, (int32_t)width, (int32_t)height};
-    ARect dest = {g_left, g_top, g_left + g_width, g_top + g_height};
-    if (g_width > 0 && g_height > 0)
-      ASurfaceTransaction_setGeometry(t, g_layer->control, &source, &dest, ANATIVEWINDOW_TRANSFORM_IDENTITY);
+    if (!g_transparency_set) {
+      ASurfaceTransaction_setBufferTransparency(t, g_layer->control, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
+      g_transparency_set = 1;
+    }
+    set_geometry_if_changed(t, width, height);
     g_on_screen = 1;
     g_on_screen_seq = seq;
     if (width != g_frame_width || height != g_frame_height) g_size_changed = 1;
     g_frame_width = width, g_frame_height = height;
   }
+  if (!g_zorder_set) {
+    ASurfaceTransaction_setZOrder(t, g_layer->control, 1);
+    g_zorder_set = 1;
+  }
   set_shown(t);
-  ASurfaceTransaction_setZOrder(t, g_layer->control, 1);
   set_rate(t);
   ASurfaceTransaction_apply(t);
   ASurfaceTransaction_delete(t);
@@ -478,6 +517,7 @@ static void serve(int fd) {
       for (int i = 0; i < kBuffers; ++i)
         if (g_buffers[i].buffer && g_buffers[i].id == id) b = &g_buffers[i];
       int resized = 0;
+      int64_t want = g_hint_target_ns;
       if (b && g_layer) {
         b->last_used = ++g_buffer_use_seq;
         ++g_frames;
@@ -496,10 +536,6 @@ static void serve(int fd) {
       // release handed off). Android 13's updateTargetWorkDuration clears the same sample
       // vectors that reportActualWorkDuration appends to (native/android/performance_hint.cpp),
       // so a setter calling in from the panel's thread would race this one.
-      int64_t want;
-      pthread_mutex_lock(&g_lock);
-      want = g_hint_target_ns;
-      pthread_mutex_unlock(&g_lock);
       if (g_hint_session && want != g_hint_applied_ns && g_hint_update_target &&
           g_hint_update_target(g_hint_session, want) == 0)
         g_hint_applied_ns = want;
@@ -650,6 +686,11 @@ JNIEXPORT jboolean JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* 
     g_layer->holds = 1;
   }
   g_rate_set = 0;  // a new layer has no rate yet
+  g_zorder_set = 0;
+  g_transparency_set = 0;
+  g_geom_set = 0;
+  g_vis_set = 0;
+  g_alpha_set = 0;
   g_on_screen = 0;
   g_on_screen_id = 0;
   send_showing();
@@ -697,11 +738,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setPanel(JNIEnv* env, j
   g_shown = on;
   if (g_layer) {
     ASurfaceTransaction* t = ASurfaceTransaction_create();
-    if (g_on_screen && g_width > 0 && g_height > 0) {
-      ARect source = {0, 0, (int32_t)g_frame_width, (int32_t)g_frame_height};
-      ARect dest = {g_left, g_top, g_left + g_width, g_top + g_height};
-      ASurfaceTransaction_setGeometry(t, g_layer->control, &source, &dest, ANATIVEWINDOW_TRANSFORM_IDENTITY);
-    }
+    if (g_on_screen) set_geometry_if_changed(t, g_frame_width, g_frame_height);
     set_shown(t);
     ASurfaceTransaction_apply(t);
     ASurfaceTransaction_delete(t);
