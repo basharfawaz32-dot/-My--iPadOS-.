@@ -33,7 +33,7 @@ Build each component and pack the APK:
 scripts/build.sh            # ikernel                   -> build/android/ikernel
 scripts/build-camera.sh     # Camera2 guest provider  -> build/camera
 scripts/build-audio.sh      # the speaker's driver      -> build/guest-audio
-scripts/build-dns.sh        # DNS for Network.framework -> build/guest-dns
+scripts/build-dns.sh        # DNS for libc and Network.framework -> build/guest-dns
 scripts/build-installer.sh  # the IPA installer         -> build/guest-installer
 scripts/build-apk.sh        # the Android app           -> build/apk/idroid.apk
 ```
@@ -41,6 +41,10 @@ scripts/build-apk.sh        # the Android app           -> build/apk/idroid.apk
 `scripts/build-apk.sh` also compiles `tools/fwprep` for Android (with Go) and packs whatever
 has been built of the other components; if a piece is missing, it prints what the APK will
 lack.
+
+If a DNS bridge is present but does not match this checkout, the APK builder rebuilds it
+with the iOS SDK or stops. When building the APK on another machine, copy the whole
+`build/guest-dns/` directory from the Mac so the build includes its source stamp.
 
 To build the APK **with GPU hardware rendering**, fetch and build the GPU stack before
 `scripts/build-apk.sh` (details in [gpu/README.md](../gpu/README.md)):

@@ -603,6 +603,28 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
   return 0;
 }
 
+int thread_info_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_t* count) {
+  ThreadHost* th = live_find(port);
+  if (!th) return 4;  // KERN_INVALID_ARGUMENT
+  // natural_t records in XNU mach/thread_info.h and mach/policy.h. Like
+  // thread_policy_get, report the guest's timeshare model; accounting is not tracked.
+  if (flavor == 3 && *count >= 10) {  // THREAD_BASIC_INFO
+    const uint32_t suspends = static_cast<uint32_t>(load(&th->suspend_count));
+    const uint32_t state = suspends ? 2u /* STOPPED */ : 1u /* RUNNING */;
+    const uint32_t info[10] = {0, 0, 0, 0, 0, 1 /* POLICY_TIMESHARE */, state, 0, suspends, 0};
+    memcpy(out, info, sizeof info);
+    *count = 10;
+    return 0;
+  }
+  if (flavor == 10 && *count >= 5) {  // THREAD_SCHED_TIMESHARE_INFO
+    const uint32_t info[5] = {63, 31, 31, 0, 0};  // default base/nominal priority, no depression
+    memcpy(out, info, sizeof info);
+    *count = 5;
+    return 0;
+  }
+  return 4;
+}
+
 void thread_retire() {
   ThreadHost* th = current_thread();
   if (!th) return;

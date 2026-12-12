@@ -12,6 +12,20 @@ BT="$SDK/build-tools/$(ls "$SDK/build-tools" | sort -V | tail -1)"
 JAR="$SDK/platforms/android-36/android.jar"
 [ -f "$JAR" ] || JAR="$(ls "$SDK"/platforms/android-*/android.jar 2>/dev/null | sort -V | tail -1)"
 O=build/apk
+# Do not silently put an old DNS bridge into a new APK: older builds answer
+# Network.framework but lack the loopback listener that libc needs.
+DNS=build/guest-dns/idroid-dns
+if [ -f "$DNS" ]; then
+  dns_inputs="$(cksum guest/dns/idroid-dns.c guest/dns/idroid-dns.entitlements scripts/build-dns.sh "$DNS")"
+  if [ "$(cat "$DNS.inputs" 2>/dev/null || true)" != "$dns_inputs" ]; then
+    if command -v xcrun >/dev/null && xcrun --sdk iphoneos --show-sdk-path >/dev/null 2>&1; then
+      scripts/build-dns.sh
+    else
+      echo "build-apk.sh: stale/unverified guest DNS; run scripts/build-dns.sh on a Mac and copy build/guest-dns/" >&2
+      exit 1
+    fi
+  fi
+fi
 # The version, from git: the name is the last tag's ("v0.3" makes 0.3), with what came after
 # it as git describe says it ("0.3-2-gabc1234", "-dirty" with uncommitted changes); the code
 # is the number of commits, which only grows. Without git (a source archive) VERSION_NAME and

@@ -8,6 +8,8 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <memory>
+#include <utility>
 #include <new>
 #include <cerrno>
 #include <climits>
@@ -40,16 +42,17 @@ struct Start {
   uint32_t kevent_flags = 0;  // workqueue start: registers are built on the new thread
   Worker* worker = nullptr;
   uint32_t sigmask = 0;       // creator's Darwin signal mask (0 for workqueue threads)
+  std::shared_ptr<std::atomic<int>> published{};
 };
 void park_until_request(Worker* w);
 bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r);
 
 void* host_thread_main(void* arg) {
-  Start s = *static_cast<Start*>(arg);
+  Start s = std::move(*static_cast<Start*>(arg));
   delete static_cast<Start*>(arg);
   ThreadHost* th = thread_prepare();
   guest_signals_set_mask(th, s.sigmask);
-  th->thread_port = s.port;
+  __atomic_store_n(&th->thread_port, s.port, __ATOMIC_RELEASE);
   ILOG(kTrap, "  thread port %#x is host tid %d", s.port, th->host_tid);
   // XNU writes the thread's port into its TSD slot along with the TSD base.
   auto set_port_slot = [&](const GuestRegs& r) {
@@ -67,6 +70,11 @@ void* host_thread_main(void* arg) {
   }
   th->tsd = s.regs.x18;
   set_port_slot(s.regs);
+  if (s.published) {
+    s.published->store(1, std::memory_order_release);
+    futex(s.published.get(), FUTEX_WAKE_PRIVATE, 1);
+    s.published.reset();  // entering guest code does not unwind this stack
+  }
   idroid_enter_guest_regs(&s.regs.x[0]);
 }
 
@@ -384,16 +392,26 @@ void kevent_request(bool manager) {
                                : (0x00040000 | 0x00004000 | 4 | kFlagKevent)});
 }
 
-void spawn(const GuestRegs& r, uint32_t port) {
+int spawn(const GuestRegs& r, uint32_t port) {
+  auto published = std::make_shared<std::atomic<int>>(0);
   auto* s = new Start{r, port};
+  s->published = published;
   if (ThreadHost* cur = current_thread()) s->sigmask = cur->guest_sigmask;
   pthread_attr_t attr;
   pthread_attr_init(&attr);
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
   pthread_attr_setstacksize(&attr, 64 * 1024);
   pthread_t t;
-  create_host_thread(&t, &attr, host_thread_main, s);
+  const int e = create_host_thread(&t, &attr, host_thread_main, s);
   pthread_attr_destroy(&attr);
+  if (e) {
+    delete s;
+    return e;
+  }
+  // The caller may use the port immediately, even before the worker runs guest code.
+  while (!published->load(std::memory_order_acquire))
+    futex(published.get(), FUTEX_WAIT_PRIVATE, 0);
+  return 0;
 }
 
 // bsdthread_create(func, func_arg, stack, pthread, flags)
@@ -416,7 +434,12 @@ trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a) {
   // The port is in the new thread's TSD before the call returns: pthread_join reads it
   // to tell a running thread from an exited one.
   *reinterpret_cast<uint32_t*>(r.x18 + g_reg.mach_thread_self_offset) = port;
-  spawn(r, port);
+  if (int e = spawn(r, port)) {
+    *reinterpret_cast<uint32_t*>(r.x18 + g_reg.mach_thread_self_offset) = 0;
+    ipc::kobject_destroy(port);
+    ipc::port_deallocate(port);
+    return trap::Sys::fail(darwin::err(e));
+  }
   ILOG(kTrap, "  bsdthread_create: port %#x pthread %#llx sig %#llx flags %#x", port,
        (unsigned long long)a[3], (unsigned long long)*reinterpret_cast<uint64_t*>(a[3]), flags);
   return trap::Sys::ok(a[3]);
