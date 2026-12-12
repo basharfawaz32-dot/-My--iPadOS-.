@@ -1629,34 +1629,42 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       struct Time { int64_t sec; int32_t usec; int32_t pad; };
       struct Timer { Time interval, value; };
       static_assert(sizeof(Timer) == 32);
-      int which = static_cast<int>(a[0]);
-      if (which < ITIMER_REAL || which > ITIMER_PROF) return Sys::fail(d::EINVAL_);
+      // XNU's selector is unsigned, so a negative one is out of range too.
+      const uint32_t which = static_cast<uint32_t>(a[0]);
+      if (which > ITIMER_PROF) return Sys::fail(d::EINVAL_);
       // One host process per guest process. The signal bridge maps ALRM, VTALRM and PROF.
-      // On Darwin setitimer(which, NULL, old) queries without disarming.
-      uint64_t out = n == B_getitimer ? a[1] : a[2];
+      // XNU's order: copy the new value in, copy the old one out, then check the new one
+      // and only then arm. A fault or a bad value leaves the timer as it was, and
+      // setitimer(which, NULL, old) queries without disarming.
+      const uint64_t in = n == B_setitimer ? a[1] : 0;
+      const uint64_t out = n == B_getitimer ? a[1] : a[2];
       if (n == B_getitimer && !out) return Sys::fail(d::EFAULT_);
-      Timer t{};
-      iovec local{&t, sizeof t};
-      itimerval old{};
-      if (n == B_setitimer && a[1]) {
-        iovec src{reinterpret_cast<void*>(a[1]), sizeof t};
-        if (!vm::range_in_guest(a[1], sizeof t) ||
-            process_vm_readv(getpid(), &local, 1, &src, 1, 0) != sizeof t)
+      Timer next{};
+      if (in) {
+        iovec local{&next, sizeof next}, src{reinterpret_cast<void*>(in), sizeof next};
+        if (!vm::range_in_guest(in, sizeof next) ||
+            process_vm_readv(getpid(), &local, 1, &src, 1, 0) != sizeof next)
           return Sys::fail(d::EFAULT_);
-        itimerval next{{t.interval.sec, t.interval.usec}, {t.value.sec, t.value.usec}};
-        if (setitimer(which, &next, &old) < 0) return host(-1);
-      } else if (getitimer(which, &old) < 0) {
-        return host(-1);
       }
       if (out) {
-        if (!vm::range_in_guest(out, sizeof t)) return Sys::fail(d::EFAULT_);
-        t = {{old.it_interval.tv_sec, static_cast<int32_t>(old.it_interval.tv_usec), 0},
-             {old.it_value.tv_sec, static_cast<int32_t>(old.it_value.tv_usec), 0}};
-        iovec dst{reinterpret_cast<void*>(out), sizeof t};
+        itimerval old{};
+        if (getitimer(static_cast<int>(which), &old) < 0) return host(-1);
+        if (!vm::range_in_guest(out, sizeof(Timer))) return Sys::fail(d::EFAULT_);
+        Timer t = {{old.it_interval.tv_sec, static_cast<int32_t>(old.it_interval.tv_usec), 0},
+                   {old.it_value.tv_sec, static_cast<int32_t>(old.it_value.tv_usec), 0}};
+        iovec local{&t, sizeof t}, dst{reinterpret_cast<void*>(out), sizeof t};
         auto write = [&] { return process_vm_writev(getpid(), &local, 1, &dst, 1, 0) == sizeof t; };
         if (!write() && !(memobj::prepare_write(out, sizeof t) && write()))
           return Sys::fail(d::EFAULT_);
       }
+      if (!in) return Sys::ok();
+      // XNU's itimerfix: at most 100000000 seconds, microseconds below one second.
+      auto valid = [](const Time& v) {
+        return v.sec >= 0 && v.sec <= 100000000 && v.usec >= 0 && v.usec < 1000000;
+      };
+      if (!valid(next.value) || !valid(next.interval)) return Sys::fail(d::EINVAL_);
+      itimerval host_next{{next.interval.sec, next.interval.usec}, {next.value.sec, next.value.usec}};
+      if (setitimer(static_cast<int>(which), &host_next, nullptr) < 0) return host(-1);
       return Sys::ok();
     }
     case B_gettimeofday: {
