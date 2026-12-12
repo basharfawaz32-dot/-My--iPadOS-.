@@ -61,6 +61,7 @@ final class MacControls extends FrameLayout {
     private boolean ctrlLatched, altLatched, cmdLatched, swapAltCmd;
     private boolean keyboardOpen;
     private Runnable onExternalToggle;
+    private Runnable onKeyboardChange;
 
     MacControls(Context context, Supplier<PanelLink> linkSupplier) {
         super(context);
@@ -165,6 +166,10 @@ final class MacControls extends FrameLayout {
         return keyboardOpen;
     }
 
+    void setOnKeyboardChange(Runnable listener) {
+        onKeyboardChange = listener;
+    }
+
     void setKeyboardOpen(boolean open) {
         keyboardOpen = open;
         keyBar.setVisibility(open ? VISIBLE : GONE);
@@ -178,6 +183,7 @@ final class MacControls extends FrameLayout {
             if (imm != null) imm.hideSoftInputFromWindow(inputSink.getWindowToken(), 0);
             inputSink.clearFocus();
         }
+        if (onKeyboardChange != null) onKeyboardChange.run();
     }
 
     /** Handles physical USB/Bluetooth keyboard KeyEvents. Returns true if consumed. */
