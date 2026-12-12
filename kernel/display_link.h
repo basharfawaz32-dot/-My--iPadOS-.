@@ -84,3 +84,34 @@ static inline int display_cache_select_slot(const struct DisplayCacheEntry* entr
   if (empty >= 0) return empty;
   return lru >= 0 ? lru : 0;
 }
+
+// Computes the ADPF target work duration (in nanoseconds) for the app's display link thread
+// from the guest-requested rate and the Android display's observed active refresh rate.
+// Clamps to [10 Hz, 240 Hz] and defaults to 60 Hz when neither rate is valid.
+static inline int64_t display_hint_target_ns(float requested_hz, float display_hz) {
+  float hz = 0.0f;
+  const int has_req = requested_hz >= 10.0f && requested_hz <= 240.0f;
+  const int has_disp = display_hz >= 10.0f && display_hz <= 240.0f;
+  if (has_req && has_disp) {
+    hz = requested_hz < display_hz ? requested_hz : display_hz;
+  } else if (has_req) {
+    hz = requested_hz;
+  } else if (has_disp) {
+    hz = display_hz;
+  } else {
+    hz = 60.0f;
+  }
+  return (int64_t)(1000000000.0 / (double)hz);
+}
+
+// Adjusts the reported ADPF work duration after an idle gap (> 250 ms) so the governor ramps
+// CPU frequencies immediately on gesture start instead of dropping the first frames.
+static inline int64_t display_hint_effective_work_ns(int64_t work_ns, int64_t target_ns, int64_t idle_gap_ns) {
+  const int64_t kIdleGapNs = 250000000LL;
+  if (work_ns <= 0) return 0;
+  if (idle_gap_ns > kIdleGapNs && target_ns > 0) {
+    const int64_t boost = target_ns + target_ns / 2;
+    return work_ns > boost ? work_ns : boost;
+  }
+  return work_ns;
+}

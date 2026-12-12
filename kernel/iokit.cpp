@@ -3,7 +3,9 @@
 #include "identity.h"
 #include "iokit.h"
 
+#include <sched.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <ctime>
@@ -25,6 +27,7 @@
 
 #include "battery.h"
 #include "commpage.h"
+#include "cpu_topology.h"
 #include "gpu.h"
 #include "hostlink.h"
 #include "iosurface.h"
@@ -1292,10 +1295,14 @@ struct SwapEvent {
   uint64_t name;  // the event's port's
   uint64_t value;
 };
+constexpr uint8_t kMaxSwapEvents = 5;
 struct Swap {
   uint32_t id = 0;
   uint32_t surface = 0;
-  std::vector<SwapEvent> waits, signals;
+  SwapEvent waits[kMaxSwapEvents]{};
+  SwapEvent signals[kMaxSwapEvents]{};
+  uint8_t nwaits = 0;
+  uint8_t nsignals = 0;
   uint64_t queued_ns = 0;  // when SwapEnd gave it, CLOCK_MONOTONIC: the host times the frame from it
   bool blank = false;      // no swap: the panel is turned off, and shows no surface
 };
@@ -1343,7 +1350,19 @@ void frames_note(uint64_t taken_ms, uint64_t queued_ms) {
 }
 
 void* show_swaps(void*) {
-  std::vector<SwapEvent> shown;  // the signals of the swap on the glass
+  (void)setpriority(PRIO_PROCESS, 0, -8);
+  {
+    CpuTopology topo{};
+    cpu_topology_discover(&topo);
+    cpu_set_t cur, target;
+    CPU_ZERO(&cur);
+    if (sched_getaffinity(0, sizeof cur, &cur) == 0 && CPU_COUNT(&cur) > 0 &&
+        cpu_sched_affinity_for_tier(&topo, kCpuSchedCompositor, &cur, &target)) {
+      (void)sched_setaffinity(0, sizeof target, &target);
+    }
+  }
+  SwapEvent shown[kMaxSwapEvents]{};  // the signals of the swap on the glass
+  uint8_t nshown = 0;
   bool settle = false;
   for (;;) {
     Swap swap;
@@ -1362,7 +1381,7 @@ void* show_swaps(void*) {
           hold.lock();
         }
       }
-      swap = std::move(g_swaps.front());
+      swap = g_swaps.front();
       g_swaps.pop_front();
     }
     if (swap.blank) {
@@ -1371,16 +1390,17 @@ void* show_swaps(void*) {
       continue;
     }
     const uint64_t taken_ms = frames_now_ms();
-    for (const SwapEvent& e : swap.waits)
-      if (!gpu::event_wait(e.name, e.value, kSwapWaitMs))
+    for (uint8_t i = 0; i < swap.nwaits; ++i)
+      if (!gpu::event_wait(swap.waits[i].name, swap.waits[i].value, kSwapWaitMs))
         ILOG(kMissing, "framebuffer: swap %u is shown before its event %llu reached %llu", swap.id,
-             (unsigned long long)e.name, (unsigned long long)e.value);
+             (unsigned long long)swap.waits[i].name, (unsigned long long)swap.waits[i].value);
     bool copied = false;
     if (swap.surface) present(swap.id, swap.surface, true, &copied, swap.queued_ns);
     if (log_on(Log::kFrames)) frames_note(taken_ms, swap.queued_ns / 1000000);
     // The surfaces of the swap before are off the glass.
-    for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
-    shown = std::move(swap.signals);
+    for (uint8_t i = 0; i < nshown; ++i) gpu::event_signal(shown[i].name, shown[i].value);
+    nshown = swap.nsignals;
+    for (uint8_t i = 0; i < nshown; ++i) shown[i] = swap.signals[i];
     // And this swap's own, where the screen shows a copy of it the host's display made: a
     // phone's panel scans the surface out until the next swap, this one does not. The
     // compositor has two surfaces, and draws its next frame into the one the swap before
@@ -1388,8 +1408,8 @@ void* show_swaps(void*) {
     // this one's picture was whole, and the GPU stood idle between frames. Freed here, the
     // next frame is on the GPU's queue behind this one's.
     if (copied) {
-      for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
-      shown.clear();
+      for (uint8_t i = 0; i < nshown; ++i) gpu::event_signal(shown[i].name, shown[i].value);
+      nshown = 0;
     }
     settle = true;
   }
@@ -1417,7 +1437,7 @@ void swap_end(Swap swap) {
   std::unique_lock<std::mutex> hold(g_swaps_lock);
   if (g_swaps_pid != getpid()) {
     // No thread of this process shows swaps (yet, or it was a fork's parent's).
-    if (swap.waits.empty() && swap.signals.empty()) {
+    if (swap.nwaits == 0 && swap.nsignals == 0) {
       hold.unlock();
       if (swap.surface) present(swap.id, swap.surface);
       return;
@@ -1434,8 +1454,8 @@ void swap_end(Swap swap) {
     g_swaps_pid = getpid();
   }
   swap.queued_ns = frames_now_ns();
-  g_swaps.push_back(std::move(swap));
-  g_swaps_changed.notify_all();
+  g_swaps.push_back(swap);
+  g_swaps_changed.notify_one();
 }
 
 }  // namespace
@@ -2905,8 +2925,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               memcpy(&ports[1], inband.data() + 0x2bc + 4 * slot, 4);
               memcpy(&values[0], inband.data() + 0x50 + 8 * slot, 8);
               memcpy(&values[1], inband.data() + 0x78 + 8 * slot, 8);
-              if (uint64_t name = swap_event_name(ports[0])) swap.waits.push_back({name, values[0]});
-              if (uint64_t name = swap_event_name(ports[1])) swap.signals.push_back({name, values[1]});
+              if (uint64_t name = swap_event_name(ports[0]))
+                if (swap.nwaits < kMaxSwapEvents) swap.waits[swap.nwaits++] = {name, values[0]};
+              if (uint64_t name = swap_event_name(ports[1]))
+                if (swap.nsignals < kMaxSwapEvents) swap.signals[swap.nsignals++] = {name, values[1]};
             }
           }
           swap_end(std::move(swap));

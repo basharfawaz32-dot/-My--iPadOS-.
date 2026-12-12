@@ -220,13 +220,33 @@ final class PanelLink {
     }
 
     private void writeLoop() {
+        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY);
+        byte[] batch = new byte[2048];
         while (running) {
             try {
                 byte[] packet = outgoing.take();
                 Socket s = socket;
                 if (s == null) continue;
                 OutputStream out = s.getOutputStream();
-                out.write(packet);
+                int len = 0;
+                while (packet != null) {
+                    if (packet.length > batch.length - len) {
+                        if (len > 0) {
+                            out.write(batch, 0, len);
+                            len = 0;
+                        }
+                        if (packet.length > batch.length) {
+                            out.write(packet);
+                            packet = outgoing.poll();
+                            continue;
+                        }
+                    }
+                    System.arraycopy(packet, 0, batch, len, packet.length);
+                    len += packet.length;
+                    if (socket != s) break;
+                    packet = outgoing.poll();
+                }
+                if (len > 0 && socket == s) out.write(batch, 0, len);
                 out.flush();
             } catch (InterruptedException e) {
                 return;

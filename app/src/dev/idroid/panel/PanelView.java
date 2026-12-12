@@ -1126,7 +1126,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     public boolean onTouchEvent(MotionEvent e) {
         noteEdge(e);  // before the pose: the edge is this screen's, not the turned panel's
         android.graphics.Matrix back = null;
-        if (canPose()) {  // the GPU's layer lies flat, whatever the pose was when it came
+        if (watch && canPose()) {  // the GPU's layer lies flat, whatever the pose was when it came
             synchronized (lock) {
                 if (away) return true;
                 if (posed) back = new android.graphics.Matrix(poseBack);

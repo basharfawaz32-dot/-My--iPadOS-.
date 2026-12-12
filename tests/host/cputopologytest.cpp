@@ -283,6 +283,80 @@ void test_gpu_perf() {
         "frame thread matcher includes render/handoff/submit/complete and excludes shader compile threads");
 }
 
+void test_cpu_sched_tiers() {
+  check(cpu_sched_classify_path("/usr/libexec/backboardd") == kCpuSchedCompositor,
+        "backboardd classified as compositor");
+  check(cpu_sched_classify_path("/System/Library/CoreServices/WindowServer") == kCpuSchedCompositor,
+        "WindowServer classified as compositor");
+  check(cpu_sched_classify_path("/System/Library/CoreServices/SpringBoard.app/SpringBoard") == kCpuSchedUi,
+        "SpringBoard classified as UI");
+  check(cpu_sched_classify_path("/System/Library/CoreServices/ClarityBoard.app/ClarityBoard") == kCpuSchedUi,
+        "ClarityBoard classified as UI");
+  check(cpu_sched_classify_path("/usr/libexec/cameracaptured") == kCpuSchedThrottle,
+        "cameracaptured classified as throttle");
+  check(cpu_sched_classify_path("/System/Library/CoreServices/chronod") == kCpuSchedBackground,
+        "chronod classified as background");
+  check(cpu_sched_classify_path("/Applications/Calculator.app/PlugIns/CalculatorWidget.appex/CalculatorWidget") ==
+            kCpuSchedBackground,
+        ".appex extension classified as background");
+  check(cpu_sched_classify_path("/Applications/MobileSafari.app/MobileSafari") == kCpuSchedDefault,
+        "foreground app classified as default");
+  check(cpu_sched_classify_path("") == kCpuSchedDefault && cpu_sched_classify_path(nullptr) == kCpuSchedDefault,
+        "empty/null path classified as default");
+
+  check(cpu_sched_nice_for_tier(kCpuSchedCompositor) == -6 && cpu_sched_nice_for_tier(kCpuSchedUi) == -4 &&
+            cpu_sched_nice_for_tier(kCpuSchedBackground) == 10 &&
+            cpu_sched_nice_for_tier(kCpuSchedThrottle) == 8 && cpu_sched_nice_for_tier(kCpuSchedDefault) == 0,
+        "nice values match scheduling tiers");
+
+  // Exynos 2400e-like topology: 4 E-cores (0-3) + 6 P-cores (4-9).
+  CpuTopology topo{};
+  topo.nperflevels = 2;
+  topo.p_cpus = 6;
+  topo.e_cpus = 4;
+  CPU_ZERO(&topo.p_mask);
+  CPU_ZERO(&topo.e_mask);
+  for (int c = 0; c < 4; ++c) CPU_SET(c, &topo.e_mask);
+  for (int c = 4; c < 10; ++c) CPU_SET(c, &topo.p_mask);
+
+  cpu_set_t full{};
+  CPU_ZERO(&full);
+  for (int c = 0; c < 10; ++c) CPU_SET(c, &full);
+
+  cpu_set_t out{};
+  check(cpu_sched_affinity_for_tier(&topo, kCpuSchedCompositor, &full, &out) == 1 && CPU_COUNT(&out) == 6 &&
+            CPU_ISSET(4, &out) && !CPU_ISSET(0, &out),
+        "compositor pins to P-cores on 6P+4E topology");
+  check(cpu_sched_affinity_for_tier(&topo, kCpuSchedUi, &full, &out) == 1 && CPU_COUNT(&out) == 6 &&
+            CPU_ISSET(9, &out) && !CPU_ISSET(3, &out),
+        "UI shell pins to P-cores on 6P+4E topology");
+  check(cpu_sched_affinity_for_tier(&topo, kCpuSchedBackground, &full, &out) == 1 && CPU_COUNT(&out) == 4 &&
+            CPU_ISSET(0, &out) && !CPU_ISSET(4, &out),
+        "background .appex pins to E-cores on 6P+4E topology");
+  check(cpu_sched_affinity_for_tier(&topo, kCpuSchedThrottle, &full, &out) == 0 && CPU_COUNT(&out) == 10,
+        "throttle tier keeps full affinity");
+  check(cpu_sched_affinity_for_tier(&topo, kCpuSchedDefault, &full, &out) == 0 && CPU_COUNT(&out) == 10,
+        "default tier restores full affinity");
+
+  // Restricted base mask with no P-core overlap falls back safely to base_mask.
+  cpu_set_t e_only{};
+  CPU_ZERO(&e_only);
+  for (int c = 0; c < 4; ++c) CPU_SET(c, &e_only);
+  check(cpu_sched_affinity_for_tier(&topo, kCpuSchedCompositor, &e_only, &out) == 0 && CPU_COUNT(&out) == 4 &&
+            CPU_ISSET(0, &out),
+        "no overlap with P-cores falls back safely to base_mask");
+
+  // <4 P-cores or homogeneous CPU falls back to base_mask.
+  CpuTopology small_p = topo;
+  small_p.p_cpus = 2;
+  check(cpu_sched_affinity_for_tier(&small_p, kCpuSchedCompositor, &full, &out) == 0 && CPU_COUNT(&out) == 10,
+        "topology with <4 P-cores keeps full affinity");
+  CpuTopology homog{};
+  homog.nperflevels = 1;
+  check(cpu_sched_affinity_for_tier(&homog, kCpuSchedCompositor, &full, &out) == 0 && CPU_COUNT(&out) == 10,
+        "homogeneous CPU keeps full affinity");
+}
+
 }  // namespace
 
 int main() {
@@ -291,6 +365,7 @@ int main() {
   test_symmetric_and_missing();
   test_all_p_cores_offline();
   test_gpu_perf();
+  test_cpu_sched_tiers();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
     return 1;

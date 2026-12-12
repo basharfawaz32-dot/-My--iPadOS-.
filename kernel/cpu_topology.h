@@ -356,6 +356,69 @@ static inline int cpu_topology_perflevel0_online_at(const char* sysfs_cpu_root,
   return p > online_cpus ? online_cpus : p;
 }
 
+// Guest process scheduling tiers for heterogeneous big.LITTLE hosts (e.g. Exynos 2400e 4E+6P).
+enum CpuSchedTier {
+  kCpuSchedDefault = 0,     // foreground apps and ordinary daemons: full inherited affinity, nice 0
+  kCpuSchedCompositor = 1,  // display compositor (backboardd, WindowServer): P-cores, nice -6
+  kCpuSchedUi = 2,          // system UI shell (SpringBoard, ClarityBoard): P-cores, nice -4
+  kCpuSchedBackground = 3,  // widget/poster .appex extensions, chronod: E-cores, nice +10
+  kCpuSchedThrottle = 4,    // heavy background capture daemon (cameracaptured): full affinity, nice +8
+};
+
+// Classifies a guest executable path into a scheduling tier.
+static inline int cpu_sched_classify_path(const char* path) {
+  if (!path || !path[0]) return kCpuSchedDefault;
+  const char* slash = strrchr(path, '/');
+  const char* base = slash ? slash + 1 : path;
+  if (strcmp(base, "backboardd") == 0 || strcmp(base, "WindowServer") == 0)
+    return kCpuSchedCompositor;
+  if (strcmp(base, "SpringBoard") == 0 || strcmp(base, "ClarityBoard") == 0)
+    return kCpuSchedUi;
+  if (strcmp(base, "cameracaptured") == 0)
+    return kCpuSchedThrottle;
+  if (strcmp(base, "chronod") == 0 || strstr(path, ".appex/") != NULL)
+    return kCpuSchedBackground;
+  return kCpuSchedDefault;
+}
+
+// Returns the target Linux nice value for a scheduling tier.
+static inline int cpu_sched_nice_for_tier(int tier) {
+  switch (tier) {
+    case kCpuSchedCompositor:
+      return -6;
+    case kCpuSchedUi:
+      return -4;
+    case kCpuSchedBackground:
+      return 10;
+    case kCpuSchedThrottle:
+      return 8;
+    default:
+      return 0;
+  }
+}
+
+// Computes the effective CPU affinity mask for `tier` intersected with `base_mask`.
+// Returns 1 if `out_mask` is a strict subset of `base_mask`, or 0 if `out_mask` equals `base_mask`
+// (including on homogeneous CPUs, <4 P-cores, or when the preferred tier has no overlap with `base_mask`).
+static inline int cpu_sched_affinity_for_tier(const struct CpuTopology* topo, int tier,
+                                              const cpu_set_t* base_mask, cpu_set_t* out_mask) {
+  *out_mask = *base_mask;
+  if (!topo || topo->nperflevels < 2 || topo->p_cpus < 4) return 0;
+  const cpu_set_t* want = NULL;
+  if (tier == kCpuSchedCompositor || tier == kCpuSchedUi) {
+    want = &topo->p_mask;
+  } else if (tier == kCpuSchedBackground && topo->e_cpus >= 2) {
+    want = &topo->e_mask;
+  }
+  if (!want) return 0;
+  cpu_set_t eff;
+  CPU_ZERO(&eff);
+  CPU_AND(&eff, want, base_mask);
+  if (CPU_COUNT(&eff) <= 0) return 0;
+  *out_mask = eff;
+  return CPU_COUNT(&eff) < CPU_COUNT(base_mask) ? 1 : 0;
+}
+
 #ifdef __cplusplus
 }
 #endif
