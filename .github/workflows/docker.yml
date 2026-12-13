@@ -33,6 +33,11 @@ on:
       - 'docker/**'
       - '.github/workflows/docker.yml'
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Extra image tag to publish (e.g. 0.1); empty for none'
+        required: false
+        default: ''
 
 concurrency:
   group: docker-${{ github.ref }}
@@ -75,6 +80,7 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=sha,prefix=sha-
+            type=raw,value=${{ inputs.tag }},enable=${{ inputs.tag != '' }}
           labels: |
             org.opencontainers.image.licenses=GPL-3.0-or-later
 
