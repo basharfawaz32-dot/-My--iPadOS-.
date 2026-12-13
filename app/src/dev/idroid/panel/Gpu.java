@@ -18,6 +18,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Enumeration;
 import java.util.List;
+import java.util.Locale;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
@@ -53,6 +54,10 @@ final class Gpu {
     private static final String SHIM = "libidroid_vulkan.so";
     /** Beside the root: the driver the last host that took a device had, "turnip" or "system". */
     private static final String DRIVER = "gpu-driver";
+    /** Hardware/platform substrings for non-Qualcomm SoCs where Mesa Turnip cannot run. */
+    private static final String[] NON_QUALCOMM_HARDWARE = {
+            "exynos", "s5e", "samsungexynos", "mt6", "mediatek", "tensor", "gs101", "gs201", "zuma"
+    };
 
     enum TurnipMode {
         SAFE(R.string.settings_turnip_safe, "TU_DEBUG=noubwc"),
@@ -220,7 +225,40 @@ final class Gpu {
 
     static boolean carriesTurnip(Context c) {
         File libs = new File(c.getApplicationInfo().nativeLibraryDir);
-        return new File(libs, TURNIP).exists() && new File(libs, SHIM).exists();
+        return new File(libs, TURNIP).exists() && new File(libs, SHIM).exists() && turnipRunsHere();
+    }
+
+    /**
+     * Whether Mesa Turnip (Adreno / KGSL) can run on this device: true where `/dev/kgsl-3d0` is
+     * present or the SoC identifies as Qualcomm, false on known non-Qualcomm SoCs (Exynos/Xclipse,
+     * MediaTek, Tensor, etc.) so probing and Settings skip a driver that can never open the GPU.
+     */
+    private static boolean turnipRunsHere() {
+        if (new File("/dev/kgsl-3d0").exists()) return turnipFor(null, null, true);
+        String maker = Setup.property("ro.soc.manufacturer");
+        String hardware = null;
+        if (maker == null || maker.trim().isEmpty()) {
+            hardware = Setup.property("ro.hardware");
+            if (hardware == null || hardware.trim().isEmpty()) hardware = Setup.property("ro.board.platform");
+        }
+        return turnipFor(maker, hardware, false);
+    }
+
+    static boolean turnipFor(String maker, String hardware, boolean kgsl) {
+        if (kgsl) return true;
+        if (maker != null) {
+            String m = maker.trim().toLowerCase(Locale.ROOT);
+            if (!m.isEmpty()) return m.contains("qualcomm") || m.contains("qti");
+        }
+        if (hardware != null) {
+            String h = hardware.trim().toLowerCase(Locale.ROOT);
+            if (!h.isEmpty()) {
+                for (String token : NON_QUALCOMM_HARDWARE) {
+                    if (h.contains(token)) return false;
+                }
+            }
+        }
+        return true;
     }
 
     /**
