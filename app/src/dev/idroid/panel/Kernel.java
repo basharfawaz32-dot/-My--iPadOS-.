@@ -89,6 +89,15 @@ final class Kernel {
             } catch (IllegalArgumentException e) {
                 return launchFailed(c, boot, "Invalid phone display option", e);
             }
+            // Use the resolved scale, including Battery Saver and command-line overrides.
+            // A pre-upgrade installation may have an untracked cache at either scale.
+            int scale = display == null ? 3 : display.scale;
+            int previous = prefs.getInt("boot-scale", 0);
+            if (previous != scale) {
+                if (PhoneDisplay.refreshScale(new File(home, "root"), previous, scale))
+                    prefs.edit().putInt("boot-scale", scale).commit();
+                else Log.w(TAG, "could not refresh MobileGestalt scale");
+            }
             if (display != null && !extra.contains("--phone-display")) {
                 cmd.add("--phone-display");
                 cmd.add(display.spec());
