@@ -349,6 +349,7 @@ final class Kernel {
      * could take the old link for a running system and start nothing.
      */
     static synchronized boolean shutdown() {
+        BackgroundService.stop();
         ExitReport.finish();
         TorchLink.turnOff();
         killAll();

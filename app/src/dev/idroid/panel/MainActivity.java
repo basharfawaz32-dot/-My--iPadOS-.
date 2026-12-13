@@ -651,7 +651,12 @@ public final class MainActivity extends Activity {
             }
             else if (Kernel.started())
                 panel.clearFailure();  // a new system: the failure the last boot ended with is not its own
-            if (result == Kernel.State.RUNNING && Kernel.started()) watchBoot(app);
+            if (result == Kernel.State.RUNNING) {
+                BackgroundService.start(app);  // the running guest survives leaving the panel
+                if (Kernel.started()) watchBoot(app);
+            } else {
+                BackgroundService.stop();
+            }
         });
         if (!isInPictureInPictureMode()) openCameraLink();
         haptics = HapticLink.open(this);
@@ -696,6 +701,7 @@ public final class MainActivity extends Activity {
             for (int i = 0; i < 150; i++) {
                 android.os.SystemClock.sleep(2000);
                 if (!Kernel.ended()) continue;
+                Kernel.report(boot, BackgroundService::stop);  // this boot's system is gone
                 String why = Kernel.why(app);
                 Kernel.report(boot, () -> watchedPanel.showFailure(  // unless a later boot took over
                         Device.current(app).words(app.getString(R.string.status_failed)).toString(),
