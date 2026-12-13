@@ -168,7 +168,9 @@ final class GuestQuickActions {
         button(bottom, R.drawable.nav_switch, R.string.nav_switch,
                 () -> activity.startActivity(new Intent(activity, SettingsActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)));
         bottom.addView(new HoldPower(), cell());
-        dialog.setContentView(box);
+        android.widget.ScrollView scroll = new android.widget.ScrollView(activity);
+        scroll.addView(box);
+        dialog.setContentView(scroll);
         Window w = dialog.getWindow();
         w.setBackgroundDrawable(ui.sheet(dp(24)));
         if (Build.VERSION.SDK_INT >= 31) w.setBackgroundBlurRadius(dp(20));
