@@ -42,6 +42,7 @@ public final class MainActivity extends Activity {
     private PanelView panel;
     private GuestQuickActions quickActions;
     private QuickButton floatingButton;
+    private android.widget.PopupWindow panelMenu;
     private HomeReady homeReady;
     private Kernel.EndListener end;  // Kernel.onEnd while this activity is the one
     private boolean watch;
@@ -143,7 +144,7 @@ public final class MainActivity extends Activity {
 
     private void handleQuickActions(android.content.Intent intent) {
         if (quickActions == null || !GuestQuickActions.ACTION.equals(intent.getAction())) return;
-        if (hasWindowFocus()) quickActions.show();
+        if (hasWindowFocus() && resumed) showMenu(null);
         else pendingQuickActions = true;
     }
 
@@ -201,14 +202,26 @@ public final class MainActivity extends Activity {
     }
 
     private void showMenu(View anchor) {
-        if (panel == null) return;
-        PanelControls.menu(this, anchor, panel.showsIos(), id -> {
-            if (id == R.id.guest_back) panel.back();
-            else if (id == R.id.guest_home || id == R.id.guest_switcher) panel.home(id == R.id.guest_switcher);
+        if (!resumed || isInPictureInPictureMode()) return;
+        PanelView current = panel;
+        if (current == null && (anchor != null || quickActions == null)) return;
+        dismissPanelMenu();
+        panelMenu = PanelControls.menu(this, anchor, current != null,
+                current != null && current.showsIos(), quickActions, id -> {
+            if (panel != current) return;
+            if (id == R.id.guest_back && current != null) current.back();
+            else if ((id == R.id.guest_home || id == R.id.guest_switcher) && current != null)
+                current.home(id == R.id.guest_switcher);
             else if (id == R.id.panel_settings) startActivity(new Intent(this, SettingsActivity.class));
             else if (id == R.id.pick_ipa) InstallActivity.pick(this);
-            else if (id == R.id.power_off) confirmPowerOff();
+            else if (id == R.id.power_off && current != null) confirmPowerOff();
+            else if (quickActions != null && current != null && current.showsIos()) quickActions.run(id);
         });
+    }
+
+    private void dismissPanelMenu() {
+        if (panelMenu != null) panelMenu.dismiss();
+        panelMenu = null;
     }
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
@@ -479,7 +492,10 @@ public final class MainActivity extends Activity {
     public void onPictureInPictureModeChanged(boolean small, android.content.res.Configuration config) {
         super.onPictureInPictureModeChanged(small, config);
         if (floatingButton != null) floatingButton.setActive(resumed && !small);
-        if (small && quickActions != null) quickActions.close();
+        if (small) {
+            dismissPanelMenu();
+            if (quickActions != null) quickActions.close();
+        }
         if (panel == null) return;
         // The panel and audio stay connected until onStop. Release capture while minimized.
         if (small) {
@@ -512,6 +528,7 @@ public final class MainActivity extends Activity {
     protected void onPause() {
         resumed = false;
         if (floatingButton != null) floatingButton.setActive(false);
+        dismissPanelMenu();
         View decor = getWindow().peekDecorView();
         if (decor != null) decor.removeCallbacks(reapplyImmersive);
         pendingQuickActions = false;
@@ -558,7 +575,7 @@ public final class MainActivity extends Activity {
             WindowBrightness.apply(this);
             if (pendingQuickActions) {
                 pendingQuickActions = false;
-                quickActions.show();
+                showMenu(null);
             }
             applyImmersiveMode();
         } else {
@@ -580,6 +597,8 @@ public final class MainActivity extends Activity {
         int state = GuestPower.state(this);
         if (state != shown) {
             disconnectPanel();
+            dismissPanelMenu();
+            if (quickActions != null) quickActions.close();
             if (floatingButton != null) {
                 floatingButton.setActive(false);
                 floatingButton = null;
@@ -605,13 +624,6 @@ public final class MainActivity extends Activity {
                         root.addView(pad ? panel.withZoomButton() : panel);
                     }
                     floatingButton = new QuickButton(root, this::showMenu);
-                    if (quickActions != null) {
-                        floatingButton.setOnLongClickListener(v -> {
-                            if (panel == null || !panel.showsIos()) return false;
-                            quickActions.show();
-                            return true;
-                        });
-                    }
                     floatingButton.setActive(resumed && !isInPictureInPictureMode());
                     if (!pad && hasPip(this)) panel.onLayout(this::updatePip);
                     setContentView(root);

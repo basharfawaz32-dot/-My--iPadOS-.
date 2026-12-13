@@ -46,11 +46,12 @@ final class PanelControls {
     }
 
     interface Action { void run(int id); }
-    static void menu(Activity c, View anchor, boolean navigate, Action handler) {
+    static PopupWindow menu(Activity c, View anchor, boolean panelRunning, boolean navigate,
+                            GuestQuickActions guest, Action handler) {
         View root = c.findViewById(android.R.id.content);
         Rect visible = new Rect(); root.getWindowVisibleDisplayFrame(visible);
         int margin = dp(c,12), w = Math.min(dp(c,292), visible.width()-2*margin);
-        if (w <= 0 || visible.height() <= 2*margin) return;
+        if (w <= 0 || visible.height() <= 2*margin) return null;
         ScrollView sheet = new ScrollView(c); sheet.setBackground(shape(c,SHEET,24)); sheet.setClipToOutline(true);
         LinearLayout body = new LinearLayout(c); body.setOrientation(LinearLayout.VERTICAL); pad(body,12,14,12,12); sheet.addView(body);
         TextView title = text(c,R.string.quick_actions,15,INK); medium(title); title.setGravity(Gravity.START);
@@ -61,12 +62,58 @@ final class PanelControls {
         int[] ids = {R.id.guest_back,R.id.guest_home,R.id.guest_switcher,R.id.pick_ipa,R.id.panel_settings,R.id.power_off};
         int[] labels = {R.string.guest_back,R.string.guest_home,R.string.guest_switcher,R.string.pick_ipa,R.string.panel_settings,R.string.power_off};
         int[] icons = {R.drawable.action_back,R.drawable.action_home,R.drawable.action_switcher,R.drawable.action_install,R.drawable.action_settings,R.drawable.action_power};
+        addTiles(c, body, window, handler, ids, labels, icons, panelRunning, navigate, false);
+        if (guest != null) {
+            TextView group = text(c, R.string.nav_title, 13, ACCENT);
+            medium(group); group.setGravity(Gravity.START); pad(group,6,14,6,4);
+            if (android.os.Build.VERSION.SDK_INT >= 28) group.setAccessibilityHeading(true);
+            body.addView(group);
+            TextView network = new TextView(c);
+            network.setTextSize(12); network.setTextColor(MUTED);
+            pad(network,6,0,6,8); body.addView(network);
+            Runnable refresh = new Runnable() {
+                @Override public void run() {
+                    network.setText(guest.network());
+                    if (window.isShowing()) network.postDelayed(this, 2000);
+                }
+            };
+            refresh.run();
+            window.setOnDismissListener(() -> network.removeCallbacks(refresh));
+            int[] actions = {R.id.quick_control,R.id.quick_notifications,R.id.quick_wifi,
+                    R.id.quick_location,R.id.quick_assist,R.id.quick_restart};
+            int[] names = {R.string.nav_control,R.string.nav_notifications,R.string.nav_wifi,
+                    R.string.nav_location,R.string.nav_enable_assist,R.string.nav_restart};
+            int[] art = {R.drawable.nav_control,R.drawable.action_notifications,R.drawable.nav_wifi,
+                    R.drawable.nav_location,R.drawable.nav_assist,R.drawable.nav_restart};
+            addTiles(c, body, window, handler, actions, names, art, panelRunning, navigate, true);
+            network.postDelayed(refresh, 2000);
+        }
+        sheet.measure(View.MeasureSpec.makeMeasureSpec(w,View.MeasureSpec.EXACTLY),View.MeasureSpec.UNSPECIFIED);
+        int h=Math.min(sheet.getMeasuredHeight(),visible.height()-2*margin); window.setHeight(h);
+        int x=visible.centerX()-w/2, y=visible.centerY()-h/2;
+        if (anchor != null && anchor.isAttachedToWindow()) {
+            int[] pos=new int[2]; anchor.getLocationOnScreen(pos);
+            x=pos[0]+anchor.getWidth()/2-w/2;
+            int gap=dp(c,8), below=pos[1]+anchor.getHeight()+gap;
+            y=below+h<=visible.bottom-margin?below:pos[1]-gap-h;
+        }
+        x=Math.max(visible.left+margin,Math.min(x,visible.right-margin-w));
+        y=Math.max(visible.top+margin,Math.min(y,visible.bottom-margin-h));
+        window.showAtLocation(root,Gravity.TOP|Gravity.LEFT,x,y);
+        return window;
+    }
+
+    private static void addTiles(Activity c, LinearLayout body, PopupWindow window, Action handler,
+                                 int[] ids, int[] labels, int[] icons,
+                                 boolean panelRunning, boolean navigate, boolean guestOnly) {
         for (int i=0; i<ids.length; ) {
             LinearLayout row = new LinearLayout(c); row.setBaselineAligned(false);
             LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(-1,-2);
             if (i>0) rowLp.topMargin = dp(c,6); body.addView(row,rowLp);
             for (int col=0; col<2; col++,i++) {
-                final int id=ids[i]; boolean enabled=i>=3 || navigate;
+                final int id=ids[i];
+                boolean enabled=guestOnly || i<3 ? navigate : id!=R.id.power_off || panelRunning;
+                boolean power=id==R.id.power_off || id==R.id.quick_restart;
                 LinearLayout tile = new LinearLayout(c) {
                     @Override public void onInitializeAccessibilityNodeInfo(AccessibilityNodeInfo info) {
                         super.onInitializeAccessibilityNodeInfo(info); info.setClassName(Button.class.getName());
@@ -74,22 +121,14 @@ final class PanelControls {
                 };
                 tile.setId(id); tile.setGravity(Gravity.CENTER); tile.setOrientation(LinearLayout.VERTICAL);
                 tile.setBackground(press(c,TILE,14)); tile.setMinimumHeight(dp(c,64)); pad(tile,4,8,4,8);
-                tile.addView(icon(c,icons[i],i<3?ACCENT:i==5?RED:MUTED),dp(c,21),dp(c,21));
-                TextView label=text(c,labels[i],13,i==5?RED:INK); label.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+                tile.addView(icon(c,icons[i],power?RED:(i<3&&!guestOnly)?ACCENT:MUTED),dp(c,21),dp(c,21));
+                TextView label=text(c,labels[i],13,power?RED:INK); label.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
                 pad(label,0,4,0,0); tile.addView(label); tile.setContentDescription(c.getString(labels[i]));
                 tile.setOnClickListener(v -> { window.dismiss(); handler.run(id); }); tile.setFocusable(enabled);
                 tile.setEnabled(enabled); tile.setAlpha(enabled?1f:.4f);
                 LinearLayout.LayoutParams cell=new LinearLayout.LayoutParams(0,-1,1); if(col!=0) cell.leftMargin=dp(c,6); row.addView(tile,cell);
             }
         }
-        sheet.measure(View.MeasureSpec.makeMeasureSpec(w,View.MeasureSpec.EXACTLY),View.MeasureSpec.UNSPECIFIED);
-        int h=Math.min(sheet.getMeasuredHeight(),visible.height()-2*margin); window.setHeight(h);
-        int[] pos=new int[2]; anchor.getLocationOnScreen(pos);
-        int x=Math.max(visible.left+margin,Math.min(pos[0]+anchor.getWidth()/2-w/2,visible.right-margin-w));
-        int gap=dp(c,8), below=pos[1]+anchor.getHeight()+gap;
-        int y=below+h<=visible.bottom-margin?below:pos[1]-gap-h;
-        y=Math.max(visible.top+margin,Math.min(y,visible.bottom-margin-h));
-        window.showAtLocation(root,Gravity.TOP|Gravity.LEFT,x,y);
     }
 
     static View powerPage(Context c, int state, Runnable action) {

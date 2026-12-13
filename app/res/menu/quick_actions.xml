@@ -8,4 +8,12 @@
     <item android:id="@+id/pick_ipa" android:title="@string/pick_ipa" />
     <item android:id="@+id/panel_settings" android:title="@string/panel_settings" />
     <item android:id="@+id/power_off" android:title="@string/power_off" />
+    <group android:id="@+id/guest_system_actions">
+        <item android:id="@+id/quick_control" android:title="@string/nav_control" />
+        <item android:id="@+id/quick_notifications" android:title="@string/nav_notifications" />
+        <item android:id="@+id/quick_wifi" android:title="@string/nav_wifi" />
+        <item android:id="@+id/quick_location" android:title="@string/nav_location" />
+        <item android:id="@+id/quick_assist" android:title="@string/nav_enable_assist" />
+        <item android:id="@+id/quick_restart" android:title="@string/nav_restart" />
+    </group>
 </menu>

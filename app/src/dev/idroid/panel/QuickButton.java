@@ -26,11 +26,6 @@ final class QuickButton extends ImageButton {
     private float downX, downY, fromX, fromY, dragX, dragY, heightFraction;
     private int insetLeft, insetTop, insetRight, insetBottom;
     private boolean active, pressing, dragging, dockRight;
-    private final Runnable longPress = () -> {
-        if (!active || !pressing || dragging || !isEnabled()) return;
-        pressing = false;
-        performLongClick();
-    };
 
     private final SharedPreferences.OnSharedPreferenceChangeListener visibilityListener = (prefs, key) -> {
         if (PanelSettings.isButtonVisibility(key)) place();
@@ -99,7 +94,6 @@ final class QuickButton extends ImageButton {
     }
 
     private void cancelTouch() {
-        removeCallbacks(longPress);
         pressing = dragging = false;
     }
 
@@ -124,11 +118,9 @@ final class QuickButton extends ImageButton {
             case MotionEvent.ACTION_DOWN:
                 downX = x; downY = y; fromX = posX; fromY = posY; dragging = false;
                 pressing = true;
-                if (isLongClickable()) postDelayed(longPress, ViewConfiguration.getLongPressTimeout());
                 break;
             case MotionEvent.ACTION_MOVE:
                 if (pressing && Math.hypot(x - downX, y - downY) > slop) {
-                    removeCallbacks(longPress);
                     pressing = false;
                     dragging = true;
                 }
@@ -138,7 +130,6 @@ final class QuickButton extends ImageButton {
                 }
                 break;
             case MotionEvent.ACTION_UP:
-                removeCallbacks(longPress);
                 if (!dragging) {
                     if (pressing) performClick();
                     pressing = false;
