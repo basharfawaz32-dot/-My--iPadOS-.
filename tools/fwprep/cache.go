@@ -859,15 +859,14 @@ func patchCache(dir string) error {
 	return saveRestoreFiles(dir)
 }
 
-// A watch's root prepared by an older fwprep gets the code patches added since, before a
-// boot (`fwprep job`): the cache's files are patched in place, as `cache -patch-only` does,
-// once for each version of the list (a patch already made is left). The Data volume is not
-// touched. The phone's roots are left as they are: their list has no patch that a root made
-// by an older fwprep lacks and needs.
-const watchCachePatchVersion = "2\n" // 1: the empty face gallery; 2: appsRestoreFile
+// A phone's or a watch's root prepared by an older fwprep gets the code patches added since,
+// before a boot (`fwprep job`): the cache's files are patched in place, as `cache -patch-only`
+// does, once for each version of the list (a patch already made is left). The Data volume is
+// not touched. macOS has its own cache below.
+const cachePatchVersion = "3\n" // 1: the empty face gallery; 2: appsRestoreFile; 3: NeutrinoCore's software renderer on a phone
 
-func refreshWatchCachePatches(root string) error {
-	if !isWatch(root) {
+func refreshCachePatches(root string) error {
+	if isMac(root) {
 		return nil
 	}
 	dir := filepath.Join(root, "System/Library/Caches/com.apple.dyld")
@@ -875,7 +874,7 @@ func refreshWatchCachePatches(root string) error {
 		return nil // no cache yet: an install prepares it with this list
 	}
 	stamp := filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version")
-	if b, err := os.ReadFile(stamp); err == nil && string(b) == watchCachePatchVersion {
+	if b, err := os.ReadFile(stamp); err == nil && string(b) == cachePatchVersion {
 		return nil
 	}
 	if err := patchCache(dir); err != nil {
@@ -884,7 +883,7 @@ func refreshWatchCachePatches(root string) error {
 	if err := os.MkdirAll(filepath.Dir(stamp), 0o755); err != nil {
 		return err
 	}
-	return writeFileAtomic(stamp, []byte(watchCachePatchVersion))
+	return writeFileAtomic(stamp, []byte(cachePatchVersion))
 }
 
 const macCachePatchVersion = "mac-2\n" // mac-1: libmalloc fallback; mac-2: .resolve/33, umask perms, 8-bit FB, LaunchAgents prune
