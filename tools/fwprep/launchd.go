@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v11\n"
+const launchdPruneVersion = "p1-2-v12\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -139,11 +139,9 @@ var launchdDisabledLabels = []string{
 	"com.apple.sirittsd",
 	"com.apple.corespeechd",
 	"com.apple.generativeexperiencesd",
-	"com.apple.siriactionsd",
 	"com.apple.ospredictiond",
 	"com.apple.intelligentroutingd",
 	"com.apple.milod",
-	"com.apple.linkd",
 
 	// Cellular / Telephony / FaceTime / iMessage / Voicemail.
 	"com.apple.CommCenter",
@@ -282,6 +280,14 @@ var launchdDisabledLabels = []string{
 //	shows nothing, and an app's activity never shows on the Lock Screen.
 //	com.apple.photoanalysisd: the Photos widget asks it for featured photos and memories.
 //	Without this on-demand service the widget stays on its gray placeholder.
+//	com.apple.siriactionsd, com.apple.linkd: App Intents. A Control widget's extension makes
+//	its control's action (LaunchAppIntent, LaunchCalculatorOpenIntent, StartTimerControlIntent,
+//	BarcodeScannerIntent) a CHSIntentReference, and VoiceShortcutClient asks siriactionsd
+//	(com.apple.siri.VoiceShortcuts.xpc) and linkd (com.apple.linkd.autoShortcut) for it.
+//	With both disabled the connection is invalidated, the reference is nil and the extension
+//	stops: "WidgetKit/ControlAction.swift:58: Fatal error: Can't create CHSIntentReference
+//	from LaunchAppIntent: nilError", three rounds of every Control widget at each boot
+//	(issues #703, #959). Both start only when asked for.
 var launchdReenabledLabels = []string{
 	"com.apple.videocodecd",
 	"com.apple.nanoregistryd",
@@ -295,6 +301,8 @@ var launchdReenabledLabels = []string{
 	"com.apple.donotdisturbd",
 	"com.apple.liveactivitiesd",
 	"com.apple.photoanalysisd",
+	"com.apple.siriactionsd",
+	"com.apple.linkd",
 }
 
 // Poster (wallpaper) AppExtensions removed from launchd.plist's AppExtensions table. None:

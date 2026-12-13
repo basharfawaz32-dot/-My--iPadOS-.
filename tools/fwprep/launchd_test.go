@@ -115,9 +115,9 @@ func TestDNSJob(t *testing.T) {
 }
 
 // `fwprep job` restores previously pruned jobs and extensions without a firmware install.
-// v7 predates eager chronod, and v10 still disabled photoanalysisd.
+// v7 predates eager chronod, v10 still disabled photoanalysisd, and v11 siriactionsd and linkd.
 func TestJobRepruneOldRoot(t *testing.T) {
-	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", ""} {
+	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", ""} {
 		repruneOldRoot(t, stamp)
 	}
 }
@@ -514,6 +514,46 @@ func TestSharingdServesTheShareSheet(t *testing.T) {
 	}
 	if _, off := disabled["com.apple.sharingd"]; off {
 		t.Error("sharingd still disabled on a root that had it so")
+	}
+}
+
+// siriactionsd and linkd are not disabled: a Control widget's action is made a
+// CHSIntentReference through them, and an old root that has them disabled gets them back.
+func TestControlWidgetIntentDaemons(t *testing.T) {
+	labels := []string{"com.apple.siriactionsd", "com.apple.linkd"}
+	for _, l := range launchdDisabledLabels {
+		for _, want := range labels {
+			if l == want {
+				t.Fatalf("%s is in launchdDisabledLabels", want)
+			}
+		}
+	}
+	db := filepath.Join(t.TempDir(), "com.apple.xpc.launchd")
+	if err := os.MkdirAll(db, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old, err := plist.MarshalIndent(map[string]any{labels[0]: true, labels[1]: true}, plist.XMLFormat, "\t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(db, "disabled.plist"), old, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := disableDaemons(db, false); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(db, "disabled.plist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var disabled map[string]any
+	if _, err := plist.Unmarshal(raw, &disabled); err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range labels {
+		if _, off := disabled[l]; off {
+			t.Errorf("%s still disabled on a root that had it so", l)
+		}
 	}
 }
 
