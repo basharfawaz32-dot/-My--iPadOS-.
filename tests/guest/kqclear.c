@@ -1,25 +1,28 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <sys/event.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
-static void *churn_fd(void *arg) {
-  int fd = *(int *)arg;
-  for (int i = 0; i < 200; ++i) {
-    int sp[2];
-    if (i & 1) close(fd);
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0) {
-      if (sp[0] != fd) {
-        (void)dup2(sp[0], fd);
-        close(sp[0]);
-      }
-      close(sp[1]);
-    }
+struct race {
+  int fd, replacement;
+  atomic_int go;
+};
+
+// Puts the replacement under the racing number once, as soon as the main thread starts
+// registering on it.
+static void *replace_fd(void *arg) {
+  struct race *r = arg;
+  while (!atomic_load_explicit(&r->go, memory_order_acquire)) {
   }
+  assert(dup2(r->replacement, r->fd) == r->fd);
   return NULL;
 }
 
@@ -56,39 +59,51 @@ int main(void) {
   close(s[0]);
   close(s[1]);
 
-  // Concurrent EVFILT_READ registration and descriptor replacement must not leak knotes
-  // or break subsequent registrations when the fd number is reused. Each round races on a
-  // descriptor number never watched before (below kEdgeFdMin, 900), so its first
-  // registration is the one racing fd_closed. No EV_DELETE runs before the check, so a
-  // registration the race left behind shows.
+  // Concurrent EVFILT_READ registration and descriptor replacement must not leak a watch
+  // on the replaced socket. Each round races one dup2 onto a descriptor number never
+  // watched before (below kEdgeFdMin, 900), so the first registration on it is the one
+  // racing fd_closed. The replacement's peer stays open and idle, so a watch on the new
+  // socket reports nothing; the old socket's peer stays open too, so a byte written to it
+  // reports only through a watch the race left on the old socket. That is checked before
+  // any other close or dup2 on the number could clean such a watch up.
+  signal(SIGPIPE, SIG_IGN);  // with no watch holding it, the old socket is gone
   int tq = kqueue();
   assert(tq >= 0);
   int sp[2];
-  for (int round = 0; round < 8; ++round) {
-    int shared_fd = 700 + round;
-    assert(fcntl(shared_fd, F_GETFD) < 0);
-    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
-    assert(dup2(sp[0], shared_fd) == shared_fd);
-    close(sp[0]);
-    close(sp[1]);
+  for (int round = 0; round < 64; ++round) {
+    int old_sp[2], new_sp[2];
+    struct race r = {.fd = 700 + round};
+    assert(fcntl(r.fd, F_GETFD) < 0);
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, old_sp) == 0);
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, new_sp) == 0);
+    assert(dup2(old_sp[0], r.fd) == r.fd);
+    close(old_sp[0]);
+    r.replacement = new_sp[0];
     pthread_t th;
-    assert(pthread_create(&th, NULL, churn_fd, &shared_fd) == 0);
-    for (int i = 0; i < 200; ++i) {
-      EV_SET(&change, shared_fd, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, NULL);
+    assert(pthread_create(&th, NULL, replace_fd, &r) == 0);
+    atomic_store_explicit(&r.go, 1, memory_order_release);
+    for (int i = 0; i < 4; ++i) {
+      EV_SET(&change, r.fd, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, NULL);
       (void)kevent(tq, &change, 1, NULL, 0, NULL);
     }
     pthread_join(th, NULL);
-    // Replace the descriptor once more. Closing it drops every watch on it, so the new
-    // socket under the same number (its peer still open, nothing written) reports nothing
-    // and has no registration to delete.
-    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
-    assert(dup2(sp[0], shared_fd) == shared_fd);
+    (void)write(old_sp[1], "w", 1);
     assert(kevent(tq, NULL, 0, &event, 1, &quiet) == 0);
-    EV_SET(&change, shared_fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
-    assert(kevent(tq, &change, 1, NULL, 0, NULL) < 0);
-    close(shared_fd);
+
+    // Replacing the descriptor again drops every watch on it: nothing is left to delete.
+    // With EV_RECEIPT the error comes back as an event whatever the kernel does with
+    // errors that have no room in the event list.
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+    assert(dup2(sp[0], r.fd) == r.fd);
+    EV_SET(&change, r.fd, EVFILT_READ, EV_DELETE | EV_RECEIPT, 0, 0, NULL);
+    assert(kevent(tq, &change, 1, &event, 1, &quiet) == 1);
+    assert((event.flags & EV_ERROR) && event.ident == (uintptr_t)r.fd && event.data == ENOENT);
+    close(r.fd);
     close(sp[0]);
     close(sp[1]);
+    close(old_sp[1]);
+    close(new_sp[0]);
+    close(new_sp[1]);
   }
   assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
   assert(write(sp[1], "z", 1) == 1);
