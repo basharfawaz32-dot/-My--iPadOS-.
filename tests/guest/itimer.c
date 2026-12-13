@@ -72,6 +72,11 @@ int main(void) {
   assert(setitimer(ITIMER_REAL, &off, ro) == -1 && errno == EFAULT);
   assert(armed_for(ITIMER_REAL, 99999000));
   assert(getitimer(ITIMER_REAL, ro) == -1 && errno == EFAULT);
+  // An unreadable new value fails before the old value is copied out.
+  assert(mprotect(ro, 16384, PROT_NONE) == 0);
+  old = off;
+  assert(setitimer(ITIMER_REAL, ro, &old) == -1 && errno == EFAULT);
+  assert(old.it_value.tv_sec == 0 && armed_for(ITIMER_REAL, 99999000));
   assert(setitimer(ITIMER_REAL, &off, NULL) == 0 && !armed_for(ITIMER_REAL, 1));
   munmap(ro, 16384);
 
