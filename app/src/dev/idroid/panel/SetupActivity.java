@@ -329,6 +329,10 @@ public final class SetupActivity extends Activity {
     private void gpu() {
         title.setText(words(getText(R.string.gpu_title)));
         text(body, getString(R.string.gpu_body), 16, WHITE);
+        if (!Gpu.supportsHost()) {
+            item(R.string.gpu_title, getString(R.string.gpu_old_android), AMBER);
+            return;
+        }
         if (gpuFor != Device.current(this) && !probing) gpu = null;
         if (gpu == null) {
             ProgressBar spinner = new ProgressBar(this);

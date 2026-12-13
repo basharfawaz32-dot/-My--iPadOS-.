@@ -71,6 +71,9 @@ class DisplayOut {
   // 120 Hz presentation with async release-fence feedback can legitimately keep 5-6 images
   // in flight at once (app/jni/display.c caches up to kBuffers = 16).
   static constexpr int32_t kImages = 8;
+  // One ID scheme per link. Android 11 has no AHardwareBuffer_getId.
+  using GetId = int (*)(const AHardwareBuffer*, uint64_t*);
+  const GetId get_id_ = reinterpret_cast<GetId>(dlsym(RTLD_DEFAULT, "AHardwareBuffer_getId"));
 
   AImageReader* make_reader(ANativeWindow** window) {
     const uint64_t usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
@@ -90,7 +93,7 @@ class DisplayOut {
         }};
     if (AImageReader_getWindow(reader, window) != AMEDIA_OK || !*window ||
         AImageReader_setImageListener(reader, &listener) != AMEDIA_OK ||
-        AImageReader_setBufferRemovedListener(reader, &removed) != AMEDIA_OK) {
+        (!get_id_ && AImageReader_setBufferRemovedListener(reader, &removed) != AMEDIA_OK)) {
       say_("the display: cannot set up the image reader");
       AImageReader_delete(reader);
       return nullptr;
@@ -122,7 +125,7 @@ class DisplayOut {
       }
       drop = take_fallback_buffers_locked(discard);
     }
-    AImageReader_setBufferRemovedListener(discard, nullptr);
+    if (!get_id_) AImageReader_setBufferRemovedListener(discard, nullptr);
     release_buffers(drop);
     AImageReader_delete(discard);
     return replaced;
@@ -164,15 +167,11 @@ class DisplayOut {
     if (release) AHardwareBuffer_release(release);
   }
 
-  // AHardwareBuffer_getId was added in API 31 (Android 12); resolve it dynamically so
-  // gpu-host links on Android 10/11 (API 29/30). When unavailable, assign a monotonic ID
-  // per live (reader, AHardwareBuffer*) and retain a reference until onBufferRemoved or
-  // reader/link teardown so a recycled buffer address cannot alias a cached ID.
+  // Without platform IDs, retain each live buffer until its reader removes it or
+  // the link ends. A recycled address must never reuse an ID the app may have cached.
   uint64_t buffer_id_locked(AImageReader* source, AHardwareBuffer* buffer) {
-    using GetId = int (*)(const AHardwareBuffer*, uint64_t*);
-    static const GetId get_id = reinterpret_cast<GetId>(dlsym(RTLD_DEFAULT, "AHardwareBuffer_getId"));
     uint64_t id = 0;
-    if (get_id && get_id(buffer, &id) == 0 && id != 0) return id;
+    if (get_id_) return get_id_(buffer, &id) == 0 ? id : 0;
     const auto key = std::make_pair(source, buffer);
     auto it = fallback_ids_.find(key);
     if (it != fallback_ids_.end()) return it->second;
@@ -208,6 +207,13 @@ class DisplayOut {
       return;
     }
     const uint64_t id = buffer_id_locked(source, buffer);
+    if (!id) {
+      // A transient platform error must not mix native and generated IDs.
+      if (++failures_ <= 5) say_("the display: cannot get a buffer ID");
+      AImage_deleteAsync(image, fence);
+      ++dropped_;
+      return;
+    }
     bool ok = true;
     if (!sent_.count(id)) {
       AHardwareBuffer_Desc d = {};
