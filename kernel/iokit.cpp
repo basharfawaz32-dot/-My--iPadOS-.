@@ -1359,56 +1359,6 @@ void front_unlock() {
 // so the panel link has nothing to read of it.
 std::atomic<bool> g_front_on_host{false};
 
-// `*copied` (with by_host): the host's display holds the picture in a buffer of its own, and
-// reads the surface no more. `since_ns` (with by_host): when the compositor gave the swap, which
-// the host times its part of the frame from (kernel/gpu_link.h's kPresent).
-void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* copied = nullptr,
-             uint64_t since_ns = 0) {
-  if (copied) *copied = false;
-  if (surface_id != g_front.id) {
-    iosurface::Props lay;
-    void* base = nullptr;
-    if (!iosurface::hold(surface_id, &lay, &base)) {
-      ILOG(kMissing, "framebuffer: swap %u names surface %u, which does not exist", swap_id, surface_id);
-      return;
-    }
-    uint32_t w = static_cast<uint32_t>(lay.width), h = static_cast<uint32_t>(lay.height);
-    const bool rgba16f = lay.pixel_format == 0x52476841 && lay.bytes_per_element == 8;  // RGhA
-    const uint64_t bpp = rgba16f ? 8 : 4;
-    const uint64_t row_bytes = uint64_t{w} * bpp;
-    uint64_t tail_rows = 0;
-    const bool valid_layout =
-        w && h && w <= 8192 && h <= 8192 && (rgba16f || lay.bytes_per_element == 4) &&
-        lay.plane_count == 0 && lay.offset == 0 && lay.element_width == 1 && lay.element_height == 1 &&
-        lay.bytes_per_row >= row_bytes &&
-        !__builtin_mul_overflow(uint64_t{h - 1}, lay.bytes_per_row, &tail_rows) &&
-        tail_rows <= lay.alloc_size && row_bytes <= lay.alloc_size - tail_rows;
-    if (!valid_layout) {
-      ILOG(kMissing,
-           "framebuffer: swap %u surface %u invalid layout (%ux%u, bpe=%u, stride=%llu, planes=%u, elem=%ux%u, alloc=%llu)",
-           swap_id, surface_id, w, h, lay.bytes_per_element,
-           static_cast<unsigned long long>(lay.bytes_per_row), lay.plane_count,
-           lay.element_width, lay.element_height, static_cast<unsigned long long>(lay.alloc_size));
-      iosurface::unhold(surface_id);
-      return;
-    }
-    uint32_t old;
-    {
-      std::lock_guard<std::mutex> hold(g_front.lock);
-      old = g_front.id;
-      g_front.id = surface_id;
-      g_front.picture = {static_cast<const uint8_t*>(base), w, h, lay.bytes_per_row, rgba16f};
-    }
-    if (old) iosurface::unhold(old);
-  }
-  hostlink::set_scanout(front_lock, front_unlock);
-  // The GPU's picture, where the host shows those: the surface's pages are not read at all.
-  const uint64_t period_ns = hostlink::g_refresh_hz > 0 ? 1000000000ull / hostlink::g_refresh_hz : 0;
-  const bool on_host = by_host && gpu::present_surface(surface_id, copied, since_ns, period_ns);
-  g_front_on_host.store(on_host);
-  if (!on_host) hostlink::changed();
-}
-
 // A swap names, for each layer, a shared event to wait on and one to signal: the GPU's work
 // on the layer's surface gives the first its value once the picture is in it, and the
 // display gives the second its value once the surface is off the glass, which is what the
@@ -1432,6 +1382,92 @@ struct Swap {
 };
 // How long a swap waits for its picture before it is shown as it is.
 constexpr uint32_t kSwapWaitMs = 1000;
+
+// Hold a new front buffer before sending it to the host, but publish its pixels to
+// the panel link only after the GPU wait. Never hold g_front.lock across the wait.
+bool prepare_picture(uint32_t swap_id, uint32_t surface_id, hostlink::Picture* picture) {
+  iosurface::Props lay;
+  void* base = nullptr;
+  if (!iosurface::hold(surface_id, &lay, &base)) {
+    ILOG(kMissing, "framebuffer: swap %u names surface %u, which does not exist", swap_id, surface_id);
+    return false;
+  }
+  uint32_t w = static_cast<uint32_t>(lay.width), h = static_cast<uint32_t>(lay.height);
+  const bool rgba16f = lay.pixel_format == 0x52476841 && lay.bytes_per_element == 8;  // RGhA
+  const uint64_t bpp = rgba16f ? 8 : 4;
+  const uint64_t row_bytes = uint64_t{w} * bpp;
+  uint64_t tail_rows = 0;
+  const bool valid_layout =
+      w && h && w <= 8192 && h <= 8192 && (rgba16f || lay.bytes_per_element == 4) &&
+      lay.plane_count == 0 && lay.element_width == 1 && lay.element_height == 1 &&
+      lay.bytes_per_row >= row_bytes &&
+      !__builtin_mul_overflow(uint64_t{h - 1}, lay.bytes_per_row, &tail_rows) &&
+      tail_rows <= lay.alloc_size && row_bytes <= lay.alloc_size - tail_rows;
+  if (!valid_layout) {
+    ILOG(kMissing,
+         "framebuffer: swap %u surface %u invalid layout (%ux%u, bpe=%u, stride=%llu, planes=%u, elem=%ux%u, alloc=%llu)",
+         swap_id, surface_id, w, h, lay.bytes_per_element,
+         static_cast<unsigned long long>(lay.bytes_per_row), lay.plane_count,
+         lay.element_width, lay.element_height, static_cast<unsigned long long>(lay.alloc_size));
+    iosurface::unhold(surface_id);
+    return false;
+  }
+  *picture = {static_cast<const uint8_t*>(base), w, h, lay.bytes_per_row, rgba16f};
+  return true;
+}
+
+void wait_failed(uint32_t id, const SwapEvent& e) {
+  ILOG(kMissing, "framebuffer: swap %u is shown before its event %llu reached %llu", id,
+       (unsigned long long)e.name, (unsigned long long)e.value);
+}
+
+// A null swap is the synchronous, CPU-only path. Return true when the host
+// copied the picture, with any signals it already posted removed from the swap.
+bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool combine = false) {
+  using Result = gpulink::SwapResult;
+  const bool changed = surface_id != g_front.id;
+  hostlink::Picture picture{};
+  const bool valid = surface_id && (!changed || prepare_picture(swap_id, surface_id, &picture));
+  const uint64_t period_ns = hostlink::g_refresh_hz > 0 ? 1000000000ull / hostlink::g_refresh_hz : 0;
+  Result result = Result::Separate;
+  if (swap && valid && combine && swap->waits.size() == 1 && swap->signals.size() == 1) {
+    const auto& w = swap->waits.front();
+    const auto& s = swap->signals.front();
+    result = gpu::swap_surface(surface_id, swap->queued_ns, period_ns, w.name, w.value, kSwapWaitMs, s.name, s.value);
+    if (result == Result::WaitFailed) wait_failed(swap_id, w);
+    if (result == Result::Released) {
+      swap->signals.clear();
+      static bool reported = false;
+      if (!reported) {
+        ILOG(kFrames, "framebuffer: GPU host combined wait, present and release");
+        reported = true;
+      }
+    }
+  }
+  if (swap && result == Result::Separate) {
+    for (const SwapEvent& e : swap->waits)
+      if (!gpu::event_wait(e.name, e.value, kSwapWaitMs)) wait_failed(swap_id, e);
+  }
+  if (!valid) return false;
+  if (changed) {
+    uint32_t old;
+    {
+      std::lock_guard<std::mutex> hold(g_front.lock);
+      old = g_front.id;
+      g_front.id = surface_id;
+      g_front.picture = picture;
+    }
+    if (old) iosurface::unhold(old);
+  }
+  hostlink::set_scanout(front_lock, front_unlock);
+  bool copied = result == Result::Copied || result == Result::Released;
+  bool on_host = copied || result == Result::Held;
+  if (swap && (result == Result::Separate || result == Result::WaitFailed))
+    on_host = gpu::present_surface(surface_id, &copied, swap->queued_ns, period_ns);
+  g_front_on_host.store(on_host);
+  if (!on_host) hostlink::changed();
+  return copied;
+}
 
 std::mutex g_swaps_lock;
 std::condition_variable g_swaps_changed;
@@ -1503,12 +1539,8 @@ void* show_swaps(void*) {
     }
     const bool trace_frames = log_on(Log::kFrames);
     const uint64_t taken_ms = trace_frames ? frames_now_ms() : 0;
-    for (const SwapEvent& e : swap.waits)
-      if (!gpu::event_wait(e.name, e.value, kSwapWaitMs))
-        ILOG(kMissing, "framebuffer: swap %u is shown before its event %llu reached %llu", swap.id,
-             (unsigned long long)e.name, (unsigned long long)e.value);
-    bool copied = false;
-    if (swap.surface) present(swap.id, swap.surface, true, &copied, swap.queued_ns);
+    // A previous surface still on the glass must be released first.
+    const bool copied = present(swap.id, swap.surface, &swap, shown.empty() && g_front_on_host.load());
     if (swap.held) iosurface::unhold(swap.surface);
     if (trace_frames) frames_note(taken_ms, swap.queued_ns / 1000000);
     // The surfaces of the swap before are off the glass.
