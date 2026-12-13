@@ -8,6 +8,7 @@ import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
+import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -20,6 +21,7 @@ import android.provider.Settings;
 import android.text.InputType;
 import android.text.TextUtils;
 import android.util.DisplayMetrics;
+import android.util.TypedValue;
 import android.view.Display;
 import android.view.Gravity;
 import android.view.View;
@@ -466,20 +468,23 @@ public final class SettingsActivity extends Activity {
                 getString(devOn ? R.string.mac_desktop_check_dev_on : R.string.mac_desktop_check_dev_off),
                 devOn ? GREEN : ui.warn);
         if (!devOn) {
-            ui.button(envBody, getString(R.string.phantom_open_about),
+            cardButton(envBody, getString(R.string.phantom_open_about),
                     v -> openSettingsAction(Settings.ACTION_DEVICE_INFO_SETTINGS));
         }
         ui.check(envBody, getString(R.string.mac_desktop_check_adb),
                 getString(adbOn ? R.string.mac_desktop_check_adb_on : R.string.mac_desktop_check_adb_off),
                 adbOn ? GREEN : ui.warn);
         if (devOn && !adbOn) {
-            ui.button(envBody, getString(R.string.phantom_open_devoptions),
+            cardButton(envBody, getString(R.string.phantom_open_devoptions),
                     v -> openSettingsAction(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS));
         }
-        ui.check(envBody, getString(R.string.mac_desktop_check_display),
-                ext != null ? getString(R.string.mac_desktop_check_display_found, describeDisplay(ext))
-                        : getString(R.string.mac_desktop_check_display_none),
-                ext != null ? GREEN : GREY);
+        if (ext != null) {
+            ui.check(envBody, getString(R.string.mac_desktop_check_display),
+                    getString(R.string.mac_desktop_check_display_found, describeDisplay(ext)), GREEN);
+        } else {
+            neutralCheckRow(envBody, getString(R.string.mac_desktop_check_display),
+                    getString(R.string.mac_desktop_check_display_none));
+        }
 
         // 2. Computer setup guide (scrcpy)
         if (!cfg.setupDone || showDesktopSetup) {
@@ -496,19 +501,26 @@ public final class SettingsActivity extends Activity {
                 TextView linuxNote = ui.label(setupBody, getString(R.string.mac_desktop_setup_linux_note), 13, GREY);
                 linuxNote.setPadding(0, dp(8), 0, 0);
             }
-            LinearLayout actions = new LinearLayout(this);
-            actions.setOrientation(LinearLayout.HORIZONTAL);
-            actions.setPadding(0, dp(8), 0, 0);
-            ui.button(actions, getString(R.string.mac_desktop_setup_releases),
+            Button releasesBtn = cardButton(setupBody, getString(R.string.mac_desktop_setup_releases),
                     v -> UpdateCheck.open(this, MacDesktop.SCRCPY_RELEASES_URL));
-            Button doneBtn = ui.button(actions, getString(R.string.mac_desktop_setup_done), v -> {
+            LinearLayout.LayoutParams relLp = (LinearLayout.LayoutParams) releasesBtn.getLayoutParams();
+            relLp.width = LinearLayout.LayoutParams.MATCH_PARENT;
+            relLp.topMargin = dp(12);
+            relLp.rightMargin = 0;
+            releasesBtn.setLayoutParams(relLp);
+
+            Button doneBtn = ui.button(setupBody, getString(R.string.mac_desktop_setup_done), v -> {
                 cfg.setupDone = true;
                 showDesktopSetup = false;
                 MacDesktopPrefs.save(this, cfg);
                 render();
             });
             ui.primary(doneBtn);
-            setupBody.addView(actions);
+            LinearLayout.LayoutParams doneLp = (LinearLayout.LayoutParams) doneBtn.getLayoutParams();
+            doneLp.width = LinearLayout.LayoutParams.MATCH_PARENT;
+            doneLp.topMargin = dp(8);
+            doneLp.rightMargin = 0;
+            doneBtn.setLayoutParams(doneLp);
         } else {
             LinearLayout setupRow = group(null);
             row(setupRow, getString(R.string.mac_desktop_setup_reopen),
@@ -603,6 +615,40 @@ public final class SettingsActivity extends Activity {
         ui.footer(opts, getString(R.string.mac_desktop_footer));
     }
 
+    /** Secondary button placed inside a card (#1C1C1E): use black background so it stands out. */
+    private Button cardButton(LinearLayout parent, String label, View.OnClickListener click) {
+        Button b = ui.button(parent, label, click);
+        b.setBackgroundTintList(ColorStateList.valueOf(ui.bg));
+        return b;
+    }
+
+    /** Neutral bullet row matching ui.check() alignment without showing a warning '!' mark. */
+    private void neutralCheckRow(LinearLayout parent, String heading, String detail) {
+        LinearLayout row = new LinearLayout(this);
+        TextView mark = new TextView(this);
+        mark.setText("\u2022");
+        mark.setTextColor(GREY);
+        mark.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+        mark.setTypeface(Typeface.DEFAULT_BOLD);
+        mark.setMinWidth(dp(28));
+        row.addView(mark);
+        LinearLayout words = new LinearLayout(this);
+        words.setOrientation(LinearLayout.VERTICAL);
+        TextView l = new TextView(this);
+        l.setText(heading);
+        l.setTextColor(WHITE);
+        l.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        l.setTypeface(Typeface.DEFAULT_BOLD);
+        words.addView(l);
+        TextView f = new TextView(this);
+        f.setText(detail);
+        f.setTextColor(GREY);
+        f.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        words.addView(f);
+        row.addView(words, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        parent.addView(row, ui.wrap(dp(16)));
+    }
+
     /**
      * Renders a dark code block with an OS switcher (macOS | Windows | Linux) pinned to its
      * top-right corner, plus Copy (and optional Share) actions below.
@@ -623,6 +669,9 @@ public final class SettingsActivity extends Activity {
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
         TextView headTitle = ui.label(header, headerLabel, 12, GREY);
+        headTitle.setSingleLine(true);
+        headTitle.setEllipsize(TextUtils.TruncateAt.END);
+        headTitle.setPadding(0, 0, dp(8), 0);
         headTitle.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
 
         LinearLayout osTabs = new LinearLayout(this);
@@ -637,10 +686,11 @@ public final class SettingsActivity extends Activity {
             boolean active = os == selected;
             TextView pill = new TextView(this);
             pill.setText(os.label);
+            pill.setSingleLine(true);
             pill.setTextSize(11);
             pill.setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
             pill.setTextColor(active ? Color.BLACK : GREY);
-            pill.setPadding(dp(8), dp(4), dp(8), dp(4));
+            pill.setPadding(dp(7), dp(4), dp(7), dp(4));
             if (active) {
                 GradientDrawable pillBg = new GradientDrawable();
                 pillBg.setColor(ui.accent);
