@@ -182,6 +182,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private boolean mouseHasLast;
     private float mouseLastX, mouseLastY;
     private int mouseButtons;
+    private boolean mouseSplashPress;  // a press the splash took: none of it goes to the desktop
     /**
      * The GPU layer's count of frames when this boot began (clearFailure): a frame since then is
      * this boot's own, and the layer shows the panel. The count is the process's and never goes
@@ -454,6 +455,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             pointerOfFinger[f] = -1;
         }
         mouseHasLast = false;
+        mouseSplashPress = false;
         if (mouseButtons != 0) {
             mouseButtons = 0;
             link.pointer(now, 0, 0, 0f, 0f);
@@ -885,6 +887,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             java.util.Arrays.fill(pointerOfFinger, -1);
             mouseHasLast = false;
             mouseButtons = 0;
+            mouseSplashPress = false;
         }
         draw();
         post(this::keepMoving);
@@ -1123,6 +1126,21 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                     splashFade = SystemClock.uptimeMillis();
                     post(this::keepMoving);
                 }
+                if (action == MotionEvent.ACTION_DOWN) mouseSplashPress = true;
+                return true;
+            }
+        }
+        if (mouseSplashPress) {
+            // The press began on the splash: held through the fade, its moves and release are
+            // not the desktop's (a click or drag there nobody aimed). Hover means it has ended.
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                mouseSplashPress = false;
+                return true;
+            }
+            if (action == MotionEvent.ACTION_HOVER_ENTER || action == MotionEvent.ACTION_HOVER_MOVE
+                    || action == MotionEvent.ACTION_HOVER_EXIT) {
+                mouseSplashPress = false;
+            } else if (action != MotionEvent.ACTION_SCROLL) {
                 return true;
             }
         }
