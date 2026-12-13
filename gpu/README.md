@@ -197,8 +197,26 @@ system anew (the frame log through `files/ikernel.args`, for that boot), and the
 two read the app's log and processes.
 
 `drag.sh` prints ikernel's swaps a second and the frames on the glass. It needs root on
-the phone, and its coordinates are one phone's. On that phone (120 Hz) a page drag shows
-100 to 108 frames a second and a scroll in Settings 111.
+the phone, and its coordinates are one phone's. It saves overlapping snapshots of the
+panel layer's SurfaceFlinger timestamps in `build/gpu/latency.txt`. Run
+`python3 gpu/perf/present.py build/gpu/latency.txt` to measure them again. The rate is
+the number of intervals from the first new frame to the last divided by their span,
+including stops between swipes. The first presentation of a ready buffer counts once,
+as does a refresh. A changing period or a lost window invalidates the run. This measures
+presentation cadence. Timing from finger down to lift also needs the input timestamps.
+
+For a sustained 120 Hz check, keep the app in front, confirm the actual period in each
+snapshot (about 8.33 ms) and keep the same guest size and scale across builds. Record the
+temperature at both ends. Compare a drag between pages separately from a drag past the
+first page, where Today and its widgets also appear.
+
+On Android 12 and later, a phone's single-finger drag past touch slop can wait for
+SurfaceFlinger to commit the preceding buffer. Only the display listener waits, for
+at most one refresh, when the guest and display rates match at 90 Hz or above. Each
+move renews this policy for 40 ms without extending a pending wait. A flick at lift
+gets the existing half-refresh limit. A new touch or another finger cancels the wait.
+Compare ready-to-present time as well as frame rate when testing the policy. That
+interval excludes the input, guest and rendering work before the buffer became ready.
 
 Things that make the numbers lie: a system just booted (busy for minutes); a warm phone
 (it holds its processors' clocks down); a vendor that caps the refresh rate (MIUI: 60 Hz

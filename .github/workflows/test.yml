@@ -82,12 +82,17 @@ jobs:
         run: scripts/build.sh
       - name: Host tests
         run: scripts/test-host.sh build
+      - name: SurfaceFlinger timestamp tests
+        run: python3 -m unittest discover -s gpu/perf
       - name: Java unit tests
         run: |
           mkdir -p build/host/java-classes
           javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
             app/src/dev/idroid/panel/PhoneDisplay.java tests/android/PhoneDisplayTest.java
           java -cp build/host/java-classes dev.idroid.panel.PhoneDisplayTest
+          javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
+            app/src/dev/idroid/panel/ScrollPacing.java tests/android/ScrollPacingTest.java
+          java -cp build/host/java-classes dev.idroid.panel.ScrollPacingTest
           javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
             app/src/dev/idroid/panel/TorchLinkState.java tests/host/TorchLinkTest.java
           java -cp build/host/java-classes dev.idroid.panel.TorchLinkTest
