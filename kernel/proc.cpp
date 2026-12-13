@@ -99,9 +99,12 @@ struct Proc {
   char cwd[512];                  // process-wide virtual guest working directory (inherited)
   uint64_t coalition_id[2];       // resource (0) and jetsam (1) coalition ids (inherited)
   uint64_t start_abstime;         // mach_absolute_time when this process started
+  uint64_t tcp_rx_bytes, tcp_tx_bytes, tcp_rx_packets, tcp_tx_packets;
+  uint64_t udp_rx_bytes, udp_tx_bytes, udp_rx_packets, udp_tx_packets;
 };
 
 struct Table {
+  Transfers transfers;
   shm::Lock lock;
   std::atomic<uint32_t> events;  // bumped on every exec, fork and exit (EVFILT_PROC)
   void* slots[8];                // shared kernel objects other modules keep (by name below)
@@ -287,6 +290,7 @@ void init_first(int32_t pid) {
 }
 
 int32_t self_pid() { return self().pid; }
+Transfers& transfers() { return g->transfers; }
 
 std::atomic<uint32_t>* events_word() { return g ? &g->events : nullptr; }
 
@@ -1293,12 +1297,6 @@ bool coalition_of_pid(int32_t pid, uint64_t (&ids)[2]) {
   return true;
 }
 
-uint64_t start_abstime_of(int32_t pid) {
-  shm::Hold h(g->lock);
-  Proc* p = by_pid(pid);
-  return (p && !p->exited) ? p->start_abstime : 0;
-}
-
 int list_coalitions(int type, bool own_only, uint32_t euid, CoalitionEntry* out, int max_out) {
   shm::Hold h(g->lock);
   CoalitionEntry found[kMaxProcs * 2];
@@ -1343,6 +1341,60 @@ int coalition_pids(uint64_t cid, bool own_only, uint32_t euid, int32_t* out, int
   }
   if (exists_any) *exists_any = any;
   return n;
+}
+
+void record_net(bool tcp, bool send, bool loopback, uint64_t bytes, uint64_t packets) {
+  if (!g) return;
+  auto& t = g->transfers;
+  if (loopback) {
+    (send ? t.lo_sent : t.lo_received).fetch_add(bytes, std::memory_order_relaxed);
+    (send ? t.lo_packets_out : t.lo_packets_in).fetch_add(packets, std::memory_order_relaxed);
+  } else {
+    (send ? t.sent : t.received).fetch_add(bytes, std::memory_order_relaxed);
+    (send ? t.packets_out : t.packets_in).fetch_add(packets, std::memory_order_relaxed);
+  }
+  Proc& p = self();
+  if (tcp) {
+    __atomic_fetch_add(send ? &p.tcp_tx_bytes : &p.tcp_rx_bytes, bytes, __ATOMIC_RELAXED);
+    __atomic_fetch_add(send ? &p.tcp_tx_packets : &p.tcp_rx_packets, packets, __ATOMIC_RELAXED);
+  } else {
+    __atomic_fetch_add(send ? &p.udp_tx_bytes : &p.udp_rx_bytes, bytes, __ATOMIC_RELAXED);
+    __atomic_fetch_add(send ? &p.udp_tx_packets : &p.udp_rx_packets, packets, __ATOMIC_RELAXED);
+  }
+}
+
+int snapshot_net(NetSnapshot* out, int max_out) {
+  if (!g || max_out <= 0) return 0;
+  shm::Hold h(g->lock);
+  int n = 0;
+  for (const auto& p : g->procs) {
+    if (!p.used || p.exited || p.host_pid <= 0) continue;
+    uint64_t trxb = __atomic_load_n(&p.tcp_rx_bytes, __ATOMIC_RELAXED);
+    uint64_t ttxb = __atomic_load_n(&p.tcp_tx_bytes, __ATOMIC_RELAXED);
+    uint64_t urxb = __atomic_load_n(&p.udp_rx_bytes, __ATOMIC_RELAXED);
+    uint64_t utxb = __atomic_load_n(&p.udp_tx_bytes, __ATOMIC_RELAXED);
+    if (!(trxb | ttxb | urxb | utxb)) continue;
+    if (n >= max_out) break;
+    auto& s = out[n++];
+    s.pid = p.pid;
+    s.uid = p.cred.euid;
+    memcpy(s.comm, p.comm, sizeof s.comm);
+    s.tcp_rx_bytes = trxb;
+    s.tcp_tx_bytes = ttxb;
+    s.tcp_rx_packets = __atomic_load_n(&p.tcp_rx_packets, __ATOMIC_RELAXED);
+    s.tcp_tx_packets = __atomic_load_n(&p.tcp_tx_packets, __ATOMIC_RELAXED);
+    s.udp_rx_bytes = urxb;
+    s.udp_tx_bytes = utxb;
+    s.udp_rx_packets = __atomic_load_n(&p.udp_rx_packets, __ATOMIC_RELAXED);
+    s.udp_tx_packets = __atomic_load_n(&p.udp_tx_packets, __ATOMIC_RELAXED);
+  }
+  return n;
+}
+
+uint64_t start_abstime_of(int32_t pid) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  return (p && !p->exited) ? p->start_abstime : 0;
 }
 
 trap::Sys setsid() {

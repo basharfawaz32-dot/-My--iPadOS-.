@@ -90,7 +90,6 @@ void set_cwd(const char* guest_cwd);
 bool cwd_of(int32_t pid, char* out, size_t cap);
 
 bool coalition_of_pid(int32_t pid, uint64_t (&ids)[2]);
-uint64_t start_abstime_of(int32_t pid);
 struct CoalitionEntry {
   uint64_t id;
   uint32_t type;
@@ -98,6 +97,26 @@ struct CoalitionEntry {
 };
 int list_coalitions(int type, bool own_only, uint32_t euid, CoalitionEntry* out, int max_out);
 int coalition_pids(uint64_t cid, bool own_only, uint32_t euid, int32_t* out, int max_out, bool* exists_any = nullptr);
+
+struct Transfers {
+  std::atomic<uint64_t> reads, writes, read_bytes, written_bytes;
+  std::atomic<uint64_t> received, sent, packets_in, packets_out;
+  std::atomic<uint64_t> lo_received, lo_sent, lo_packets_in, lo_packets_out;
+};
+Transfers& transfers();
+
+// Record a guest TCP/UDP socket transfer for interface counters (en0 vs lo0) and per-process stats.
+void record_net(bool tcp, bool send, bool loopback, uint64_t bytes, uint64_t packets);
+
+struct NetSnapshot {
+  int32_t pid;
+  uint32_t uid;
+  char comm[17];
+  uint64_t tcp_rx_bytes, tcp_tx_bytes, tcp_rx_packets, tcp_tx_packets;
+  uint64_t udp_rx_bytes, udp_tx_bytes, udp_rx_packets, udp_tx_packets;
+};
+int snapshot_net(NetSnapshot* out, int max_out);
+uint64_t start_abstime_of(int32_t pid);
 
 // This process's credentials (XNU keeps them per process, across fork and exec).
 struct Cred {
