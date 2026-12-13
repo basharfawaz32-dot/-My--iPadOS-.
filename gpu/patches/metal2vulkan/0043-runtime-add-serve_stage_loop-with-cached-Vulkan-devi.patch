@@ -1,0 +1,199 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cjosman <kahramanyigityuksel@gmail.com>
+Date: Sun, 13 Dec 2026 22:53:50 +0300
+Subject: [PATCH] runtime: add serve_stage_loop with cached Vulkan device
+
+Add serve_stage_loop() to serve multiple length-framed stage compile
+requests over a persistent helper process's stdin/stdout pipes, reusing
+the opened Vulkan Device across requests when device and driver UUIDs
+match. Bump HELPER_VERSION from 5 to 6 and update the helper code hash
+in stage tests.
+
+Upstream-Status: Pending
+Signed-off-by: cjosman <kahramanyigityuksel@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/lib.rs        |   2 +-
+ crates/metal2vulkan-runtime/src/stage.rs      | 114 +++++++++++++++---
+ .../metal2vulkan-runtime/src/tests/stage.rs   |   4 +-
+ 3 files changed, 101 insertions(+), 19 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index cc2e03c2d1bd84b81f4189fa952cc326f228bd33..9981ae98435281f5c63c85dc0f0caa4d6c80a3cc 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -176,7 +176,7 @@ pub use render_encoder::{
+     VisibilityResultMode,
+ };
+ pub use sampler::SamplerState;
+-pub use stage::{serve_stage, StageBreach, StageFill, StageRequest, StageSpans};
++pub use stage::{serve_stage, serve_stage_loop, StageBreach, StageFill, StageRequest, StageSpans};
+ pub use surface::{
+     PlaneLayout, PlaneSpec, Surface, SurfaceCopy, SurfaceExport, SurfaceForm, SurfaceSpec,
+ };
+diff --git a/crates/metal2vulkan-runtime/src/stage.rs b/crates/metal2vulkan-runtime/src/stage.rs
+index 04ca374cdc62b3f1dd7dec32ccc5a596ecbc8618..731a717619c9ed63bb22222cf6d00e4227547319 100644
+--- a/crates/metal2vulkan-runtime/src/stage.rs
++++ b/crates/metal2vulkan-runtime/src/stage.rs
+@@ -102,7 +102,7 @@ const ENABLES: u32 = 3;
+ /// version is a miss and removed, so a fix of ours to a helper that ended asks the helper again.
+ /// Bump it with every change to that code that changes what the helper does; a driver's fix needs
+ /// none, as the stage key holds the driver's header.
+-pub(crate) const HELPER_VERSION: u32 = 5;
++pub(crate) const HELPER_VERSION: u32 = 6;
+ 
+ /// The format of a [`StageBreach::Time`] entry's record after its byte: this version, the count of
+ /// the device lives that met it and the last of them ([`Timed`]). A time entry of another format,
+@@ -628,9 +628,48 @@ pub fn serve_stage(
+     };
+     let request = read_request(&payload).ok_or(ErrorKind::InvalidData)?;
+     options.pipeline_cache_dir = None;
++    let mut cached: Option<([[u8; 16]; 2], Device)> = None;
++    serve_one(instance, options, &request, &mut cached, &mut to_parent)
++}
++
++/// Persistent helper loop: serves multiple length-framed stage compile requests over
++/// `from_parent` / `to_parent`, reusing the opened Vulkan [`Device`] across requests until
++/// `from_parent` reaches clean EOF at a frame boundary.
++pub fn serve_stage_loop(
++    instance: &Instance,
++    mut options: DeviceOptions,
++    mut from_parent: impl Read,
++    mut to_parent: impl Write,
++) -> io::Result<()> {
++    options.pipeline_cache_dir = None;
++    let mut cached: Option<([[u8; 16]; 2], Device)> = None;
++    loop {
++        let payload = match read_frame_or_eof(&mut from_parent)? {
++            Some(Ok(payload)) => payload,
++            Some(Err(Framing::Version)) => {
++                write_frame(&mut to_parent, &[])?;
++                continue;
++            }
++            Some(Err(Framing::Cut)) => return Err(ErrorKind::InvalidData.into()),
++            None => return Ok(()),
++        };
++        let request = read_request(&payload).ok_or(ErrorKind::InvalidData)?;
++        serve_one(instance, options.clone(), &request, &mut cached, &mut to_parent)?;
++    }
++}
++
++/// Serves one decoded `request`, reusing `cached` when its UUIDs match, and writes the reply
++/// frame to `to_parent`.
++fn serve_one(
++    instance: &Instance,
++    options: DeviceOptions,
++    request: &Request,
++    cached: &mut Option<([[u8; 16]; 2], Device)>,
++    to_parent: &mut impl Write,
++) -> io::Result<()> {
+     let mut reply = Vec::new();
+     reply.extend_from_slice(&request.key);
+-    match serve(instance, options, &request) {
++    match serve_cached(instance, options, request, cached) {
+         Ok((data, spans)) => {
+             reply.extend(DONE.to_le_bytes());
+             reply.extend(spans.device_nanos.to_le_bytes());
+@@ -644,7 +683,44 @@ pub fn serve_stage(
+         Err(Served::NoDevice) => reply.extend(NO_DEVICE.to_le_bytes()),
+         Err(Served::Enables) => reply.extend(ENABLES.to_le_bytes()),
+     }
+-    write_frame(&mut to_parent, &reply)
++    write_frame(to_parent, &reply)
++}
++
++/// Reads one frame, distinguishing clean EOF at the first byte (`Ok(None)`) from a truncated
++/// frame (`Ok(Some(Err(Framing::Cut)))`).
++fn read_frame_or_eof(from: &mut impl Read) -> io::Result<Option<Result<Vec<u8>, Framing>>> {
++    let mut head = [0u8; 28];
++    loop {
++        match from.read(&mut head[..1]) {
++            Ok(0) => return Ok(None),
++            Ok(_) => break,
++            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
++            Err(e) => return Err(e),
++        }
++    }
++    if from.read_exact(&mut head[1..]).is_err() {
++        return Ok(Some(Err(Framing::Cut)));
++    }
++    let word = |at: usize| u64::from_le_bytes(head[at..at + 8].try_into().expect("8 bytes"));
++    if &head[..8] != WIRE {
++        return Ok(Some(Err(Framing::Cut)));
++    }
++    if u32::from_le_bytes(head[8..12].try_into().expect("4 bytes")) != WIRE_VERSION {
++        return Ok(Some(Err(Framing::Version)));
++    }
++    let len = word(12);
++    if len > MAX_PAYLOAD {
++        return Ok(Some(Err(Framing::Cut)));
++    }
++    let mut payload = vec![0; len as usize];
++    if from.read_exact(&mut payload).is_err() {
++        return Ok(Some(Err(Framing::Cut)));
++    }
++    if checksum(&payload) == word(20) {
++        Ok(Some(Ok(payload)))
++    } else {
++        Ok(Some(Err(Framing::Cut)))
++    }
+ }
+ 
+ /// What kept the helper's compile from giving cache data.
+@@ -654,23 +730,29 @@ enum Served {
+     Compile(vk::Result),
+ }
+ 
+-/// The helper's compile of `request` on a device of `instance` opened with `options`: the data
+-/// of an empty `VkPipelineCache` the pipeline was created through, and the times of the device's
+-/// creation and of the compile.
+-fn serve(
++/// The helper's compile of `request` on a device of `instance` opened with `options`, reusing
++/// `cached` across requests when its device/driver UUIDs match.
++fn serve_cached(
+     instance: &Instance,
+     options: DeviceOptions,
+     request: &Request,
++    cached: &mut Option<([[u8; 16]; 2], Device)>,
+ ) -> Result<(Vec<u8>, StageSpans), Served> {
+-    let raw = instance.raw().1;
+-    let physical = (instance.physical_devices().map_err(|_| Served::NoDevice)?)
+-        .into_iter()
+-        .find(|physical| uuids(raw, physical.raw()) == request.uuids)
+-        .ok_or(Served::NoDevice)?;
+-    let began = host_time();
+-    let device = Device::new(&physical, options).map_err(|_| Served::NoDevice)?;
+-    let device_nanos = host_time().saturating_sub(began);
+-    let core = device.core();
++    let device_nanos = if cached.as_ref().is_some_and(|(u, _)| *u == request.uuids) {
++        0
++    } else {
++        let raw = instance.raw().1;
++        let physical = (instance.physical_devices().map_err(|_| Served::NoDevice)?)
++            .into_iter()
++            .find(|physical| uuids(raw, physical.raw()) == request.uuids)
++            .ok_or(Served::NoDevice)?;
++        let began = host_time();
++        let device = Device::new(&physical, options).map_err(|_| Served::NoDevice)?;
++        let nanos = host_time().saturating_sub(began);
++        *cached = Some((request.uuids, device));
++        nanos
++    };
++    let core = cached.as_ref().expect("cached device").1.core();
+     if core.enables() != request.enables {
+         return Err(Served::Enables);
+     }
+diff --git a/crates/metal2vulkan-runtime/src/tests/stage.rs b/crates/metal2vulkan-runtime/src/tests/stage.rs
+index 292ff3132da9be52f3e7eaf9b2078cc04034162e..662ddb5bd71ae436056ef821341d6a492661e356 100644
+--- a/crates/metal2vulkan-runtime/src/tests/stage.rs
++++ b/crates/metal2vulkan-runtime/src/tests/stage.rs
+@@ -392,8 +392,8 @@ fn a_time_breach_of_an_old_format_is_dropped() {
+ /// [`an_ended_breach_holds_to_its_helper_version_and_is_a_miss_below_it`] until
+ /// `HELPER_VERSION` is bumped and the pair here is the new one.
+ const HELPER_CODE: (u32, &str) = (
+-    5,
+-    "ee1277e59bab2470295baaa73b966acfb478f49ba359e9f3710a6adeb31050df",
++    6,
++    "b84e266cd7f639dbac30a7b8d6c4b447f57c6ace6cf20347d6ffbac4ca141b8c",
+ );
+ 
+ /// The helper's own code as stage.rs holds it: `serve_stage` through `compile`, and
