@@ -339,10 +339,24 @@ the full root-cause breakdown, standalone Vulkan reproducer table, compatibility
 invariants, and performance analysis.
 
 On devices without rasterization ordering, eligible single-sample triangle-list
-draws that use `[[color(n)]]` restart the render pass once before the first
-triangle. An in-pass barrier lets in-place reads see earlier triangles' writes.
-The workaround skips draws with visibility results and
+draws that use `[[color(n)]]` are split into single-primitive draws separated by
+in-pass `BY_REGION` self-dependency barriers so in-place reads see earlier
+triangles' writes. Only Qualcomm Adreno (`adreno_two_subpasses`) restarts the
+render pass before the first split triangle (to avoid black edges on Adreno 750);
+other `!feedback_loop && !raster_order` GPUs (such as Samsung Xclipse 940) stay
+inside the active subpass. The workaround skips draws with visibility results and
 non-indexed draws whose vertex shader reads draw bases.
+
+On `!feedback_loop` devices, `RenderPasses` also caches `VkFramebuffer` objects
+in a bounded LRU keyed by monotonic render pass and `AttachmentView` IDs with
+`Weak<AttachmentView>` liveness guards so repeated compositor passes reuse
+framebuffers without risking `VkImageView` handle aliasing.
+
+`gpu-host` implements `kRgfxKextFeatureDeferredAnswers` (`kRgfxSubmitDeferred`
+and `kRgfxAccelMethodTakeAnswers`) and `kRgfxKextFeatureSharedPipelines`
+(`kRgfxSubmitShared`, seeded from `RGFX_FEATURE_PIPELINE_ANSWERS` at startup)
+so repeated or cross-process pipeline creations do not stall clients on
+synchronous `kRgfxAccelMethodSubmit` round-trips.
 
 ## What does not work yet
 
