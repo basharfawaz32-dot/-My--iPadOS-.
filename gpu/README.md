@@ -290,6 +290,15 @@ two-subpass own-inputs `VkRenderPass` on Qualcomm proprietary drivers for single
 passes with ≥ 1 colour attachment to avoid an Adreno FlexRender direct-mode vs. GMEM
 split bug (which also affects `VK_KHR_dynamic_rendering_local_read`).
 
+An uninterrupted colour pass with a stored output can omit the final write-back of
+cleared `Memoryless` scratch colours whose Metal store is `DontCare`. In the render
+pass object path, the first drawing subpass can record into a secondary command buffer.
+This lets the primary choose compatible stores after the draws. A barrier or copy that
+interrupts rendering forces the original stores before the next load. The initial zero
+clear, subpass ordering and load-to-read dependency stay in place. Late stores, queries,
+depth or stencil, additional planes, resolves, multisampling and layered rendering keep
+their stores. The dynamic rendering path is unchanged.
+
 For ARM Mali drivers that report `VK_EXT_robustness2::nullDescriptor` (tested on
 Mali-G715 `v1.r54p3` / Pixel 9a and Mali-G2 Ultra NX `v1.r56p0` / MT6995),
 `gpu/patches/metal2vulkan` makes five optional features per-device instead of part of the
