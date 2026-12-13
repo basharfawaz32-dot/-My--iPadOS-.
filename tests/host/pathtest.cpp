@@ -38,15 +38,22 @@ using namespace idroid;
 
 static int failures;
 
-// Resolves path; it has to fail with want (0: succeed), into host_want when given.
-static void expect(const char* path, int want, const char* host_want = nullptr, bool follow = true) {
+// Resolves path; it has to fail with want (0: succeed), into host_want when given, and to
+// report want_nofollow (when not -1) as whether the path asked for its last link not to be
+// followed.
+static void expect(const char* path, int want, const char* host_want = nullptr, bool follow = true,
+                   int want_nofollow = -1) {
   char host[path::kMax];
-  int e = path::resolve(path, follow, host);
+  bool nofollow = false;
+  int e = path::resolve(path, follow, host, nullptr, nullptr, &nofollow);
   if (e != want) {
     fprintf(stderr, "FAIL %s: errno %d, want %d\n", path, e, want);
     ++failures;
   } else if (want == 0 && host_want && strcmp(host, host_want) != 0) {
     fprintf(stderr, "FAIL %s: host %s, want %s\n", path, host, host_want);
+    ++failures;
+  } else if (want_nofollow >= 0 && nofollow != (want_nofollow != 0)) {
+    fprintf(stderr, "FAIL %s: nofollow %d, want %d\n", path, nofollow, want_nofollow);
     ++failures;
   } else {
     printf("ok %s\n", path);
@@ -146,6 +153,48 @@ int main() {
     snprintf(want, sizeof want, "%s/", root);
     expect("..", 0, want);
   }
+
+  // "/.nofollow/" is the guest's way of saying no link is to be followed on the path: a
+  // link anywhere on it, the last component included, is ELOOP, as XNU answers it.
+  // The resolver also says so, because the host call has to be told too - open(2) with
+  // O_NOFOLLOW, stat(2)'s lstat - or it would follow the link itself.
+  at("/dir/file", want);
+  expect("/.nofollow/dir/file", 0, want, true, 1);
+  at("/dir", want);  // a link followed is the file it names
+  expect("/link", 0, want, true, 0);
+  // The prefix forbids a link anywhere, the last component included: what the caller
+  // wanted to see is not there for it to see. XNU answers ELOOP (main's case above).
+  expect("/.nofollow/link", darwin::ELOOP_, nullptr, true, 1);
+  expect("/.nofollow/link/../dir", darwin::ELOOP_, nullptr, true, 1);
+  at("/dir/file", want);
+  expect("/.nofollow/dir/../dir/file", 0, want);
+  expect("/.nofollow/missing", 0, nullptr);  // resolve does not look: the host call reports it
+  // A lookup that may not pass through a link anywhere stops at one in the middle, as XNU
+  // answers FSOPT_NOFOLLOW_ANY: the flag is what makes the difference, not the path.
+  {
+    char through[path::kMax];
+    at("/dir/file", want);
+    if (path::resolve("/link/file", true, through) != 0 || strcmp(through, want) != 0) {
+      fprintf(stderr, "FAIL /link/file: a link on the way is followed by default\n");
+      ++failures;
+    }
+    if (path::resolve("/link/file", true, through, nullptr, nullptr, nullptr, true) != darwin::ELOOP_) {
+      fprintf(stderr, "FAIL /link/file: no link anywhere\n");
+      ++failures;
+    }
+    at("/dir/file", want);
+    if (path::resolve("/dir/sub/../file", true, through, nullptr, nullptr, nullptr, true) != 0 ||
+        strcmp(through, want) != 0) {
+      fprintf(stderr, "FAIL /dir/sub/../file: no link anywhere, and none\n");
+      ++failures;
+    }
+  }
+  // The name alone is not the prefix: it is an ordinary component, which is not there.
+  snprintf(want, sizeof want, "%s/.nofollow", root);
+  expect("/.nofollow", 0, want, true, 0);
+  // With the slash after it the prefix is the whole path: the root, as XNU resolves it.
+  snprintf(want, sizeof want, "%s/", root);
+  expect("/.nofollow/", 0, want, true, 1);
 
   // Clean up.
   at("/dir/file", p); unlink(p);

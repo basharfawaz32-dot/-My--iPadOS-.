@@ -327,6 +327,10 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
                uint32_t* out_size, uint64_t* reply_notifier) {
   Reply r(rq, out, cap);
   uint32_t& n = *out_size;
+  if (kind == Kobj::kTaskInfo && rq.id != gen::MIG_task_info_from_user) {
+    n = r.simple(MIG_BAD_ID);
+    return 0;
+  }
   int32_t buf[128];
   switch (rq.id) {
     case gen::MIG_host_processor_info: {
@@ -410,7 +414,16 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       int32_t flavor = arg<int32_t>(rq, 0);
       uint32_t cnt = arg<uint32_t>(rq, 4);
       if (cnt > 128) cnt = 128;
-      uint32_t got = task_info(static_cast<int>(rq.kobj_data), flavor, buf, cnt);
+      int task = static_cast<int>(rq.kobj_data);
+      if (kind == Kobj::kTaskInfo) {
+        int32_t want_pid = static_cast<int32_t>(rq.kobj_data >> 32);
+        int want_task = static_cast<int>(static_cast<uint32_t>(rq.kobj_data));
+        task = (want_pid > 0 && proc::task_of_pid(want_pid) == want_task &&
+                ipc::pid_of_task(want_task) == want_pid)
+                   ? want_task
+                   : -1;
+      }
+      uint32_t got = task < 0 ? 0 : task_info(task, flavor, buf, cnt);
       if (!got) {  // the task is gone
         n = r.simple(KERN_INVALID_ARGUMENT);
         return 0;
@@ -727,40 +740,9 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
         n = r.simple(KERN_INVALID_ARGUMENT);
         return 0;
       }
-      uint64_t lo = 0, hi = 0, off = 0;
-      int prot = 0;
-      bool shared = false;
-      int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
-      if (fd >= 0) {
-        static thread_local char text[1 << 16];
-        static thread_local char line[512];
-        size_t have = 0, ll = 0;
-        bool found = false;
-        while (!found) {
-          ssize_t got = read(fd, text, sizeof text);
-          if (got <= 0) break;
-          have = static_cast<size_t>(got);
-          for (size_t i = 0; i < have && !found; ++i) {
-            if (text[i] != '\n') { if (ll < sizeof line - 1) line[ll++] = text[i]; continue; }
-            line[ll] = 0;
-            ll = 0;
-            unsigned long long a = 0, b2 = 0, o = 0;
-            char perm[8] = {};
-            if (sscanf(line, "%llx-%llx %7s %llx", &a, &b2, perm, &o) != 4) continue;
-            if (b2 <= want || b2 <= vm::kGuestLo || a >= vm::kGuestHi) continue;
-            if (perm[0] == '-' && perm[1] == '-' && perm[2] == '-') continue;
-            lo = a < vm::kGuestLo ? vm::kGuestLo : a;
-            hi = b2;
-            off = o;
-            prot = (perm[0] == 'r' ? 1 : 0) | (perm[1] == 'w' ? 2 : 0) | (perm[2] == 'x' ? 4 : 0);
-            prot = memobj::logical_prot(lo, prot);
-            shared = perm[3] == 's';
-            found = true;
-          }
-        }
-        close(fd);
-      }
-      if (!hi) { n = r.simple(1); return 0; }  // KERN_INVALID_ADDRESS: nothing above
+      memobj::Region region;
+      if (!memobj::region(want, &region)) { n = r.simple(1); return 0; }  // KERN_INVALID_ADDRESS: nothing above
+      const auto [lo, hi, off, prot, shared] = region;
       ReplySpec sp;
       sp.ports.push_back(0);  // object_name: always null
       sp.u64(lo);

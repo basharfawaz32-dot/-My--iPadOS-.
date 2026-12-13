@@ -72,6 +72,7 @@ final class Kernel {
 
     /** Boots iOS unless it is running already (from this or an earlier app process). */
     static synchronized State boot(Context c) {
+        if (GuestPower.state(c) != GuestPower.ON) return State.FAILED;
         if (!hasFirmware(c)) return State.NO_FIRMWARE;
         if (process != null && process.isAlive()) return State.RUNNING;
         ExitReport.finish();
@@ -148,6 +149,9 @@ final class Kernel {
         boolean requestsGpu = BootStats.requestsGpu(cmd);
         java.util.List<String> program = lines(new File(home, "ikernel.run"));
         if (program.isEmpty()) cmd.add("/sbin/launchd"); else cmd.addAll(program);
+        File ended = new File(home, "ikernel.reboot");
+        ended.delete();  // what an earlier system said as it ended
+        final int thisBoot = generation;
         try {
             process = new ProcessBuilder(cmd)
                     .directory(home)
@@ -166,6 +170,7 @@ final class Kernel {
             if (!extra.contains("--gpu") && !extra.contains("--gpu-record") && !extra.contains("--panel-port"))
                 rendering = new Rendering(home, process, gpu, requested);
             Log.i(TAG, "booted: " + ikernel);
+            watchEnd(c.getApplicationContext(), device, process, ended, thisBoot);
             return State.RUNNING;
         } catch (IOException e) {
             return launchFailed(c, boot, "cannot start ikernel", e);
@@ -281,10 +286,67 @@ final class Kernel {
         return true;
     }
 
+    /** Refresh or close the activity after a guest-initiated restart or halt. */
+    interface EndListener {
+        /** Called on the watcher thread; ignore the event if a newer boot has started. */
+        void onEnd(Device device, boolean restart, int generation);
+    }
+
+    /** The activity's listener, or null when no activity needs its links refreshed. */
+    static volatile EndListener onEnd;
+
+    /** launchd's exit status after reboot() (kernel/bsd_misc.cpp), when ikernel.reboot is missing. */
+    private static final int HALT_STATUS = 'H', RESTART_STATUS = 'R';
+
     /**
-     * Powers the phone off: ends every guest process, and says whether the system's panel link
-     * has gone with them. The processes are ending, not ended: until the link is gone a boot
-     * would take it for a running system and start nothing.
+     * iOS's shut down and restart (tiann/iDroid#264): launchd ends them with reboot(), which
+     * ikernel answers by writing ikernel.reboot beside the root ("halt" or "restart"), and
+     * ending launchd's process with status 'H' or 'R'. If the boot that started `p` is still
+     * the latest, consume its marker and invalidate its failure watcher. Serialize cleanup
+     * and any reboot with boot and switchTo so a stale watcher cannot stop a newer device.
+     */
+    private static void watchEnd(Context c, Device device, Process p, File ended, int boot) {
+        Thread t = new Thread(() -> {
+            try {
+                p.waitFor();
+            } catch (InterruptedException e) {
+                return;
+            }
+            boolean restart;
+            int eventGeneration;
+            synchronized (Kernel.class) {
+                synchronized (bootLock) {
+                    if (boot != generation || process != p || Device.current(c) != device) return;
+                    String how = null;
+                    try {
+                        how = new String(java.nio.file.Files.readAllBytes(ended.toPath()),
+                                java.nio.charset.StandardCharsets.US_ASCII).trim();
+                    } catch (IOException e) {
+                        // none: the status says it, or the system ended otherwise
+                    }
+                    ended.delete();
+                    int status = p.exitValue();
+                    if ("restart".equals(how) || (how == null && status == RESTART_STATUS)) restart = true;
+                    else if ("halt".equals(how) || (how == null && status == HALT_STATUS)) restart = false;
+                    else return;  // killed, crashed, or stopped by the app: the boot watcher's to report
+                    ++generation;  // this boot's end is no failure
+                }
+                Log.i(TAG, "iOS ended itself: " + (restart ? "restart" : "shut down"));
+                boolean stopped = shutdown();
+                if (!GuestPower.guestEnded(c, device, restart, stopped)) return;
+                if (restart) boot(c);
+                eventGeneration = generation;
+            }
+            EndListener l = onEnd;
+            if (l != null) l.onEnd(device, restart, eventGeneration);
+        }, "ikernel-end");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /**
+     * Powers the phone off and says whether the old panel link is gone. Until then a boot
+     * could take the old link for a running system and start nothing.
      */
     static synchronized boolean shutdown() {
         ExitReport.finish();

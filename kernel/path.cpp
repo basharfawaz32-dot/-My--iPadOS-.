@@ -99,13 +99,34 @@ void fork_child() {
 }
 
 int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out,
-            const char* base) {
+            const char* base, bool* nofollow, bool no_link_anywhere) {
   // pending: the rest of the path still to walk; out: the resolved guest prefix.
   char pending[kMax], out[kMax], link[kMax], tmp[kMax];
+  if (nofollow) *nofollow = false;
   size_t plen = strlen(guest);
   if (plen >= kMax) return darwin::ENAMETOOLONG_;
   if (plen == 0) return darwin::ENOENT_;
   memcpy(pending, guest, plen + 1);
+  // "/.nofollow/" is how the guest's own libraries ask for a path to be taken without
+  // passing through a symbolic link at all: the Files app hands the file it deletes to lstat
+  // and rename this way, and ArchiveService opens the folder it compresses this way. It is
+  // not a directory - the guest has none - and the firmware's libc passes the string to the
+  // system call as it stands, so on a device the kernel is what takes it off. Walking it as
+  // a component makes every such path ENOENT, which is just what the deletion and the
+  // compression failed with. XNU's lookup_check_for_resolve_prefix (vfs_lookup.c) reads it
+  // the same way and sets RESOLVE_NOFOLLOW_ANY, so a link anywhere on the path is ELOOP
+  // there and here; the calls that use the prefix do not follow a last component anyway
+  // (lstat, rename, unlink), and open(2) is told, so that it does not follow one either.
+  static constexpr char kNoFollow[] = "/.nofollow/";
+  bool prefixed = false;
+  // The prefix is "/.nofollow/" of itself as well, which XNU takes too (it asks for len
+  // >= sizeof "/.nofollow/" and leaves the path after it, "/", to resolve: the root).
+  if (plen >= sizeof kNoFollow - 1 && !memcmp(pending, kNoFollow, sizeof kNoFollow - 1)) {
+    memmove(pending + 1, pending + sizeof kNoFollow - 1, plen - (sizeof kNoFollow - 1) + 1);
+    pending[0] = '/';
+    prefixed = true;
+    if (nofollow) *nofollow = true;
+  }
   size_t olen;
   if (guest[0] == '/') {
     out[0] = '/'; out[1] = 0; olen = 1;
@@ -115,11 +136,7 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
     memcpy(out, b, olen + 1);
   }
   int links = 0;
-  // Darwin's /.nofollow/ prefix (XNU vfs_lookup.c) forbids traversing symlinks.
-  // A rename can still address a final symlink itself, as follow_last is false.
-  constexpr std::string_view prefix = "/.nofollow/";
-  const bool nofollow = std::string_view(guest, plen).starts_with(prefix);
-  size_t pos = nofollow ? prefix.size() : 0;
+  size_t pos = 0;
   while (true) {
     while (pending[pos] == '/') ++pos;
     if (!pending[pos]) break;
@@ -147,7 +164,11 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
     if (!to_host(out, tmp)) return darwin::ENAMETOOLONG_;
     struct stat st;
     if (lstat(tmp, &st) != 0 || !S_ISLNK(st.st_mode)) continue;
-    if (nofollow || ++links > 32) return darwin::ELOOP_;
+    // A lookup that may not pass through a link at all stops at the first one it meets in
+    // the middle of the path, the way XNU's namei answers FSOPT_NOFOLLOW_ANY. A path
+    // under "/.nofollow/" (that prefix taken off above) passes through none: that is
+    // XNU's own rule (vfs_lookup.c), and the one main's resolver keeps as well.
+    if (prefixed || no_link_anywhere || ++links > 32) return darwin::ELOOP_;
     ssize_t ln = readlink(tmp, link, sizeof link - 1);
     if (ln <= 0) continue;
     link[ln] = 0;

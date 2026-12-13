@@ -41,6 +41,7 @@ public final class MainActivity extends Activity {
     private PanelView panel;
     private GuestQuickActions quickActions;
     private HomeReady homeReady;
+    private Kernel.EndListener end;  // Kernel.onEnd while this activity is the one
     private boolean watch;
     private boolean mac;
     private MacControls macControls;
@@ -96,6 +97,17 @@ public final class MainActivity extends Activity {
         audio = getSystemService(android.media.AudioManager.class);
         maxVolume = Math.max(1, audio.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC));
         Device device = Device.current(this);
+        // The watcher has already stopped or rebooted the guest. Renew its Android links on
+        // restart; on halt keep the OFF preference even though we close the guest window.
+        end = (endedDevice, restart, generation) -> runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed() || Kernel.onEnd != end
+                    || device != endedDevice || Device.current(this) != device
+                    || Kernel.generation() != generation) return;
+            int power = GuestPower.state(this);
+            if (restart && power == GuestPower.ON) recreate();
+            else if (!restart && power == GuestPower.OFF) finishAndRemoveTask();
+        });
+        Kernel.onEnd = end;
         watch = device == Device.WATCH;
         mac = device == Device.MAC;
         setRequestedOrientation(mac
@@ -765,5 +777,11 @@ public final class MainActivity extends Activity {
         PanelSettings.prefs(this).unregisterOnSharedPreferenceChangeListener(powerChanged);
         disconnectPanel();
         super.onStop();
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (Kernel.onEnd == end) Kernel.onEnd = null;
+        super.onDestroy();
     }
 }
