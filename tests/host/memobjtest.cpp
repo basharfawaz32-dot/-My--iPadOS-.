@@ -167,11 +167,25 @@ static thread_local volatile sig_atomic_t g_jmp_armed = 0;
 static void segv_handler(int, siginfo_t* si, void*) {
   uint64_t fault = reinterpret_cast<uint64_t>(si->si_addr);
   if (memobj::on_remote_fault(fault)) return;
+  if ((si->si_code == SEGV_ACCERR || si->si_code == SEGV_MAPERR) &&
+      memobj::on_write_fault(fault)) return;
   if (g_jmp_armed) {
     g_jmp_armed = 0;
     siglongjmp(g_jmp, 1);
   }
   _exit(99);
+}
+
+struct CowPeerArgs {
+  std::atomic<bool>* ready;
+  std::atomic<bool>* stop;
+};
+
+static void* cow_peer_thread(void* arg) {
+  auto* a = static_cast<CowPeerArgs*>(arg);
+  a->ready->store(true, std::memory_order_release);
+  while (!a->stop->load(std::memory_order_acquire)) usleep(1000);
+  return nullptr;
 }
 
 struct PeerRetryArgs {
@@ -402,6 +416,58 @@ int main() {
       }
     }
     check(all_ok, "32x concurrent 4-thread SIGSEGV first access on distinct remote mappings");
+  }
+
+  // 9. Multi-threaded CoW snapshot write fault (exercises Linux 4.19 CONFIG_SPECULATIVE_PAGE_FAULT,
+  //    which reports multi-threaded write-protection SIGSEGV with si_code == SEGV_MAPERR).
+  {
+    const uint64_t cow_len = 8 * vm::kPage;  // 128 KiB >= kCowMinSize
+    const uint64_t src_va = 0x400000000ull;
+    const uint64_t dst_va = 0x400100000ull;
+    void* src = mmap(reinterpret_cast<void*>(src_va), cow_len, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    void* dst = mmap(reinterpret_cast<void*>(dst_va), cow_len, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    if (src == MAP_FAILED || dst == MAP_FAILED) fatal("mmap cow test failed");
+    memset(src, 0x5A, cow_len);
+    memset(dst, 0x11, cow_len);
+
+    std::atomic<bool> peer_ready{false};
+    std::atomic<bool> stop_peer{false};
+    CowPeerArgs peer_args{&peer_ready, &stop_peer};
+    pthread_t peer;
+    pthread_create(&peer, nullptr, cow_peer_thread, &peer_args);
+    while (!peer_ready.load(std::memory_order_acquire)) usleep(100);
+
+    int kr = memobj::vm_copy(src_va, cow_len, dst_va);
+    check(kr == 0, "multi-threaded CoW vm_copy succeeded");
+    volatile uint8_t* dp = reinterpret_cast<volatile uint8_t*>(dst_va);
+    const volatile uint8_t* sp = reinterpret_cast<const volatile uint8_t*>(src_va);
+    uint8_t before = dp[16];
+    dp[12] = 0xA5;  // triggers write fault on write-protected CoW mapping while peer thread is live
+    check(before == 0x5A && dp[12] == 0xA5 && sp[12] == 0x5A,
+          "multi-threaded CoW write fault unprotects dst and preserves src");
+
+    // Genuine unmapped (PROT_NONE) write while peer thread is live must still deliver SIGSEGV.
+    const uint64_t unmapped_va = 0x400200000ull;
+    if (mmap(reinterpret_cast<void*>(unmapped_va), vm::kPage, PROT_NONE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) == MAP_FAILED)
+      fatal("mmap unmapped probe failed");
+    g_jmp_armed = 1;
+    bool caught_unmapped = false;
+    if (sigsetjmp(g_jmp, 1) == 0) {
+      *reinterpret_cast<volatile uint8_t*>(unmapped_va) = 0x42;
+    } else {
+      caught_unmapped = true;
+    }
+    g_jmp_armed = 0;
+    check(caught_unmapped, "multi-threaded write to unmapped page still delivers SIGSEGV");
+
+    stop_peer.store(true, std::memory_order_release);
+    pthread_join(peer, nullptr);
+    vm::release(src_va, cow_len);
+    vm::release(dst_va, cow_len);
+    vm::release(unmapped_va, vm::kPage);
   }
 
   cleanup_dir(path::g_shm_dir);

@@ -52,9 +52,9 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst);
 // yet (8). The pages before it are zeroed, it and those after it are left as they were.
 int zero(uint64_t addr, uint64_t size);
 
-// Async-signal-safe SIGSEGV (SEGV_ACCERR) handler hook: if `addr` lies in a write-protected
-// CoW snapshot range whose logical protection includes PROT_WRITE, restores writable
-// protection (letting Linux MAP_PRIVATE CoW duplicate only touched pages) and returns true.
+// Async-signal-safe SIGSEGV handler hook: if `addr` lies in a write-protected CoW snapshot
+// range whose logical protection includes PROT_WRITE, restores writable protection (letting
+// Linux MAP_PRIVATE CoW duplicate only touched pages) and returns true.
 bool on_write_fault(uint64_t addr);
 
 // Unprotects any write-protected CoW snapshot range overlapping [addr, addr + len) before
