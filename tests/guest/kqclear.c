@@ -57,23 +57,39 @@ int main(void) {
   close(s[1]);
 
   // Concurrent EVFILT_READ registration and descriptor replacement must not leak knotes
-  // or break subsequent registrations when the fd number is reused.
+  // or break subsequent registrations when the fd number is reused. Each round races on a
+  // descriptor number never watched before (below kEdgeFdMin, 900), so its first
+  // registration is the one racing fd_closed. No EV_DELETE runs before the check, so a
+  // registration the race left behind shows.
   int tq = kqueue();
   assert(tq >= 0);
   int sp[2];
-  assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
-  int shared_fd = sp[0];
-  close(sp[1]);
-  pthread_t th;
-  assert(pthread_create(&th, NULL, churn_fd, &shared_fd) == 0);
-  for (int i = 0; i < 200; ++i) {
-    EV_SET(&change, shared_fd, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, NULL);
-    (void)kevent(tq, &change, 1, NULL, 0, NULL);
+  for (int round = 0; round < 8; ++round) {
+    int shared_fd = 700 + round;
+    assert(fcntl(shared_fd, F_GETFD) < 0);
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+    assert(dup2(sp[0], shared_fd) == shared_fd);
+    close(sp[0]);
+    close(sp[1]);
+    pthread_t th;
+    assert(pthread_create(&th, NULL, churn_fd, &shared_fd) == 0);
+    for (int i = 0; i < 200; ++i) {
+      EV_SET(&change, shared_fd, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, NULL);
+      (void)kevent(tq, &change, 1, NULL, 0, NULL);
+    }
+    pthread_join(th, NULL);
+    // Replace the descriptor once more. Closing it drops every watch on it, so the new
+    // socket under the same number (its peer still open, nothing written) reports nothing
+    // and has no registration to delete.
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+    assert(dup2(sp[0], shared_fd) == shared_fd);
+    assert(kevent(tq, NULL, 0, &event, 1, &quiet) == 0);
     EV_SET(&change, shared_fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
-    (void)kevent(tq, &change, 1, NULL, 0, NULL);
+    assert(kevent(tq, &change, 1, NULL, 0, NULL) < 0);
+    close(shared_fd);
+    close(sp[0]);
+    close(sp[1]);
   }
-  pthread_join(th, NULL);
-  close(shared_fd);
   assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
   assert(write(sp[1], "z", 1) == 1);
   EV_SET(&change, sp[0], EVFILT_READ, EV_ADD | EV_ONESHOT, 0, 0, NULL);

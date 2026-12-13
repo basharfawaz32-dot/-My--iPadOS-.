@@ -209,7 +209,9 @@ int main() {
 
   // Batched port-ready notification and receive_into queue state.
   {
-    static std::atomic<int> batch_hits{0};
+    // The two hooks count apart: with a batch hook set, watch_main must not fall back to
+    // the single hook, and the port set is empty at registration, so no direct call either.
+    static std::atomic<int> batch_hits{0}, single_hits{0};
     static std::atomic<uint64_t> last_cookie{0};
     ipc::set_ready_batch_hook([](const uint64_t* cookies, int count) {
       if (count > 0) last_cookie.store(cookies[count - 1], std::memory_order_release);
@@ -220,10 +222,8 @@ int main() {
     uint32_t m2 = ipc::port_allocate(1);
     ipc::port_insert_member(m1, pset);
     ipc::port_insert_member(m2, pset);
-    ipc::set_ready_hook(pset, [](uint64_t c) {
-      last_cookie.store(c, std::memory_order_release);
-      batch_hits.fetch_add(1, std::memory_order_release);
-    }, 0xfeedfaceULL);
+    ipc::set_ready_hook(pset, [](uint64_t) { single_hits.fetch_add(1, std::memory_order_release); },
+                        0xfeedfaceULL);
 
     trap::Ctx ctx{};
     for (uint32_t dest : {m1, m1, m2}) {
@@ -246,6 +246,8 @@ int main() {
     check(batch_hits.load(std::memory_order_acquire) >= 1 &&
               last_cookie.load(std::memory_order_acquire) == 0xfeedfaceULL,
           "batch ready hook delivered port-set readiness");
+    check(single_hits.load(std::memory_order_acquire) == 0,
+          "single ready hook unused while a batch hook is set");
 
     uint8_t rcv[64] = {};
     uint32_t osz = 0, omember = 0;

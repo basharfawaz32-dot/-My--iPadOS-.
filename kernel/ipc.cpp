@@ -1527,6 +1527,11 @@ void* timer_main(void*) {
     }
     struct timespec ts, *tp = nullptr;
     if (has_next) {
+      // The scan above (a whole port table under g_timers_all) or preemption may have taken
+      // time: sleep only for what is left now, and look again at once if nothing is.
+      uint64_t now = commpage::absolute_time();
+      if (next <= now) continue;
+      ns = abs_to_ns(next - now);
       ts = {static_cast<time_t>(ns / 1000000000), static_cast<long>(ns % 1000000000)};
       tp = &ts;
     }
