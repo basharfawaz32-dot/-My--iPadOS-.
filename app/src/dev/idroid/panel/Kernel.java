@@ -21,6 +21,8 @@ import java.net.Socket;
  */
 final class Kernel {
     private static final String TAG = "iDroid";
+    private static final String NATIVE_TAG = "iDroid-Native";
+    private static volatile boolean phantomLimitChecked;
     private static final long PANEL_GONE_MS = 5000;  // for a killed system's panel link to close
     /**
      * The port of the running system's panel link; the speaker's is the one after it.
@@ -51,6 +53,7 @@ final class Kernel {
         if (!hasFirmware(c)) return State.NO_FIRMWARE;
         if (process != null && process.isAlive()) return State.RUNNING;
         ExitReport.finish();
+        relaxPhantomProcessLimitOnce();
         NetworkLink.start(c, home(c));
         panelPort = savedPort(c);  // of a system an earlier app process booted
         if (panelAnswers()) return State.RUNNING;
@@ -92,6 +95,9 @@ final class Kernel {
             if (display != null && !extra.contains("--phone-display")) {
                 cmd.add("--phone-display");
                 cmd.add(display.spec());
+                Log.i(NATIVE_TAG, "Guest display mode: " + display.spec());
+            } else {
+                Log.i(NATIVE_TAG, "Guest display mode: native (1170x2532@3 on 1280x2772 panel)");
             }
         } else if (device == Device.MAC) {
             int[] geom = Device.macPanelGeometry(c);
@@ -150,11 +156,59 @@ final class Kernel {
             panelPort = port;
             savePort(c, port);
             Log.i(TAG, "booted: " + ikernel);
+            Log.i(NATIVE_TAG, "ikernel launched (gpu=" + requestsGpu + ", port=" + port + ")");
             watchEnd(c.getApplicationContext(), process, ended, thisBoot);
             return State.RUNNING;
         } catch (IOException e) {
+            Log.e(NATIVE_TAG, "Failed to launch ikernel: " + e.getMessage(), e);
             return launchFailed(c, boot, "cannot start ikernel", e);
         }
+    }
+
+    /**
+     * On Android 12+ with root (su), disables the phantom process monitor and raises
+     * max_phantom_processes so iOS child daemons are not killed with SIGKILL (signal 9).
+     * Runs once per app process on a short-timeout background thread so boot never blocks.
+     */
+    private static void relaxPhantomProcessLimitOnce() {
+        if (phantomLimitChecked) return;
+        phantomLimitChecked = true;
+        final String[] suPaths = {"/system/bin/su", "/system/xbin/su", "/sbin/su", "/su/bin/su"};
+        String suBin = null;
+        for (String p : suPaths) {
+            if (new File(p).canExecute()) {
+                suBin = p;
+                break;
+            }
+        }
+        if (suBin == null) {
+            Log.i(NATIVE_TAG, "No su binary detected; keeping default Android phantom process limit");
+            return;
+        }
+        final String su = suBin;
+        Thread t = new Thread(() -> {
+            try {
+                Process p = new ProcessBuilder(su, "-c",
+                        "settings put global settings_enable_monitor_phantom_processes false; "
+                                + "device_config set_sync_disabled_for_tests persistent; "
+                                + "device_config put activity_manager max_phantom_processes 2147483647")
+                        .redirectErrorStream(true)
+                        .start();
+                boolean done = p.waitFor(3, java.util.concurrent.TimeUnit.SECONDS);
+                if (!done) {
+                    p.destroyForcibly();
+                    Log.w(NATIVE_TAG, "Timed out relaxing phantom process limit via " + su);
+                } else if (p.exitValue() == 0) {
+                    Log.i(NATIVE_TAG, "Relaxed Android phantom process limit via " + su);
+                } else {
+                    Log.w(NATIVE_TAG, "su exited with code " + p.exitValue() + " while relaxing phantom process limit");
+                }
+            } catch (Exception e) {
+                Log.w(NATIVE_TAG, "Could not relax phantom process limit via " + su + ": " + e.getMessage());
+            }
+        }, "idroid-phantom-limit");
+        t.setDaemon(true);
+        t.start();
     }
 
     private static State launchFailed(Context c, BootStats boot, String reason, Exception e) {

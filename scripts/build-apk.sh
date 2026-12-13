@@ -35,11 +35,11 @@ mkdir -p "$O/lib/arm64-v8a"
 cp build/android/ikernel "$O/lib/arm64-v8a/libikernel.so"
 # The display link's two native pieces: the app's library and the relay a host of another user
 # runs as the app's (tools/display-relay.c), a program named as a library so that it is unpacked.
-NDK="${ANDROID_NDK:-$SDK/ndk/29.0.14206865}"
+NDK="${ANDROID_NDK:-$SDK/ndk/$(ls "$SDK/ndk" 2>/dev/null | sort -V | tail -1)}"
 CC="$NDK/toolchains/llvm/prebuilt/$(ls "$NDK/toolchains/llvm/prebuilt" | head -1)/bin/aarch64-linux-android29-clang"
-"$CC" -O2 -Wall -Wextra -shared -fPIC -o "$O/lib/arm64-v8a/libidroidpanel.so" app/jni/display.c \
-  -landroid -lnativewindow -llog -ldl
-"$CC" -O2 -Wall -Wextra -fPIE -pie -o "$O/lib/arm64-v8a/libidroidrelay.so" tools/display-relay.c
+"$CC" -O3 -Wall -Wextra -shared -fPIC -Wl,-z,max-page-size=16384 -o "$O/lib/arm64-v8a/libidroidpanel.so" app/jni/display.c app/jni/audio.c \
+  -landroid -lnativewindow -laaudio -llog -ldl
+"$CC" -O3 -Wall -Wextra -fPIE -pie -Wl,-z,max-page-size=16384 -o "$O/lib/arm64-v8a/libidroidrelay.so" tools/display-relay.c
 (cd "$O" && zip -q base.apk lib/arm64-v8a/libikernel.so lib/arm64-v8a/libidroidpanel.so lib/arm64-v8a/libidroidrelay.so)
 # Hardware rendering, where it is built (scripts/build-gpu.sh; gpu/README.md): the GPU's
 # host, its library and the library's compile helper, programs named as libraries like

@@ -24,6 +24,8 @@
 #include "log.h"
 #include "macho.h"
 #include "path.h"
+#include "proc.h"
+#include "shm.h"
 #include "signals.h"
 #include "trap.h"
 #include "vm.h"
@@ -689,24 +691,188 @@ void reset_and_map_shared_cache(const char* guest_dir) {
   map_shared_cache(guest_dir);
 }
 
-void rewrite_tpidrro(uint64_t addr, uint64_t len) {
-  // mrs xN, tpidrro_el0 -> mov xN, x18 (guest thread pointer lives in x18);
-  // mrs xN, tpidr_el0   -> mov xN, xzr (guest CPU 0; TPIDR_EL0 holds ThreadHost*).
-  auto* w = reinterpret_cast<uint32_t*>(addr);
+namespace {
+constexpr uint32_t kTpidrCacheEntries = 256;
+constexpr uint32_t kTpidrMaxCachedHits = 64;
+constexpr uint32_t kTpidrOverflow = 0xFFFFFFFFu;
+constexpr uint32_t kSectInsnFlags = 0x80000400u;  // S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS
+
+struct TpidrCacheEntry {
+  uint64_t dev;
+  uint64_t ino;
+  uint64_t size;
+  int64_t mtime_sec;
+  int64_t mtime_nsec;
+  uint64_t file_off;
+  uint32_t nhits;
+  uint32_t offsets[kTpidrMaxCachedHits];
+};
+
+struct TpidrCache {
+  shm::Lock lock;
+  uint32_t next;
+  uint32_t count;
+  TpidrCacheEntry entries[kTpidrCacheEntries];
+};
+static_assert(sizeof(TpidrCache) <= 128 * 1024);
+
+TpidrCache* tpidr_cache() {
+  return static_cast<TpidrCache*>(proc::shared_slot("tpidr_cache", 128 * 1024));
+}
+
+bool tpidr_cache_lookup(uint64_t dev, uint64_t ino, uint64_t size, int64_t mtime_sec, int64_t mtime_nsec,
+                        uint64_t file_off, uint32_t* out_nhits, uint32_t out_offs[kTpidrMaxCachedHits]) {
+  TpidrCache* tc = tpidr_cache();
+  if (!tc || !ino) return false;
+  shm::Hold h(tc->lock);
+  for (uint32_t i = 0; i < tc->count; ++i) {
+    const auto& e = tc->entries[i];
+    if (e.dev == dev && e.ino == ino && e.size == size && e.mtime_sec == mtime_sec &&
+        e.mtime_nsec == mtime_nsec && e.file_off == file_off) {
+      if (e.nhits == kTpidrOverflow) return false;
+      *out_nhits = e.nhits;
+      if (e.nhits > 0) memcpy(out_offs, e.offsets, e.nhits * sizeof(uint32_t));
+      return true;
+    }
+  }
+  return false;
+}
+
+void tpidr_cache_store(uint64_t dev, uint64_t ino, uint64_t size, int64_t mtime_sec, int64_t mtime_nsec,
+                       uint64_t file_off, uint32_t nhits, const uint32_t* offs) {
+  TpidrCache* tc = tpidr_cache();
+  if (!tc || !ino) return;
+  shm::Hold h(tc->lock);
+  for (uint32_t i = 0; i < tc->count; ++i) {
+    auto& e = tc->entries[i];
+    if (e.dev == dev && e.ino == ino && e.file_off == file_off) {
+      e.size = size;
+      e.mtime_sec = mtime_sec;
+      e.mtime_nsec = mtime_nsec;
+      e.nhits = nhits;
+      if (nhits > 0 && nhits <= kTpidrMaxCachedHits) memcpy(e.offsets, offs, nhits * sizeof(uint32_t));
+      return;
+    }
+  }
+  uint32_t idx = tc->next++ % kTpidrCacheEntries;
+  if (tc->count < kTpidrCacheEntries) ++tc->count;
+  auto& e = tc->entries[idx];
+  e.dev = dev;
+  e.ino = ino;
+  e.size = size;
+  e.mtime_sec = mtime_sec;
+  e.mtime_nsec = mtime_nsec;
+  e.file_off = file_off;
+  e.nhits = nhits;
+  if (nhits > 0 && nhits <= kTpidrMaxCachedHits) memcpy(e.offsets, offs, nhits * sizeof(uint32_t));
+}
+
+uint64_t rewrite_tpidrro_range(uint64_t base, uint64_t rel_off, uint64_t len, uint32_t* rec_nhits,
+                               uint32_t rec_offs[kTpidrMaxCachedHits]) {
+  auto* w = reinterpret_cast<uint32_t*>(base + rel_off);
   uint64_t n = len / 4, hits = 0;
   for (uint64_t i = 0; i < n; ++i) {
     if ((w[i] & 0xFFFFFFE0u) == 0xD53BD060u) {
       w[i] = 0xAA1203E0u | (w[i] & 31);
       ++hits;
+      if (rec_nhits) {
+        if (*rec_nhits < kTpidrMaxCachedHits)
+          rec_offs[(*rec_nhits)++] = static_cast<uint32_t>(rel_off + i * 4);
+        else
+          *rec_nhits = kTpidrOverflow;
+      }
     } else if ((w[i] & kMrsTpidrMask) == kMrsTpidrEl0) {
       w[i] = kMovFromXzr | (w[i] & 31);
       ++hits;
+      if (rec_nhits) {
+        if (*rec_nhits < kTpidrMaxCachedHits)
+          rec_offs[(*rec_nhits)++] = static_cast<uint32_t>(rel_off + i * 4);
+        else
+          *rec_nhits = kTpidrOverflow;
+      }
     }
   }
-  if (hits) {
-    __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
-    ILOG(kLoad, "rewrote %llu tpidr reads at %#llx", (unsigned long long)hits, (unsigned long long)addr);
+  if (hits) __builtin___clear_cache(reinterpret_cast<char*>(base + rel_off),
+                                    reinterpret_cast<char*>(base + rel_off + len));
+  return hits;
+}
+
+void apply_cached_tpidrro(uint64_t base, uint64_t len, const uint32_t* offs, uint32_t nhits) {
+  for (uint32_t i = 0; i < nhits; ++i) {
+    uint64_t off = offs[i];
+    if (off + 4 > len) continue;
+    auto* p = reinterpret_cast<uint32_t*>(base + off);
+    if ((*p & 0xFFFFFFE0u) == 0xD53BD060u) {
+      *p = 0xAA1203E0u | (*p & 31);
+    } else if ((*p & kMrsTpidrMask) == kMrsTpidrEl0) {
+      *p = kMovFromXzr | (*p & 31);
+    }
+    __builtin___clear_cache(reinterpret_cast<char*>(p), reinterpret_cast<char*>(p + 1));
   }
+}
+}  // namespace
+
+void rewrite_tpidrro(uint64_t addr, uint64_t len) {
+  // mrs xN, tpidrro_el0 -> mov xN, x18 (guest thread pointer lives in x18);
+  // mrs xN, tpidr_el0   -> mov xN, xzr (guest CPU 0; TPIDR_EL0 holds ThreadHost*).
+  uint64_t hits = rewrite_tpidrro_range(addr, 0, len, nullptr, nullptr);
+  if (hits) ILOG(kLoad, "rewrote %llu tpidr reads at %#llx", (unsigned long long)hits, (unsigned long long)addr);
+}
+
+void rewrite_tpidrro_file(uint64_t addr, uint64_t len, uint64_t dev, uint64_t ino, uint64_t size,
+                          int64_t mtime_sec, int64_t mtime_nsec, uint64_t file_off) {
+  uint32_t cached_hits = 0;
+  uint32_t cached_offs[kTpidrMaxCachedHits];
+  if (tpidr_cache_lookup(dev, ino, size, mtime_sec, mtime_nsec, file_off, &cached_hits, cached_offs)) {
+    if (cached_hits > 0) apply_cached_tpidrro(addr, len, cached_offs, cached_hits);
+    return;
+  }
+  uint32_t rec_nhits = 0;
+  uint32_t rec_offs[kTpidrMaxCachedHits];
+  uint64_t total_hits = 0;
+  bool used_sections = false;
+  // When mapping starts at a Mach-O 64-bit header, scan only instruction-bearing sections
+  // (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS), skipping __const/__cstring/__unwind_info.
+  if (len >= 32 && rd<uint32_t>(reinterpret_cast<const uint8_t*>(addr)) == 0xFEEDFACFu) {
+    const auto* hdr = reinterpret_cast<const uint8_t*>(addr);
+    uint32_t ncmds = rd<uint32_t>(hdr + 16);
+    uint32_t sizeofcmds = rd<uint32_t>(hdr + 20);
+    if (32ull + sizeofcmds <= len) {
+      const uint8_t* c = hdr + 32;
+      const uint8_t* end = c + sizeofcmds;
+      for (uint32_t i = 0; i < ncmds && c + 8 <= end; ++i) {
+        uint32_t cmd = rd<uint32_t>(c);
+        uint32_t cmdsize = rd<uint32_t>(c + 4);
+        if (cmdsize < 8 || c + cmdsize > end) break;
+        if (cmd == 0x19 && cmdsize >= 72) {  // LC_SEGMENT_64
+          uint32_t initprot = rd<uint32_t>(c + 60);
+          uint32_t nsects = rd<uint32_t>(c + 64);
+          if ((initprot & 4) && nsects > 0 && 72ull + uint64_t{nsects} * 80 <= cmdsize) {
+            uint64_t seg_fileoff = rd<uint64_t>(c + 40);
+            used_sections = true;
+            for (uint32_t s = 0; s < nsects; ++s) {
+              const uint8_t* sc = c + 72 + s * 80;
+              uint64_t ssize = rd<uint64_t>(sc + 40);
+              uint32_t soff = rd<uint32_t>(sc + 48);
+              uint32_t sflags = rd<uint32_t>(sc + 64);
+              if (!(sflags & kSectInsnFlags) || ssize < 4 || soff < seg_fileoff) continue;
+              uint64_t rel = soff - seg_fileoff;
+              if (rel >= len) continue;
+              uint64_t slen = (rel + ssize <= len) ? ssize : (len - rel);
+              total_hits += rewrite_tpidrro_range(addr, rel, slen & ~3ull, &rec_nhits, rec_offs);
+            }
+          }
+        }
+        c += cmdsize;
+      }
+    }
+  }
+  if (!used_sections) {
+    total_hits = rewrite_tpidrro_range(addr, 0, len, &rec_nhits, rec_offs);
+  }
+  tpidr_cache_store(dev, ino, size, mtime_sec, mtime_nsec, file_off, rec_nhits, rec_offs);
+  if (total_hits)
+    ILOG(kLoad, "rewrote %llu tpidr reads at %#llx", (unsigned long long)total_hits, (unsigned long long)addr);
 }
 
 static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
@@ -821,9 +987,46 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
           void* r = mmap(reinterpret_cast<void*>(vmaddr), mapped, prot | PROT_WRITE,
                          MAP_PRIVATE | MAP_FIXED, fd, static_cast<off_t>(base + fileoff));
           if (r == MAP_FAILED) { close(fd); return darwin::err(errno); }
+          if (filesize >= 65536) {
+            // Prefetch large app/framework segments sequentially so dyld binding does not stall
+            // on hundreds of individual minor/major page faults during cold app launch.
+            posix_fadvise(fd, static_cast<off_t>(base + fileoff), static_cast<off_t>(filesize), POSIX_FADV_WILLNEED);
+            madvise(reinterpret_cast<void*>(vmaddr), mapped, MADV_WILLNEED);
+          }
           if (mapped > filesize) memset(reinterpret_cast<void*>(vmaddr + filesize), 0, mapped - filesize);
           if (initprot & 4) {
-            rewrite_tpidrro(vmaddr, filesize);
+            uint32_t cached_hits = 0;
+            uint32_t cached_offs[kTpidrMaxCachedHits];
+            const uint64_t abs_off = base + fileoff;
+            if (tpidr_cache_lookup(st.st_dev, st.st_ino, static_cast<uint64_t>(st.st_size), st.st_mtim.tv_sec,
+                                   st.st_mtim.tv_nsec, abs_off, &cached_hits, cached_offs)) {
+              if (cached_hits > 0) apply_cached_tpidrro(vmaddr, filesize, cached_offs, cached_hits);
+            } else {
+              uint32_t rec_nhits = 0;
+              uint32_t rec_offs[kTpidrMaxCachedHits];
+              uint64_t total_hits = 0;
+              uint32_t nsects = rd<uint32_t>(c + 64);
+              if (nsects > 0 && 72ull + uint64_t{nsects} * 80 <= size) {
+                for (uint32_t s = 0; s < nsects; ++s) {
+                  const uint8_t* sc = c + 72 + s * 80;
+                  uint64_t ssize = rd<uint64_t>(sc + 40);
+                  uint32_t soff = rd<uint32_t>(sc + 48);
+                  uint32_t sflags = rd<uint32_t>(sc + 64);
+                  if (!(sflags & kSectInsnFlags) || ssize < 4 || soff < fileoff) continue;
+                  uint64_t rel = soff - fileoff;
+                  if (rel >= filesize) continue;
+                  uint64_t slen = (rel + ssize <= filesize) ? ssize : (filesize - rel);
+                  total_hits += rewrite_tpidrro_range(vmaddr, rel, slen & ~3ull, &rec_nhits, rec_offs);
+                }
+              } else {
+                total_hits = rewrite_tpidrro_range(vmaddr, 0, filesize, &rec_nhits, rec_offs);
+              }
+              tpidr_cache_store(st.st_dev, st.st_ino, static_cast<uint64_t>(st.st_size), st.st_mtim.tv_sec,
+                                st.st_mtim.tv_nsec, abs_off, rec_nhits, rec_offs);
+              if (total_hits)
+                ILOG(kLoad, "rewrote %llu tpidr reads at %#llx", (unsigned long long)total_hits,
+                     (unsigned long long)vmaddr);
+            }
             // write_code restores permissions a whole guest page at a time.
             // A short segment can end on a 4 KiB host boundary inside one.
             if (!fileoff && prot == (PROT_READ | PROT_EXEC) && vmaddr == vm::round_down(vmaddr))

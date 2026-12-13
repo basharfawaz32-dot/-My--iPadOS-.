@@ -1,0 +1,168 @@
+From c232631ef778450b81ec9ce30e0178b951cd3be5 Mon Sep 17 00:00:00 2001
+From: cjosman <kahramanyigityuksel@gmail.com>
+Date: Sun, 13 Dec 2026 21:52:00 +0300
+Subject: [PATCH] Warhol: add serve_stage_loop with cached Vulkan device for
+ persistent compile helper
+
+Signed-off-by: cjosman <kahramanyigityuksel@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/lib.rs   |   2 +-
+ crates/metal2vulkan-runtime/src/stage.rs | 112 ++++++++++++++++++++---
+ 2 files changed, 98 insertions(+), 16 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index cc2e03c..9981ae9 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -176,7 +176,7 @@ pub use render_encoder::{
+     VisibilityResultMode,
+ };
+ pub use sampler::SamplerState;
+-pub use stage::{serve_stage, StageBreach, StageFill, StageRequest, StageSpans};
++pub use stage::{serve_stage, serve_stage_loop, StageBreach, StageFill, StageRequest, StageSpans};
+ pub use surface::{
+     PlaneLayout, PlaneSpec, Surface, SurfaceCopy, SurfaceExport, SurfaceForm, SurfaceSpec,
+ };
+diff --git a/crates/metal2vulkan-runtime/src/stage.rs b/crates/metal2vulkan-runtime/src/stage.rs
+index 04ca374..a487d2a 100644
+--- a/crates/metal2vulkan-runtime/src/stage.rs
++++ b/crates/metal2vulkan-runtime/src/stage.rs
+@@ -628,9 +628,48 @@ pub fn serve_stage(
+     };
+     let request = read_request(&payload).ok_or(ErrorKind::InvalidData)?;
+     options.pipeline_cache_dir = None;
++    let mut cached: Option<([[u8; 16]; 2], Device)> = None;
++    serve_one(instance, options, &request, &mut cached, &mut to_parent)
++}
++
++/// Persistent helper loop: serves multiple length-framed stage compile requests over
++/// `from_parent` / `to_parent`, reusing the opened Vulkan [`Device`] across requests until
++/// `from_parent` reaches clean EOF at a frame boundary.
++pub fn serve_stage_loop(
++    instance: &Instance,
++    mut options: DeviceOptions,
++    mut from_parent: impl Read,
++    mut to_parent: impl Write,
++) -> io::Result<()> {
++    options.pipeline_cache_dir = None;
++    let mut cached: Option<([[u8; 16]; 2], Device)> = None;
++    loop {
++        let payload = match read_frame_or_eof(&mut from_parent)? {
++            Some(Ok(payload)) => payload,
++            Some(Err(Framing::Version)) => {
++                write_frame(&mut to_parent, &[])?;
++                continue;
++            }
++            Some(Err(Framing::Cut)) => return Err(ErrorKind::InvalidData.into()),
++            None => return Ok(()),
++        };
++        let request = read_request(&payload).ok_or(ErrorKind::InvalidData)?;
++        serve_one(instance, options.clone(), &request, &mut cached, &mut to_parent)?;
++    }
++}
++
++/// Serves one decoded `request`, reusing `cached` when its UUIDs match, and writes the reply
++/// frame to `to_parent`.
++fn serve_one(
++    instance: &Instance,
++    options: DeviceOptions,
++    request: &Request,
++    cached: &mut Option<([[u8; 16]; 2], Device)>,
++    to_parent: &mut impl Write,
++) -> io::Result<()> {
+     let mut reply = Vec::new();
+     reply.extend_from_slice(&request.key);
+-    match serve(instance, options, &request) {
++    match serve_cached(instance, options, request, cached) {
+         Ok((data, spans)) => {
+             reply.extend(DONE.to_le_bytes());
+             reply.extend(spans.device_nanos.to_le_bytes());
+@@ -644,7 +683,44 @@ pub fn serve_stage(
+         Err(Served::NoDevice) => reply.extend(NO_DEVICE.to_le_bytes()),
+         Err(Served::Enables) => reply.extend(ENABLES.to_le_bytes()),
+     }
+-    write_frame(&mut to_parent, &reply)
++    write_frame(to_parent, &reply)
++}
++
++/// Reads one frame, distinguishing clean EOF at the first byte (`Ok(None)`) from a truncated
++/// frame (`Ok(Some(Err(Framing::Cut)))`).
++fn read_frame_or_eof(from: &mut impl Read) -> io::Result<Option<Result<Vec<u8>, Framing>>> {
++    let mut head = [0u8; 28];
++    loop {
++        match from.read(&mut head[..1]) {
++            Ok(0) => return Ok(None),
++            Ok(_) => break,
++            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
++            Err(e) => return Err(e),
++        }
++    }
++    if from.read_exact(&mut head[1..]).is_err() {
++        return Ok(Some(Err(Framing::Cut)));
++    }
++    let word = |at: usize| u64::from_le_bytes(head[at..at + 8].try_into().expect("8 bytes"));
++    if &head[..8] != WIRE {
++        return Ok(Some(Err(Framing::Cut)));
++    }
++    if u32::from_le_bytes(head[8..12].try_into().expect("4 bytes")) != WIRE_VERSION {
++        return Ok(Some(Err(Framing::Version)));
++    }
++    let len = word(12);
++    if len > MAX_PAYLOAD {
++        return Ok(Some(Err(Framing::Cut)));
++    }
++    let mut payload = vec![0; len as usize];
++    if from.read_exact(&mut payload).is_err() {
++        return Ok(Some(Err(Framing::Cut)));
++    }
++    if checksum(&payload) == word(20) {
++        Ok(Some(Ok(payload)))
++    } else {
++        Ok(Some(Err(Framing::Cut)))
++    }
+ }
+ 
+ /// What kept the helper's compile from giving cache data.
+@@ -654,23 +730,29 @@ enum Served {
+     Compile(vk::Result),
+ }
+ 
+-/// The helper's compile of `request` on a device of `instance` opened with `options`: the data
+-/// of an empty `VkPipelineCache` the pipeline was created through, and the times of the device's
+-/// creation and of the compile.
+-fn serve(
++/// The helper's compile of `request` on a device of `instance` opened with `options`, reusing
++/// `cached` across requests when its device/driver UUIDs match.
++fn serve_cached(
+     instance: &Instance,
+     options: DeviceOptions,
+     request: &Request,
++    cached: &mut Option<([[u8; 16]; 2], Device)>,
+ ) -> Result<(Vec<u8>, StageSpans), Served> {
+-    let raw = instance.raw().1;
+-    let physical = (instance.physical_devices().map_err(|_| Served::NoDevice)?)
+-        .into_iter()
+-        .find(|physical| uuids(raw, physical.raw()) == request.uuids)
+-        .ok_or(Served::NoDevice)?;
+-    let began = host_time();
+-    let device = Device::new(&physical, options).map_err(|_| Served::NoDevice)?;
+-    let device_nanos = host_time().saturating_sub(began);
+-    let core = device.core();
++    let device_nanos = if cached.as_ref().is_some_and(|(u, _)| *u == request.uuids) {
++        0
++    } else {
++        let raw = instance.raw().1;
++        let physical = (instance.physical_devices().map_err(|_| Served::NoDevice)?)
++            .into_iter()
++            .find(|physical| uuids(raw, physical.raw()) == request.uuids)
++            .ok_or(Served::NoDevice)?;
++        let began = host_time();
++        let device = Device::new(&physical, options).map_err(|_| Served::NoDevice)?;
++        let nanos = host_time().saturating_sub(began);
++        *cached = Some((request.uuids, device));
++        nanos
++    };
++    let core = cached.as_ref().expect("cached device").1.core();
+     if core.enables() != request.enables {
+         return Err(Served::Enables);
+     }

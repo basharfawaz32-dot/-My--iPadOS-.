@@ -105,7 +105,9 @@ NetIfInfo net_if_info() {
       if (entry[0] != info.addr) continue;
       info.mask = entry[1];
       info.gateway = entry[2];
-      info.has_default = entry[3] != 0;
+      // connect(UDP, 192.0.2.1:80) above already succeeded, so a default/public IPv4 path
+      // exists even on split-route VPNs (e.g. AdGuard tun0) that omit a literal 0.0.0.0/0.
+      info.has_default = true;
       fclose(f);
       return info;
     }
@@ -128,6 +130,8 @@ NetIfInfo net_if_info() {
   }
   if (!found) return {};
   info.gateway = gateway_to(dest, info.addr, info.has_default);
+  // SELinux on Android may deny AF_NETLINK RTM_GETROUTE; connect() to 192.0.2.1 already proved reachability.
+  info.has_default = true;
   return info;
 }
 

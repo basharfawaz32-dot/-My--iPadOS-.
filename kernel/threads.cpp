@@ -16,6 +16,7 @@
 
 #include "darwin.h"
 #include "log.h"
+#include "proc.h"
 #include "signals.h"
 #include "vm.h"
 #include "ipc.h"
@@ -48,6 +49,7 @@ void* host_thread_main(void* arg) {
   Start s = *static_cast<Start*>(arg);
   delete static_cast<Start*>(arg);
   ThreadHost* th = thread_prepare();
+  proc::apply_thread_affinity();
   guest_signals_set_mask(th, s.sigmask);
   th->thread_port = s.port;
   ILOG(kTrap, "  thread port %#x is host tid %d", s.port, th->host_tid);

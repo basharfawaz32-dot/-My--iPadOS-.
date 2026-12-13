@@ -1259,7 +1259,9 @@ std::atomic<bool> g_front_on_host{false};
 // reads the surface no more. `since_ns` (with by_host): when the compositor gave the swap, which
 // the host times its part of the frame from (kernel/gpu_link.h's kPresent).
 void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* copied = nullptr,
-             uint64_t since_ns = 0) {
+             uint64_t since_ns = 0, uint64_t wait_start_ns = 0, uint64_t wait_end_ns = 0,
+             const gpu::PresentSignal* signals = nullptr, size_t nsignals = 0,
+             const gpu::PresentSignal* skipped = nullptr, size_t nskipped = 0) {
   if (copied) *copied = false;
   if (surface_id != g_front.id) {
     iosurface::Props lay;
@@ -1300,7 +1302,13 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* 
   hostlink::set_scanout(front_lock, front_unlock);
   // The GPU's picture, where the host shows those: the surface's pages are not read at all.
   const uint64_t period_ns = hostlink::g_refresh_hz > 0 ? 1000000000ull / hostlink::g_refresh_hz : 0;
-  const bool on_host = by_host && gpu::present_surface(surface_id, copied, since_ns, period_ns);
+  struct timespec ts_send;
+  clock_gettime(CLOCK_MONOTONIC, &ts_send);
+  const uint64_t send_ns =
+      static_cast<uint64_t>(ts_send.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts_send.tv_nsec);
+  const bool on_host = by_host &&
+                       gpu::present_surface(surface_id, copied, since_ns, period_ns, wait_start_ns, wait_end_ns,
+                                            send_ns, signals, nsignals, skipped, nskipped);
   g_front_on_host.store(on_host);
   if (!on_host) hostlink::changed();
 }
@@ -1369,57 +1377,152 @@ void frames_note(uint64_t taken_ms, uint64_t queued_ms) {
   since = now, shown = queued = waited = longest = 0;
 }
 
-void* show_swaps(void*) {
-  std::vector<SwapEvent> shown;  // the signals of the swap on the glass
+struct ReadySwap {
+  Swap swap;
+  std::vector<SwapEvent> skipped_signals;
+  uint64_t taken_ms = 0;
+  uint64_t wait_start_ns = 0;
+  uint64_t wait_end_ns = 0;
+};
+
+std::mutex g_ready_lock;
+std::condition_variable g_ready_cv;
+bool g_has_ready = false;
+ReadySwap g_ready;
+
+// Stage 2 (Presenter): runs synchronous kPresent on g_display_fd while show_swaps (Stage 1)
+// overlaps Frame N+1's gpu::event_wait() on g_wait_fd. Preserves strict copied=1 release
+// semantics and v316 timeout fallback so backboardd/SpringBoard can never tear or deadlock.
+void* present_swaps(void*) {
+  proc::apply_thread_affinity();
+  std::vector<SwapEvent> shown;  // the signals of the swap on the glass (only non-empty if copied==0)
   bool settle = false;
   for (;;) {
-    Swap swap;
+    ReadySwap rs;
     {
-      std::unique_lock<std::mutex> hold(g_swaps_lock);
-      while (g_swaps.empty()) {
+      std::unique_lock<std::mutex> hold(g_ready_lock);
+      while (!g_has_ready) {
         if (!settle) {
-          g_swaps_changed.wait(hold);
-        } else if (g_swaps_changed.wait_for(hold, std::chrono::milliseconds(100)) == std::cv_status::timeout) {
-          // The last swap's picture is whole by now, where its event came before its copy.
-          // (And one the GPU's host shows itself is read once it stands still, by a client
-          // of the panel link that takes those: a tool's screenshot.)
+          g_ready_cv.wait(hold);
+        } else if (g_ready_cv.wait_for(hold, std::chrono::milliseconds(100)) == std::cv_status::timeout) {
           settle = false;
           hold.unlock();
           hostlink::changed(g_front_on_host.load());
           hold.lock();
         }
       }
-      swap = std::move(g_swaps.front());
-      g_swaps.pop_front();
+      rs = std::move(g_ready);
+      g_has_ready = false;
+      g_ready_cv.notify_one();
     }
-    if (swap.blank) {
+    if (rs.swap.blank) {
+      for (const SwapEvent& e : rs.skipped_signals) gpu::event_signal(e.name, e.value);
       // The GPU's host shows the surface no longer, so the compositor may let go of it.
       if (g_front_on_host.exchange(false)) gpu::present_surface(0);
       continue;
     }
+    bool copied = false;
+    gpu::PresentSignal psigs[4];
+    size_t npsigs = 0;
+    if (rs.swap.signals.size() <= 4) {
+      for (const SwapEvent& e : rs.swap.signals) psigs[npsigs++] = {e.name, e.value};
+    }
+    // Piggyback skipped_signals into the remaining slots of kPresent (up to 4 total pairs);
+    // any overflow beyond 4 is sent synchronously via gpu::event_signal so no signal is ever lost.
+    gpu::PresentSignal pskips[4];
+    size_t npskips = 0;
+    const size_t skip_cap = (npsigs < 4) ? (4 - npsigs) : 0;
+    size_t si = 0;
+    for (; si < rs.skipped_signals.size() && npskips < skip_cap; ++si) {
+      pskips[npskips++] = {rs.skipped_signals[si].name, rs.skipped_signals[si].value};
+    }
+    for (; si < rs.skipped_signals.size(); ++si) {
+      gpu::event_signal(rs.skipped_signals[si].name, rs.skipped_signals[si].value);
+    }
+    if (rs.swap.surface) {
+      present(rs.swap.id, rs.swap.surface, true, &copied, rs.swap.queued_ns, rs.wait_start_ns, rs.wait_end_ns,
+              npsigs ? psigs : nullptr, npsigs, npskips ? pskips : nullptr, npskips);
+      if (rs.swap.held) iosurface::unhold(rs.swap.surface);
+    } else {
+      for (size_t i = 0; i < npskips; ++i) gpu::event_signal(pskips[i].name, pskips[i].value);
+    }
+    if (log_on(Log::kFrames)) frames_note(rs.taken_ms, rs.swap.queued_ns / 1000000);
+    // The surfaces of the swap before are off the glass (only populated if previous swap had copied==0).
+    for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
+    shown = std::move(rs.swap.signals);
+    // When sync kPresent returned copied=1 and we piggybacked all swap.signals, gpu-host
+    // already signaled them before replying. On copied=0 (timeout), shown is preserved and
+    // signaled on the next swap (identical to v316 deadlock-safe fallback).
+    if (copied) {
+      if (npsigs != shown.size()) {
+        for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
+      }
+      shown.clear();
+    }
+    if (rs.swap.surface) proc::kick_pcore_enforcer();
+    settle = true;
+  }
+  return nullptr;
+}
+
+// Stage 1 (Waiter): pops swaps from g_swaps (latest-frame coalescing), waits on GPU render
+// events via dedicated g_wait_fd, and hands off to present_swaps (1-deep pipeline).
+void* show_swaps(void*) {
+  proc::apply_thread_affinity();
+  proc::start_pcore_enforcer();
+  for (;;) {
+    Swap swap;
+    std::vector<SwapEvent> skipped_signals;
+    {
+      std::unique_lock<std::mutex> hold(g_swaps_lock);
+      while (g_swaps.empty()) g_swaps_changed.wait(hold);
+      swap = std::move(g_swaps.front());
+      g_swaps.pop_front();
+      // Latest-frame coalescing: skip stale intermediate non-blank frames and carry their
+      // release signals to be piggybacked onto kPresent.
+      while (!swap.blank && !g_swaps.empty() && !g_swaps.front().blank) {
+        if (swap.held) iosurface::unhold(swap.surface);
+        for (const SwapEvent& e : swap.signals) skipped_signals.push_back(e);
+        swap = std::move(g_swaps.front());
+        g_swaps.pop_front();
+      }
+    }
+    if (swap.blank) {
+      std::unique_lock<std::mutex> hold(g_ready_lock);
+      g_ready_cv.wait(hold, [] { return !g_has_ready; });
+      g_ready = {std::move(swap), std::move(skipped_signals), 0, 0, 0};
+      g_has_ready = true;
+      g_ready_cv.notify_one();
+      continue;
+    }
     const uint64_t taken_ms = frames_now_ms();
+    struct timespec ts_w0, ts_w1;
+    clock_gettime(CLOCK_MONOTONIC, &ts_w0);
+    const uint64_t wait_start_ns =
+        static_cast<uint64_t>(ts_w0.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts_w0.tv_nsec);
     for (const SwapEvent& e : swap.waits)
       if (!gpu::event_wait(e.name, e.value, kSwapWaitMs))
         ILOG(kMissing, "framebuffer: swap %u is shown before its event %llu reached %llu", swap.id,
              (unsigned long long)e.name, (unsigned long long)e.value);
-    bool copied = false;
-    if (swap.surface) present(swap.id, swap.surface, true, &copied, swap.queued_ns);
-    if (swap.held) iosurface::unhold(swap.surface);
-    if (log_on(Log::kFrames)) frames_note(taken_ms, swap.queued_ns / 1000000);
-    // The surfaces of the swap before are off the glass.
-    for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
-    shown = std::move(swap.signals);
-    // And this swap's own, where the screen shows a copy of it the host's display made: a
-    // phone's panel scans the surface out until the next swap, this one does not. The
-    // compositor has two surfaces, and draws its next frame into the one the swap before
-    // showed; freed only as this swap is shown, that frame could not start on the GPU until
-    // this one's picture was whole, and the GPU stood idle between frames. Freed here, the
-    // next frame is on the GPU's queue behind this one's.
-    if (copied) {
-      for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
-      shown.clear();
+    clock_gettime(CLOCK_MONOTONIC, &ts_w1);
+    const uint64_t wait_end_ns =
+        static_cast<uint64_t>(ts_w1.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts_w1.tv_nsec);
+    {
+      std::unique_lock<std::mutex> hold(g_ready_lock);
+      // If present_swaps has not yet picked up the previous ready non-blank frame, coalesce it
+      // safely by preserving its release signals into skipped_signals.
+      if (g_has_ready && !g_ready.swap.blank) {
+        if (g_ready.swap.held) iosurface::unhold(g_ready.swap.surface);
+        for (const SwapEvent& e : g_ready.skipped_signals) skipped_signals.push_back(e);
+        for (const SwapEvent& e : g_ready.swap.signals) skipped_signals.push_back(e);
+        g_has_ready = false;
+      } else if (g_has_ready) {
+        g_ready_cv.wait(hold, [] { return !g_has_ready; });
+      }
+      g_ready = {std::move(swap), std::move(skipped_signals), taken_ms, wait_start_ns, wait_end_ns};
+      g_has_ready = true;
+      g_ready_cv.notify_one();
     }
-    settle = true;
   }
   return nullptr;
 }
@@ -1455,14 +1558,20 @@ void swap_end(Swap swap) {
       return;
     }
     g_swaps.clear();
-    pthread_t thread;
-    if (create_host_thread(&thread, nullptr, show_swaps, nullptr) != 0) {
+    {
+      std::lock_guard<std::mutex> rhold(g_ready_lock);
+      g_has_ready = false;
+    }
+    pthread_t pthread, wthread;
+    if (create_host_thread(&pthread, nullptr, present_swaps, nullptr) != 0 ||
+        create_host_thread(&wthread, nullptr, show_swaps, nullptr) != 0) {
       logf("ikernel: no thread for the display's swaps (errno %d)", errno);
       hold.unlock();
       if (swap.surface) present(swap.id, swap.surface);
       return;
     }
-    pthread_detach(thread);
+    pthread_detach(pthread);
+    pthread_detach(wthread);
     g_swaps_pid = getpid();
   }
   if (swap.surface && swap.waits.empty() && swap.signals.empty()) {
@@ -1530,7 +1639,14 @@ struct HidService {
 std::mutex g_hid_lock;
 std::vector<HidService> g_hid;   // the services with a client
 bool g_ringer_on = true;         // the switch's position: at ring until the host says otherwise
-struct { bool down, from_edge; int source; float x, y; } g_fingers[5];
+constexpr uint32_t kMaxFingers = 10;
+struct {
+  bool down, from_edge;
+  int source;
+  float x, y;
+  double radius_mm;
+  double pressure;
+} g_fingers[kMaxFingers];
 struct {
   bool down[2];
   bool moved, two_finger, dragging;
@@ -1692,12 +1808,15 @@ constexpr uint32_t kHidOptAbsolute = 1;
 
 // A touch becomes what a digitizer driver reports: a hand event (the collection) with one
 // finger event per contact.
-void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, float y, uint64_t time_ns) {
-  if (finger >= 5 || phase > 3) return;
+void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, float y, uint64_t time_ns,
+                     double radius_mm = 5.0, double pressure = 1.0) {
+  if (finger >= kMaxFingers || phase > 3) return;
   auto& f = g_fingers[finger];
   if ((phase == 0) == f.down) return;  // a second down, or a move or up with no contact
   f.x = x < 0 ? 0 : x > 1 ? 1 : x;
   f.y = y < 0 ? 0 : y > 1 ? 1 : y;
+  f.radius_mm = (radius_mm >= 1.0 && radius_mm <= 30.0) ? radius_mm : 5.0;
+  f.pressure = (pressure > 0.0 && pressure <= 1.0) ? pressure : 1.0;
   f.down = phase < 2;
   enum : uint32_t { kRange = 1, kTouch = 2, kPosition = 4, kCancel = 1u << 7, kFromEdgeTip = 1u << 11 };  // kIOHIDDigitizerEvent*
   constexpr uint32_t kOptRange = 1u << 16, kOptTouch = 1u << 17, kOptDisplayIntegrated = 1u << 19;
@@ -1720,7 +1839,7 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
     HidEventHeader h;
     HidDigitizerEventData e;
   } __attribute__((packed));
-  Element q[6] = {};
+  Element q[kMaxFingers + 1] = {};
   HidEventHeader head{};
   const uint64_t arrived = commpage::absolute_time();
   head.timestamp = mach_time_of(d.input_time, time_ns);
@@ -1736,7 +1855,7 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   hand.transducer_type = kHand;
   hand.event_mask = change & ~kFromEdgeTip;
   uint32_t n = 1;
-  for (uint32_t k = 0; k < 5; ++k) {
+  for (uint32_t k = 0; k < kMaxFingers; ++k) {
     auto& g = g_fingers[k];
     bool changed = k == finger;
     if (!g.down && !changed) continue;
@@ -1751,9 +1870,10 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
     e.transducer_type = kFinger;
     e.identity = k + 2;
     e.event_mask = changed ? change : 0;
+    e.tip_pressure = g.down ? g.pressure : 0.0;
     e.orientation_type = 2;  // quality: the values the firmware gives a finger event
     e.quality = e.density = e.irregularity = 1.0;
-    e.major_radius = e.minor_radius = 5.0;
+    e.major_radius = e.minor_radius = g.radius_mm > 0.0 ? g.radius_mm : 5.0;
     hand.child_event_mask |= e.event_mask;
     q[n].h = head;
     q[n].h.options = e.options;
@@ -1997,6 +2117,58 @@ void motion_properties(int node, const Request& rq) {
   hostlink::sensor_interval(m->sensor, static_cast<uint32_t>(interval->integer()));
 }
 
+// Intercepts iOS Control Center / CoreBrightness / Settings display brightness writes on
+// AppleARMBacklight or framebuffer/display nodes and forwards normalized 0..1 level to Android.
+void backlight_properties(int node, const Request& rq) {
+  uint32_t count = 0;
+  if (rq.bits & 0x80000000u /*MACH_MSGH_BITS_COMPLEX*/) memcpy(&count, rq.body, 4);
+  if (!count || rq.size < 24 + 4 + 16 || rq.body[4 + 11] != 1 /*MACH_MSG_OOL_DESCRIPTOR*/) return;
+  uint64_t addr;
+  uint32_t size;
+  memcpy(&addr, rq.body + 4, 8);
+  memcpy(&size, rq.body + 4 + 12, 4);
+  Value v;
+  if (!addr || !size || size > (1u << 20) || !vm::range_in_guest(addr, size) ||
+      !parse_matching(std::string(reinterpret_cast<const char*>(addr), size), &v))
+    return;
+  auto extract = [](const Value* val, float* out) -> bool {
+    if (!val || val->t != Value::kNumber) return false;
+    uint64_t n = val->integer();
+    if (n > 65536) {
+      // Some CoreBrightness keys encode IEEE-754 float bits in a 32-bit OSNumber or 16.16 fixed.
+      float f = 0.0f;
+      if (n <= 0xFFFFFFFFull) {
+        uint32_t u = static_cast<uint32_t>(n);
+        memcpy(&f, &u, 4);
+        if (f >= 0.0f && f <= 1.0f) { *out = f; return true; }
+      }
+      *out = static_cast<float>(n) / 65536.0f;
+      return true;
+    }
+    if (n > 1024) { *out = static_cast<float>(n) / 65536.0f; return true; }
+    if (n > 100) { *out = static_cast<float>(n) / 1024.0f; return true; }
+    if (n > 1) { *out = static_cast<float>(n) / 100.0f; return true; }
+    *out = static_cast<float>(n);
+    return true;
+  };
+  float level = -1.0f;
+  static const char* const kKeys[] = {"brightness", "DisplayBrightness", "Brightness", "brightness-nits"};
+  for (const char* k : kKeys) {
+    const Value* pv = v.get(k);
+    if (!pv) continue;
+    if (pv->t == Value::kDict) {
+      if (extract(pv->get("Brightness"), &level) || extract(pv->get("brightness"), &level)) break;
+    } else if (extract(pv, &level)) {
+      break;
+    }
+  }
+  if (level >= 0.0f) {
+    if (level > 1.0f) level = 1.0f;
+    ILOG(kMissing, "backlight (%s): level=%.3f", g_nodes[node].cls.c_str(), level);
+    hostlink::brightness(level);
+  }
+}
+
 void pointer_from_host(HidService& d, double dx, double dy, uint32_t button_mask, uint64_t time_ns,
                        bool absolute = false) {
   struct {
@@ -2044,20 +2216,25 @@ void input_from_host(const hostlink::Input& in) {
   if (in.kind == hostlink::Input::kTouch || in.kind == hostlink::Input::kDisconnected) {
     if (HidService* d = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen)) {
       if (in.kind == hostlink::Input::kDisconnected) {
-        for (uint32_t i = 0; i < 5; ++i) {
+        for (uint32_t i = 0; i < kMaxFingers; ++i) {
           auto& f = g_fingers[i];
           if (f.down && f.source == in.source) touch_from_host(*d, i, 3, f.x, f.y, 0);
         }
         return;
       }
-      if (in.a >= 5) return;
-      auto& f = g_fingers[in.a];
+      const uint32_t finger = in.a & 0xFFu;
+      const uint32_t rad_tenths = (in.a >> 8) & 0xFFu;
+      const uint32_t press_u8 = (in.a >> 16) & 0xFFu;
+      if (finger >= kMaxFingers) return;
+      auto& f = g_fingers[finger];
       if (in.b == 0) {
         // A new panel may already be taking input while the old connection is closing.
-        if (f.down) touch_from_host(*d, in.a, 3, f.x, f.y, in.time_ns);
+        if (f.down) touch_from_host(*d, finger, 3, f.x, f.y, in.time_ns);
         f.source = in.source;
       } else if (f.source != in.source) return;
-      touch_from_host(*d, in.a, in.b, in.x, in.y, in.time_ns);
+      const double radius_mm = rad_tenths ? (rad_tenths / 10.0) : 5.0;
+      const double pressure = press_u8 ? (press_u8 / 255.0) : 1.0;
+      touch_from_host(*d, finger, in.b, in.x, in.y, in.time_ns, radius_mm, pressure);
     } else if (HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer)) {
       // Desktop pointer mode (no touchscreen digitizer): relative trackpad with tap-to-click,
       // tap-and-drag, hold-and-drag, two-finger right-click, and two-finger scroll.
@@ -2742,6 +2919,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                       : (kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size()) ? g_conns[rq.kobj_data].node
                                                                                     : -1;
         if (n >= 0 && conforms(g_nodes[n], "IOHIDEventService")) motion_properties(n, rq);
+        if (n >= 0 && (conforms(g_nodes[n], "AppleARMBacklight") ||
+                       conforms(g_nodes[n], "IOMobileFramebuffer") ||
+                       g_nodes[n].cls.find("Backlight") != std::string::npos ||
+                       g_nodes[n].name.find("backlight") != std::string::npos))
+          backlight_properties(n, rq);
         out.u32(0);  // result
       }
       return true;

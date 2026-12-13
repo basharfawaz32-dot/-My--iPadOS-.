@@ -11,8 +11,12 @@
 #include "iosurface.h"
 #include "torch.h"
 
+#include <dirent.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <signal.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -21,9 +25,11 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string_view>
 
 #include "commpage.h"
@@ -116,6 +122,109 @@ struct Table {
 
 Table* g;
 int g_self = 0;  // slot (== task) of this process
+int g_self_placement = 0;  // 2=UI server (-8, P), 1=foreground app (-4, P), 0=background daemon (2, E)
+
+struct CpuTopo {
+  bool ready = false;
+  bool has_split = false;
+  cpu_set_t p_mask;
+  cpu_set_t e_mask;
+};
+
+CpuTopo& cpu_topo() {
+  static CpuTopo t;
+  if (t.ready) return t;
+  t.ready = true;
+  struct { long khz; cpu_set_t mask; } pols[16];
+  int npol = 0;
+  long min_khz = 0, max_khz = 0;
+  if (DIR* d = opendir("/sys/devices/system/cpu/cpufreq")) {
+    while (dirent* e = readdir(d)) {
+      if (npol >= 16 || strncmp(e->d_name, "policy", 6) != 0) continue;
+      char cp[256], buf[256];
+      snprintf(cp, sizeof cp, "/sys/devices/system/cpu/cpufreq/%s/cpuinfo_max_freq", e->d_name);
+      FILE* f = fopen(cp, "r");
+      if (!f) continue;
+      long khz = 0;
+      if (fscanf(f, "%ld", &khz) != 1) khz = 0;
+      fclose(f);
+      if (khz <= 0) continue;
+      snprintf(cp, sizeof cp, "/sys/devices/system/cpu/cpufreq/%s/related_cpus", e->d_name);
+      f = fopen(cp, "r");
+      if (!f) continue;
+      size_t n = fread(buf, 1, sizeof buf - 1, f);
+      fclose(f);
+      buf[n] = '\0';
+      pols[npol].khz = khz;
+      CPU_ZERO(&pols[npol].mask);
+      const char* p = buf;
+      while (*p) {
+        while (*p == ' ' || *p == ',' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
+        if (!*p) break;
+        char* end = nullptr;
+        long a = strtol(p, &end, 10);
+        if (end == p) break;
+        p = end;
+        long b = (*p == '-') ? strtol(p + 1, &end, 10) : a;
+        if (*p == '-' && end > p + 1) p = end;
+        for (long c = a; c <= b && c >= 0 && c < CPU_SETSIZE; ++c) CPU_SET(static_cast<int>(c), &pols[npol].mask);
+      }
+      if (CPU_COUNT(&pols[npol].mask) == 0) continue;
+      if (min_khz == 0 || khz < min_khz) min_khz = khz;
+      if (khz > max_khz) max_khz = khz;
+      ++npol;
+    }
+    closedir(d);
+  }
+  if (npol >= 2 && max_khz > min_khz + min_khz / 10) {
+    CPU_ZERO(&t.p_mask);
+    CPU_ZERO(&t.e_mask);
+    for (int i = 0; i < npol; ++i) {
+      if (pols[i].khz > min_khz + min_khz / 20) CPU_OR(&t.p_mask, &t.p_mask, &pols[i].mask);
+      else CPU_OR(&t.e_mask, &t.e_mask, &pols[i].mask);
+    }
+    t.has_split = (CPU_COUNT(&t.p_mask) >= 4 && CPU_COUNT(&t.e_mask) >= 2);
+  }
+  return t;
+}
+
+int classify_placement(const char* name, const char* path) {
+  if (!strcmp(name, "backboardd") || !strcmp(name, "SpringBoard")) return 2;
+  if (strstr(path, ".appex/") != nullptr) return 0;
+  if (strstr(path, "/private/var/containers/Bundle/Application/") != nullptr ||
+      strstr(path, "/var/containers/Bundle/Application/") != nullptr ||
+      strstr(path, "/Applications/") != nullptr ||
+      strstr(path, "/var/containers/Bundle/") != nullptr ||
+      strstr(path, ".app/") != nullptr)
+    return 1;
+  return 0;
+}
+
+void pin_tid(pid_t tid, const cpu_set_t& mask) {
+  cpu_set_t cur;
+  CPU_ZERO(&cur);
+  if (sched_getaffinity(tid, sizeof cur, &cur) == 0 && CPU_EQUAL(&cur, &mask)) return;
+  sched_setaffinity(tid, sizeof mask, &mask);
+}
+
+void pin_pid_threads(pid_t host_pid, const cpu_set_t& mask) {
+  char path[64];
+  if (host_pid <= 0)
+    snprintf(path, sizeof path, "/proc/self/task");
+  else
+    snprintf(path, sizeof path, "/proc/%d/task", static_cast<int>(host_pid));
+  DIR* d = opendir(path);
+  if (!d) {
+    pin_tid(host_pid <= 0 ? 0 : host_pid, mask);
+    return;
+  }
+  while (dirent* e = readdir(d)) {
+    if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+    pid_t tid = static_cast<pid_t>(atoi(e->d_name));
+    if (tid > 0) pin_tid(tid, mask);
+  }
+  closedir(d);
+}
 
 Proc& self() { return g->procs[g_self]; }
 
@@ -279,7 +388,7 @@ int linux_signal_to_darwin(int sig) {
 }
 
 namespace {
-const char* const kSlotNames[8] = {"personas", "audit"};
+const char* const kSlotNames[8] = {"personas", "audit", "tpidr_cache", "cdhash_cache"};
 }
 
 void* shared_slot(const char* name, size_t size) {
@@ -298,6 +407,8 @@ void init_first(int32_t pid) {
   g->mem_level = 80;  // until the first pressure look, as this level always answered
   shared_slot("personas", 32 * 1024);
   shared_slot("audit", 16 * 1024);
+  shared_slot("tpidr_cache", 128 * 1024);
+  shared_slot("cdhash_cache", 128 * 1024);
   Proc& p = g->procs[0];
   p.used = true;
   p.pid = pid;
@@ -350,13 +461,39 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   snprintf(g_exe_path, 1024, "%s", path_buf);
   snprintf(self().path, sizeof self().path, "%s", path_buf);
   set_comm(self(), path_buf);
-  hold_image(path_buf);
   {
     // The host thread name shows the guest program in ps/top (15 characters).
     const char* base = strrchr(path_buf, '/');
-    prctl(PR_SET_NAME, base ? base + 1 : path_buf, 0, 0, 0);
-    log_program(base ? base + 1 : path_buf);
+    const char* name = base ? base + 1 : path_buf;
+    prctl(PR_SET_NAME, name, 0, 0, 0);
+    log_program(name);
+
+    // Promote UI-critical & foreground iOS apps immediately to performance cores (4-7)
+    // and higher priority before image/cache loading, without waiting for the 5-second
+    // pcore-enforcer sweep. Background daemons / extensions stay on efficiency cores.
+    const CpuTopo& t = cpu_topo();
+    g_self_placement = classify_placement(name, path_buf);
+    if (g_self_placement == 2) {
+      setpriority(PRIO_PROCESS, 0, -8);
+      if (t.has_split) {
+        sched_setaffinity(0, sizeof t.p_mask, &t.p_mask);
+        pin_pid_threads(0, t.p_mask);
+      }
+    } else if (g_self_placement == 1) {
+      setpriority(PRIO_PROCESS, 0, -6);
+      if (t.has_split) {
+        sched_setaffinity(0, sizeof t.p_mask, &t.p_mask);
+        pin_pid_threads(0, t.p_mask);
+      }
+    } else {
+      setpriority(PRIO_PROCESS, 0, 2);
+      if (t.has_split) {
+        sched_setaffinity(0, sizeof t.e_mask, &t.e_mask);
+        pin_pid_threads(0, t.e_mask);
+      }
+    }
   }
+  hold_image(path_buf);
 
   ILOG(kLoad, "exec %s: fd0 %s", path_buf, fcntl(0, F_GETFD) >= 0 ? "open" : "closed");
   iosurface::reset();
@@ -376,10 +513,17 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   static const char* const kProfileKeys[] = {"com.apple.private.sandbox.profile:embedded",
                                              "com.apple.private.sandbox.profile", "seatbelt-profiles"};
   bool profile = strstr(path_buf, "/var/containers/Bundle/Application/") != nullptr;
-  char value[128];
-  for (const char* key : kProfileKeys)
-    if (trap::entitlement(path_buf, key, value, sizeof value) && strcmp(value, "temporary-sandbox")) profile = true;
-  if (trap::entitlement(path_buf, "com.apple.private.security.container-required", value, sizeof value)) profile = true;
+  if (!profile) {
+    char value[128];
+    for (const char* key : kProfileKeys) {
+      if (trap::entitlement(path_buf, key, value, sizeof value) && strcmp(value, "temporary-sandbox")) {
+        profile = true;
+        break;
+      }
+    }
+    if (!profile && trap::entitlement(path_buf, "com.apple.private.security.container-required", value, sizeof value))
+      profile = true;
+  }
   if (profile) set_sandboxed();
   probes_enable(only_matches(path_buf));
   ThreadHost* th = current_thread();
@@ -956,12 +1100,52 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     }
   }
   if (flags & 0x4000) {  // CLOEXEC_DEFAULT: descriptors no action named are closed
-    for (int fd = 0; fd < 1024; ++fd)
-      if (!keep[fd] && fd != kLogFd) {
-        if (setexec) kevent::socket_gone(fd);
+    // Fast close of non-kept fds: use close_range() when !setexec (no kevent/net table cleanup
+    // needed in forked child), or scan /proc/self/fd to avoid ~1000 EBADF syscalls per spawn.
+    if (!setexec) {
+      constexpr long kSysCloseRange = 436;
+      bool use_close_range = true;
+      int start = 0;
+      while (start < 1024 && use_close_range) {
+        while (start < 1024 && (keep[start] || start == kLogFd)) ++start;
+        if (start >= 1024) break;
+        int end = start;
+        while (end + 1 < 1024 && !keep[end + 1] && (end + 1) != kLogFd) ++end;
+        if (syscall(kSysCloseRange, static_cast<unsigned int>(start), static_cast<unsigned int>(end), 0u) != 0 &&
+            (errno == ENOSYS || errno == EPERM)) {
+          use_close_range = false;
+          break;
+        }
+        start = end + 1;
+      }
+      if (!use_close_range) {
+        for (int fd = 0; fd < 1024; ++fd)
+          if (!keep[fd] && fd != kLogFd) close(fd);
+      }
+    } else if (DIR* d = opendir("/proc/self/fd")) {
+      int dfd = dirfd(d);
+      int to_close[1024];
+      int nclose = 0;
+      while (dirent* e = readdir(d)) {
+        if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+        int fd = atoi(e->d_name);
+        if (fd >= 0 && fd < 1024 && fd != dfd && !keep[fd] && fd != kLogFd) to_close[nclose++] = fd;
+      }
+      closedir(d);
+      for (int i = 0; i < nclose; ++i) {
+        int fd = to_close[i];
+        kevent::socket_gone(fd);
         trap::net_fd_closed(fd);
         close(fd);
       }
+    } else {
+      for (int fd = 0; fd < 1024; ++fd)
+        if (!keep[fd] && fd != kLogFd) {
+          kevent::socket_gone(fd);
+          trap::net_fd_closed(fd);
+          close(fd);
+        }
+    }
   }
   if (flags & 0x400) (void)proc::setsid();  // POSIX_SPAWN_SETSID
   else if (want_setpgroup && !setexec) (void)proc::setpgid(0, spawn_pgroup);  // also set by the parent
@@ -1593,5 +1777,84 @@ int task_suspend_resume(int task, bool suspend) {
   trap::Sys r = suspend_resume(pid, suspend);
   return r.err ? 4 : 0;
 }
+
+void apply_thread_affinity() {
+  setpriority(PRIO_PROCESS, 0, g_self_placement == 2 ? -8 : g_self_placement == 1 ? -6 : 2);
+  const CpuTopo& t = cpu_topo();
+  if (!t.has_split) return;
+  pin_tid(0, g_self_placement >= 1 ? t.p_mask : t.e_mask);
+}
+
+void sweep_all_pcore_affinity() {
+  const CpuTopo& t = cpu_topo();
+  if (!t.has_split || !g) return;
+  struct Entry {
+    pid_t host_pid;
+    int cls;
+  };
+  Entry snap[kMaxProcs];
+  int count = 0;
+  {
+    shm::Hold h(g->lock);
+    for (const auto& p : g->procs) {
+      if (!p.used || p.exited || p.host_pid <= 0) continue;
+      snap[count++] = {static_cast<pid_t>(p.host_pid), classify_placement(p.comm, p.path)};
+    }
+  }
+  for (int i = 0; i < count; ++i) {
+    pin_pid_threads(snap[i].host_pid, snap[i].cls >= 1 ? t.p_mask : t.e_mask);
+  }
+}
+
+namespace {
+std::mutex g_enforcer_mu;
+std::condition_variable g_enforcer_cv;
+bool g_enforcer_kicked = false;
+pid_t g_enforcer_pid = 0;
+
+void* pcore_enforcer_main(void*) {
+  prctl(PR_SET_NAME, "pcore-enforcer", 0, 0, 0);
+  setpriority(PRIO_PROCESS, 0, 10);
+  const CpuTopo& t = cpu_topo();
+  if (t.has_split) pin_tid(0, t.e_mask);
+  for (;;) {
+    sweep_all_pcore_affinity();
+    std::unique_lock<std::mutex> hold(g_enforcer_mu);
+    g_enforcer_kicked = false;
+    g_enforcer_cv.wait_for(hold, std::chrono::seconds(5), [] { return g_enforcer_kicked; });
+  }
+  return nullptr;
+}
+}  // namespace
+
+void start_pcore_enforcer() {
+  const CpuTopo& t = cpu_topo();
+  if (!t.has_split) return;
+  std::lock_guard<std::mutex> hold(g_enforcer_mu);
+  if (g_enforcer_pid == getpid()) return;
+  pthread_t th;
+  if (create_host_thread(&th, nullptr, pcore_enforcer_main, nullptr) == 0) {
+    pthread_detach(th);
+    g_enforcer_pid = getpid();
+  }
+}
+
+void kick_pcore_enforcer() {
+  const CpuTopo& t = cpu_topo();
+  if (!t.has_split || g_self_placement < 1) return;
+  cpu_set_t cur;
+  CPU_ZERO(&cur);
+  if (sched_getaffinity(0, sizeof cur, &cur) == 0 && CPU_EQUAL(&cur, &t.p_mask)) return;
+  // Backboardd was clamped to 0-3 by Android background->top-app transition: restore self
+  // immediately and wake the low-priority background thread to restore sibling processes.
+  sched_setaffinity(0, sizeof t.p_mask, &t.p_mask);
+  {
+    std::lock_guard<std::mutex> hold(g_enforcer_mu);
+    g_enforcer_kicked = true;
+  }
+  g_enforcer_cv.notify_one();
+}
+
+void enforce_pcore_affinity() { sweep_all_pcore_affinity(); }
 
 }  // namespace idroid::proc

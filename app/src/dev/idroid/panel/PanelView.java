@@ -112,7 +112,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      */
     private final android.graphics.Matrix pose = new android.graphics.Matrix(), poseBack = new android.graphics.Matrix();
     private boolean posed, away;  // away: its back is to the eye, and nothing of it shows
-    private static final int MAX_FINGERS = 5;
+    private static final int MAX_FINGERS = 10;
     /** How near the top or bottom edge, in mm of this screen's glass, a finger comes down to be taken for one coming in over it. */
     private static final float RIM_MM = 5f;
     /** Android caps system back-gesture exclusion to 200 dp vertically per edge. */
@@ -171,6 +171,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     // link's frames, a watch, no link). Main thread's; the link's reads it and posts back.
     private volatile long laidOutSize;
     private final RectF screen = new RectF();
+    private volatile float screenLeft, screenTop, screenWidth = 1f, screenHeight = 1f;
+    private float cachedDpi = 400f;
+    private volatile boolean splashActive;
+    private boolean unbufferedLogged;
     private int exclusionWidth, exclusionHeight;  // main thread: last bounds sent to gesture exclusion
     private float exclusionDensity;
     private boolean exclusionActive;   // main thread: whether non-empty exclusion rects are applied
@@ -230,6 +234,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         textPaint.setColor(Color.LTGRAY);
         textPaint.setTextAlign(Paint.Align.CENTER);
         java.util.Arrays.fill(pointerOfFinger, -1);
+        android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+        cachedDpi = dm.ydpi >= 100 && dm.ydpi <= 1000 ? dm.ydpi : dm.densityDpi;
     }
 
     @Override
@@ -239,6 +245,14 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 Settings.Global.getUriFor("low_power"), false, saverObserver);
         int hz = requestedHz;
         if (hz > 0) onRefreshRate(hz);
+        applyRateNow(true);
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            requestUnbufferedDispatch(InputDevice.SOURCE_CLASS_POINTER);
+            if (!unbufferedLogged) {
+                unbufferedLogged = true;
+                android.util.Log.i("iDroid-Native", "Unbuffered touch dispatch enabled (SOURCE_CLASS_POINTER)");
+            }
+        }
     }
 
     @Override
@@ -347,7 +361,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (!hasExternal) {
             DisplayLink.surface(this, holder.getSurface());
             placeLayer();
-            applyRateNow();
+            applyRateNow(true);
         }
         draw();
         keepMoving();
@@ -469,6 +483,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 zoomY = (height / 2f - top) / h;
             }
             screen.set(left, top, left + w, top + h);
+            screenLeft = left;
+            screenTop = top;
+            screenWidth = w > 0f ? w : 1f;
+            screenHeight = h > 0f ? h : 1f;
             outline.rewind();
             if (watch) outline.addRoundRect(screen, w * WATCH_CORNER, w * WATCH_CORNER, android.graphics.Path.Direction.CW);
         }
@@ -834,11 +852,17 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private float iosShown(long now) {
         if (!up(now)) {
             splashFade = 0;
-            if (splashStart == 0 && now - downSince >= SPLASH_AFTER_MS) splashStart = now;
+            if (splashStart == 0 && now - downSince >= SPLASH_AFTER_MS) {
+                splashStart = now;
+                splashActive = true;
+            }
         } else if (splashStart != 0) {
             if (splashFade == 0 && homeShown(now) && now - splashStart >= (long) (BootAnimation.INTRO * 1000))
                 splashFade = now;
-            if (splashFade != 0 && now - splashFade >= SPLASH_FADE_MS) splashStart = splashFade = 0;
+            if (splashFade != 0 && now - splashFade >= SPLASH_FADE_MS) {
+                splashStart = splashFade = 0;
+                splashActive = false;
+            }
         }
         return shown(now);
     }
@@ -957,6 +981,16 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
     }
 
+    @Override
+    public void onBrightness(float level) {
+        post(() -> {
+            if (getContext() instanceof Activity) {
+                WindowBrightness.setFromGuest((Activity) getContext(), level);
+                android.util.Log.i("iDroid-Native", "Guest brightness applied: " + Math.round(level * 100f) + "%");
+            }
+        });
+    }
+
     /**
      * iOS draws `hz` times a second at most: this window asks for the mode of the screen that
      * refreshes so (the slowest that is fast enough, of those as large as the one it is in),
@@ -981,21 +1015,37 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     /** The rate to ask for now: `requestedHz`, capped at the saver rate (60 Hz) under saver. */
     private int effectiveHz(boolean saver) {
-        if (!saver) return requestedHz;
+        int base = requestedHz > 0 ? requestedHz : Math.round(Gpu.allowedRate(getContext(), false));
+        if (base <= 0) base = 120;
+        if (!saver) return base;
         int hz = Math.round(Gpu.allowedRate(getContext(), true));
         if (hz < 10) hz = 60;
-        return requestedHz > 0 ? Math.min(hz, requestedHz) : hz;
+        return Math.min(hz, base);
     }
 
     /** Asks for the rate the display allows now. Any thread. */
     private void applyRateNow() {
+        applyRateNow(false);
+    }
+
+    private void applyRateNow(boolean force) {
         boolean saver = saverOnNow();
         saverOn = saver;
-        applyRate(effectiveHz(saver));
+        applyRate(effectiveHz(saver), force);
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasWindowFocus) {
+        super.onWindowFocusChanged(hasWindowFocus);
+        if (hasWindowFocus) applyRateNow(true);
     }
 
     /** Asks for `hz`: the layer's rate at once, the window's mode on the main thread. */
     private void applyRate(int hz) {
+        applyRate(hz, false);
+    }
+
+    private void applyRate(int hz, boolean force) {
         if (hz <= 0) return;
         DisplayLink.frameRate(this, hz);
         post(() -> {
@@ -1005,6 +1055,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             for (Display.Mode m : display.getSupportedModes()) {
                 if (m.getPhysicalWidth() != now.getPhysicalWidth() || m.getPhysicalHeight() != now.getPhysicalHeight())
                     continue;
+                // Prefer exact match to target hz (e.g. 120.00001 Hz modeId=3 over 144 Hz modeId=2).
                 boolean enough = m.getRefreshRate() > hz - 1, bestEnough = best != null && best.getRefreshRate() > hz - 1;
                 if (best == null || (enough && !bestEnough)
                         || (enough == bestEnough && (enough ? m.getRefreshRate() < best.getRefreshRate()
@@ -1014,9 +1065,16 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (best == null) return;
             Window window = ((Activity) getContext()).getWindow();
             WindowManager.LayoutParams attrs = window.getAttributes();
-            if (attrs.preferredDisplayModeId == best.getModeId()) return;
+            float wantRate = best.getRefreshRate();
+            // Re-assert BaseModeRefreshRateVote on resume/focus/surface attach even if local
+            // LayoutParams already holds modeId=3, since WindowManager drops the vote on pause.
+            if (!force && attrs.preferredDisplayModeId == best.getModeId()
+                    && Math.abs(attrs.preferredRefreshRate - wantRate) < 0.5f) return;
             attrs.preferredDisplayModeId = best.getModeId();
+            attrs.preferredRefreshRate = wantRate;
             window.setAttributes(attrs);
+            android.util.Log.i("iDroid-Native", "Window refresh rate set to " + wantRate
+                    + " Hz (modeId=" + best.getModeId() + ", guestHz=" + hz + (force ? ", locked" : "") + ")");
         });
     }
 
@@ -1141,37 +1199,39 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      */
     private float atRim(float py) {
         if (mac) return py;
-        android.util.DisplayMetrics m = getResources().getDisplayMetrics();
-        float dpi = m.ydpi >= 100 && m.ydpi <= 1000 ? m.ydpi : m.densityDpi;  // some report no ydpi
-        float band = RIM_MM / 25.4f * dpi;
-        synchronized (lock) {
-            // An iPad's panel ends in the middle of this screen, with nothing of the glass's
-            // edge about it: a finger comes down there where it is, on the Dock, and only an
-            // edge of the panel that is this screen's own (the panel made larger) is a rim.
-            boolean bottomRim = zoomButton == null || screen.bottom >= getHeight() - band;
-            boolean topRim = zoomButton == null || screen.top <= band;
-            if (bottomRim && py >= screen.bottom - band) return screen.bottom;
-            if (topRim && py <= screen.top + band) return screen.top;
-            return py;
-        }
+        float band = RIM_MM / 25.4f * cachedDpi;
+        float top = screenTop;
+        float bottom = top + screenHeight;
+        boolean bottomRim = zoomButton == null || bottom >= getHeight() - band;
+        boolean topRim = zoomButton == null || top <= band;
+        if (bottomRim && py >= bottom - band) return bottom;
+        if (topRim && py <= top + band) return top;
+        return py;
+    }
+
+    private float pxToMm(float px) {
+        if (px <= 0f || cachedDpi <= 0f) return 0f;
+        return (px / cachedDpi) * 12.7f;  // 25.4f * 0.5f
     }
 
     private void send(long nanos, int finger, int phase, float px, float py) {
+        send(nanos, finger, phase, px, py, 0f, 0f);
+    }
+
+    private void send(long nanos, int finger, int phase, float px, float py, float radiusMm, float pressure) {
         float x, y;
-        synchronized (lock) {
-            if (mac && externalHolder != null) {
-                int vw = getWidth(), vh = getHeight();
-                if (vw <= 0 || vh <= 0) return;
-                x = px / vw;
-                y = py / vh;
-            } else {
-                x = (px - screen.left) / screen.width();
-                y = (py - screen.top) / screen.height();
-            }
+        if (mac && externalHolder != null) {
+            int vw = getWidth(), vh = getHeight();
+            if (vw <= 0 || vh <= 0) return;
+            x = px / vw;
+            y = py / vh;
+        } else {
+            x = (px - screenLeft) / screenWidth;
+            y = (py - screenTop) / screenHeight;
         }
         fingerX[finger] = Math.max(0f, Math.min(1f, x));
         fingerY[finger] = Math.max(0f, Math.min(1f, y));
-        link.touch(nanos, finger, phase, fingerX[finger], fingerY[finger]);
+        link.touch(nanos, finger, phase, fingerX[finger], fingerY[finger], radiusMm, pressure);
     }
 
     // ---- Android's back ----
@@ -1407,6 +1467,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     @Override
     public boolean onTouchEvent(MotionEvent e) {
         if (mac && handleMouseEvent(e, getWidth(), getHeight())) return true;
+        if (android.os.Build.VERSION.SDK_INT < 30 && e.getActionMasked() == MotionEvent.ACTION_DOWN) {
+            requestUnbufferedDispatch(e);
+        }
         noteEdge(e);  // before the pose: the edge is this screen's, not the turned panel's
         android.graphics.Matrix back = null;
         if (canPose()) {  // the GPU's layer lies flat, whatever the pose was when it came
@@ -1428,13 +1491,15 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private boolean touch(MotionEvent e) {
         if (link == null) return false;
         int action = e.getActionMasked();
-        synchronized (lock) {
-            if (splashStart != 0) {  // the animation covers the panel: iOS gets no touch it cannot show
-                if (up(SystemClock.uptimeMillis()) && splashFade == 0 && action == MotionEvent.ACTION_DOWN) {
-                    splashFade = SystemClock.uptimeMillis();  // iOS is up: one cuts the story short
-                    post(this::keepMoving);
+        if (splashActive) {
+            synchronized (lock) {
+                if (splashStart != 0) {  // the animation covers the panel: iOS gets no touch it cannot show
+                    if (up(SystemClock.uptimeMillis()) && splashFade == 0 && action == MotionEvent.ACTION_DOWN) {
+                        splashFade = SystemClock.uptimeMillis();  // iOS is up: one cuts the story short
+                        post(this::keepMoving);
+                    }
+                    return true;
                 }
-                return true;
             }
         }
         // A dark panel (a phone left with its lock screen): the touch that finds it so is the
@@ -1459,7 +1524,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             case MotionEvent.ACTION_POINTER_DOWN: {
                 int i = e.getActionIndex();
                 int f = fingerOf(e.getPointerId(i), true);
-                if (f >= 0) send(timeOf(e), f, PanelLink.DOWN, e.getX(i), atRim(e.getY(i)));
+                if (f >= 0) send(timeOf(e), f, PanelLink.DOWN, e.getX(i), atRim(e.getY(i)),
+                        pxToMm(e.getTouchMajor(i)), e.getPressure(i));
                 break;
             }
             case MotionEvent.ACTION_MOVE:
@@ -1471,8 +1537,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                     for (int i = 0; i < e.getPointerCount(); ++i) {
                         int f = fingerOf(e.getPointerId(i), false);
                         if (f < 0) continue;
-                        if (last) send(at, f, PanelLink.MOVE, e.getX(i), e.getY(i));
-                        else send(at, f, PanelLink.MOVE, e.getHistoricalX(i, h), e.getHistoricalY(i, h));
+                        if (last) send(at, f, PanelLink.MOVE, e.getX(i), e.getY(i),
+                                pxToMm(e.getTouchMajor(i)), e.getPressure(i));
+                        else send(at, f, PanelLink.MOVE, e.getHistoricalX(i, h), e.getHistoricalY(i, h),
+                                pxToMm(e.getHistoricalTouchMajor(i, h)), e.getHistoricalPressure(i, h));
                     }
                 }
                 break;

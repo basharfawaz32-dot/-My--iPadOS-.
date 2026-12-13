@@ -164,7 +164,9 @@ bool is_immutable_system_path(const char* host_path) {
     return strncmp(rel, prefix, n) == 0 && (rel[n] == 0 || rel[n] == '/');
   };
   return match("/System", 7) || match("/Applications", 13) || match("/usr", 4) ||
-         match("/bin", 4) || match("/sbin", 5);
+         match("/bin", 4) || match("/sbin", 5) ||
+         match("/private/var/containers/Bundle/Application", 42) ||
+         match("/var/containers/Bundle/Application", 34);
 }
 
 int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow) {

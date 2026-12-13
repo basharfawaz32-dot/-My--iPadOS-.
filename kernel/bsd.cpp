@@ -416,7 +416,9 @@ Sys do_mmap(const uint64_t* a) {
     if (fstat(fd, &st) == 0 && st.st_size > off) {
       uint64_t in_file = static_cast<uint64_t>(st.st_size - off);
       const uint64_t bytes = (in_file < len ? in_file : len) & ~3ull;
-      loader::rewrite_tpidrro(addr, bytes);
+      loader::rewrite_tpidrro_file(addr, bytes, st.st_dev, st.st_ino,
+                                   static_cast<uint64_t>(st.st_size), st.st_mtim.tv_sec, st.st_mtim.tv_nsec,
+                                   static_cast<uint64_t>(off));
       if (prot == (PROT_READ | PROT_EXEC)) isa_compat::note_image(addr, bytes);
     }
     mprotect(r, len, prot);

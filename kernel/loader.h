@@ -46,6 +46,10 @@ struct Image {
 int map_dylinker(const char* guest_path, Image* out);
 // Rewrites `mrs xN, tpidrro_el0` to `mov xN, x18` in a writable code range.
 void rewrite_tpidrro(uint64_t addr, uint64_t len);
+// Same rewrite for a file-backed PROT_EXEC mapping, scanning only Mach-O instruction sections
+// and caching (dev, ino, mtime, size, off) results in shared memory across processes.
+void rewrite_tpidrro_file(uint64_t addr, uint64_t len, uint64_t dev, uint64_t ino, uint64_t size,
+                          int64_t mtime_sec, int64_t mtime_nsec, uint64_t file_off);
 // Maps a thin or fat arm64/arm64e MH_EXECUTE. Returns 0 or a Darwin errno.
 int map_executable(const char* guest_path, Image* out);
 

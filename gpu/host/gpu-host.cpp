@@ -39,6 +39,7 @@
 //
 // The kext's rules it follows are those of reims-vgpu's guest/kext/src (RgfxAccelerator*.cpp),
 // and it builds that tree's plain headers.
+#include <android/log.h>
 #include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -55,6 +56,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -379,38 +381,76 @@ struct GpuPerf {
   // QueueCreate bursts call this often: a full scan waits 500 ms after the last (the first
   // always scans), and a thread it has placed is not placed again unless its TID now names
   // another thread.
+  void boost_process_threads(int32_t pid, int nice_val) {
+    char task_dir[64];
+    snprintf(task_dir, sizeof task_dir, "/proc/%d/task", pid);
+    if (DIR* cd = opendir(task_dir)) {
+      while (dirent* ce = readdir(cd)) {
+        if (ce->d_name[0] < '0' || ce->d_name[0] > '9') continue;
+        boost_tid(static_cast<int32_t>(atoi(ce->d_name)), nice_val, true);
+      }
+      closedir(cd);
+    } else {
+      boost_tid(pid, nice_val, true);
+    }
+  }
+
   void apply_placement() {
     std::lock_guard<std::mutex> hold(lock);
-    const auto now = std::chrono::steady_clock::now();
-    if (!placed_at_.time_since_epoch().count() || now - placed_at_ >= std::chrono::milliseconds(500))
-      placed_at_ = now;
-    else
-      return;
-    std::unordered_set<int32_t> live;
+    boost_tid(static_cast<int32_t>(getpid()), -8, true);
+    int boosted = 0;
+    int child_boosted = 0;
     if (DIR* d = opendir("/proc/self/task")) {
       while (dirent* e = readdir(d)) {
         if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
         int32_t tid = static_cast<int32_t>(atoi(e->d_name));
-        live.insert(tid);
-        char path[96], comm[64] = {};
-        snprintf(path, sizeof path, "/proc/self/task/%d/comm", tid);
-        int fd = open(path, O_RDONLY | O_CLOEXEC);
-        if (fd < 0) continue;
-        ssize_t n = read(fd, comm, sizeof comm - 1);
-        close(fd);
-        if (n <= 0) continue;
-        if (strncmp(comm, "reims-vgpu.wind", 15) == 0 || strncmp(comm, "m2v-submit", 10) == 0 ||
-            strncmp(comm, "m2v-complete", 12) == 0 || strncmp(comm, "gpu-service", 11) == 0 ||
-            strncmp(comm, "display-link", 12) == 0) {
-          auto it = boosted_.find(tid);
-          if (it != boosted_.end() && it->second == comm) continue;
-          if (boost_tid(tid, -8, true)) boosted_[tid] = comm;
+        // Pin all gpu-host / reims-vgpu / mali-event / ImageReader threads to P-cores at nice -8
+        // so active command-queue encoders (reims-vgpu.grap), Mali event handlers, and AImageReader
+        // callbacks never migrate to E-cores at NI=0.
+        boost_tid(tid, -8, true);
+        ++boosted;
+        // Also pin child shader-compiler helper processes (libreims_vgpu_compile.so) to P-cores
+        // at high priority so cold app launches compile Metal pipelines without E-core stalls.
+        char cpath[96], cbuf[256] = {};
+        snprintf(cpath, sizeof cpath, "/proc/self/task/%d/children", tid);
+        int cfd = open(cpath, O_RDONLY | O_CLOEXEC);
+        if (cfd >= 0) {
+          ssize_t cn = read(cfd, cbuf, sizeof cbuf - 1);
+          close(cfd);
+          if (cn > 0) {
+            const char* p = cbuf;
+            while (*p) {
+              while (*p == ' ' || *p == '\n') ++p;
+              if (!*p) break;
+              int32_t cpid = static_cast<int32_t>(atoi(p));
+              if (cpid > 0) {
+                boost_process_threads(cpid, -8);
+                ++child_boosted;
+              }
+              while (*p && *p != ' ' && *p != '\n') ++p;
+            }
+          }
         }
       }
       closedir(d);
     }
-    for (auto it = boosted_.begin(); it != boosted_.end();)
-      if (live.count(it->first)) ++it; else it = boosted_.erase(it);
+    static bool logged_once = false;
+    if (!logged_once && boosted > 0) {
+      logged_once = true;
+      __android_log_print(ANDROID_LOG_INFO, "iDroid-Native",
+                          "gpu-host v327 (0.7.1): pinned %d threads (+%d compile children) to P-cores (%d CPUs) at nice -8 (sync kPresent)",
+                          boosted, child_boosted, p_cpus);
+    }
+  }
+
+  // Periodically pins lazily spawned runtime threads (such as reims-vgpu.rt-handed-on)
+  // to P-cores at nice -8 without adding per-frame syscall overhead.
+  void ensure_new_threads_pinned(uint64_t now_ns) {
+    static std::atomic<uint64_t> last_ns{0};
+    uint64_t prev = last_ns.load(std::memory_order_relaxed);
+    if (prev != 0 && now_ns - prev < 2000000000ull) return;
+    if (!last_ns.compare_exchange_strong(prev, now_ns, std::memory_order_relaxed)) return;
+    apply_placement();
   }
 };
 
@@ -590,6 +630,9 @@ class Host {
 
   // One connection, to its end.
   void serve(int fd) {
+    int buf_sz = 262144;
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof buf_sz);
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof buf_sz);
     Client* client = nullptr;
     std::vector<uint8_t> packet(sizeof(gpulink::Request) + gpulink::kStructMax);
     std::vector<uint8_t> struct_out;
@@ -661,8 +704,7 @@ class Host {
           break;
         case gpulink::kPresent:
           rp.scalars_out = 1;
-          rp.result = present(static_cast<uint32_t>(rq.in[0]), &rp.out[0], rq.scalars_in > 1 ? rq.in[1] : 0,
-                              rq.scalars_in > 2 ? rq.in[2] : 0);
+          rp.result = present(rq, &rp.out[0]);
           break;
         case gpulink::kSurfaceRam:
           if (!surfaces_in_place_) {
@@ -944,6 +986,7 @@ class Host {
   void service_loop() {
     pthread_setname_np(pthread_self(), "gpu-service");
     {
+      prctl(PR_SET_NAME, "gpu-ctrl-irq", 0, 0, 0);
       int32_t tid = static_cast<int32_t>(syscall(SYS_gettid));
       perf_.boost_tid(tid, -8, true);
       perf_.apply_placement();
@@ -3092,16 +3135,47 @@ class Host {
   // `since_ns`, where nonzero, is when the compositor gave the swap (CLOCK_MONOTONIC) and
   // `period_ns` the panel's refresh period: a present the window drew reports how long its frame
   // took from there to the window's picture to the frame hint (frame_hint.hpp).
-  int32_t present(uint32_t surface, uint64_t* copied, uint64_t since_ns, uint64_t period_ns) {
+  static uint64_t mono_now() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+  }
+
+  int32_t present(const gpulink::Request& rq, uint64_t* copied) {
+    static thread_local bool named_disp = false;
+    if (!named_disp) {
+      named_disp = true;
+      prctl(PR_SET_NAME, "gpu-disp-link", 0, 0, 0);
+      perf_.boost_tid(static_cast<int32_t>(syscall(SYS_gettid)), -8, true);
+    }
+    const uint32_t surface = static_cast<uint32_t>(rq.in[0]);
+    const uint64_t since_ns = rq.scalars_in > 1 ? rq.in[1] : 0;
+    const uint64_t period_ns = rq.scalars_in > 2 ? rq.in[2] : 0;
+    const uint64_t wait_start_ns = rq.scalars_in > 3 ? rq.in[3] : 0;
+    const uint64_t wait_end_ns = rq.scalars_in > 4 ? rq.in[4] : 0;
+    const uint64_t send_ns = rq.scalars_in > 5 ? rq.in[5] : 0;
+    const uint64_t sig_word = rq.scalars_in > 6 ? rq.in[6] : 0;
+    const uint32_t nsignals = static_cast<uint32_t>(sig_word & 0xFFFFu);
+    const uint32_t nskipped = static_cast<uint32_t>((sig_word >> 16) & 0xFFFFu);
+    // Fire skipped intermediate frames' release signals immediately (piggybacked on kPresent
+    // to avoid extra synchronous Unix socket RPCs) before any early return.
+    if (nskipped > 0 && nsignals + nskipped <= 4) {
+      const uint32_t skip_base = 7 + nsignals * 2;
+      for (uint32_t i = 0; i < nskipped && (skip_base + i * 2 + 1) < rq.scalars_in; ++i) {
+        display_signal(rq.in[skip_base + i * 2], rq.in[skip_base + i * 2 + 1]);
+      }
+    }
     *copied = 0;
     if (!display_out_) return kIOReturnUnsupported;
     if (surface == 0 || !display_out_->showing()) {
       present_none(surface == 0 ? nullptr : "the app shows nothing");
       return surface == 0 ? kIOReturnSuccess : kIOReturnUnsupported;
     }
+    const uint64_t recv_ns = mono_now();
     std::unique_lock<std::mutex> hold(present_lock_);
     if (surface == refused_surface_) return kIOReturnUnsupported;
     const uint64_t seqno = post_present(surface);
+    const uint64_t post_done_ns = mono_now();
     auto pending = copies_.emplace(seqno, CopyState::kPending).first;
     display_out_->note_presented();
     copy_changed_.wait_for(hold, std::chrono::milliseconds(kPresentDrawnMs),
@@ -3116,11 +3190,59 @@ class Host {
       say("the display: no copy of surface %u's present after %d ms (%llu so far)", surface, kPresentDrawnMs,
           (unsigned long long)presents_not_drawn_.load());
     hold.unlock();
+    if (drawn && nsignals > 0 && nsignals <= 4) {
+      // Piggybacked synchronous release signals: fire directly in gpu-host ONLY once copied=1 is
+      // guaranteed, avoiding an extra Unix socket round-trip without any tearing/deadlock risk.
+      for (uint32_t i = 0; i < nsignals && (8 + i * 2) < rq.scalars_in; ++i) {
+        display_signal(rq.in[7 + i * 2], rq.in[8 + i * 2]);
+      }
+    }
     if (drawn && since_ns && period_ns && g_frame_hint) {
-      struct timespec ts;
-      clock_gettime(CLOCK_MONOTONIC, &ts);
-      const uint64_t now = static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
-      if (now > since_ns) frame_hint_.report(static_cast<int64_t>(now - since_ns), static_cast<int64_t>(period_ns));
+      const uint64_t now = mono_now();
+      if (now > since_ns) {
+        const int64_t total_ns = static_cast<int64_t>(now - since_ns);
+        const int64_t q_ipc_ns =
+            (wait_start_ns > since_ns) ? static_cast<int64_t>(wait_start_ns - since_ns) : 0;
+        const int64_t sock_ipc_ns =
+            (send_ns && recv_ns > send_ns) ? static_cast<int64_t>(recv_ns - send_ns) : 0;
+        const int64_t gpu_fence_ns =
+            (wait_end_ns > wait_start_ns) ? static_cast<int64_t>(wait_end_ns - wait_start_ns) : 0;
+        const int64_t cpu_submit_ns =
+            (post_done_ns > recv_ns) ? static_cast<int64_t>(post_done_ns - recv_ns) : 0;
+        const int64_t present_copy_ns =
+            (now > post_done_ns) ? static_cast<int64_t>(now - post_done_ns) : 0;
+        static bool first_window = true;
+        static int prof_samples = 0;
+        static uint64_t prof_since_ns = 0;
+        static int64_t sum_total = 0, sum_q = 0, sum_sock = 0, sum_cpu = 0, sum_fence = 0, sum_copy = 0;
+        if (prof_since_ns == 0) prof_since_ns = now;
+        sum_total += total_ns;
+        sum_q += q_ipc_ns;
+        sum_sock += sock_ipc_ns;
+        sum_cpu += cpu_submit_ns;
+        sum_fence += gpu_fence_ns;
+        sum_copy += present_copy_ns;
+        ++prof_samples;
+        const bool due = (first_window && prof_samples >= 20) || prof_samples >= 120 ||
+                         (prof_samples >= 5 && now - prof_since_ns >= 5000000000ull);
+        if (due) {
+          const double inv = 1.0 / (prof_samples * 1e6);
+          const double target_ms = (period_ns <= 10000000) ? 5.0 : ((period_ns * 3.0) / 4e6);
+          __android_log_print(
+              ANDROID_LOG_INFO, "iDroid-Native",
+              "swap-to-picture breakdown (%d-frame avg, sync present): total=%.2f ms "
+              "(ipc_wait_ms=%.2f [q=%.2f, sock=%.2f], cpu_encode_submit_ms=%.2f, gpu_fence_wait_ms=%.2f, "
+              "present_copy_ms=%.2f, target=%.2f ms)",
+              prof_samples, sum_total * inv, (sum_q + sum_sock) * inv, sum_q * inv, sum_sock * inv, sum_cpu * inv,
+              sum_fence * inv, sum_copy * inv, target_ms);
+          first_window = false;
+          prof_samples = 0;
+          sum_total = sum_q = sum_sock = sum_cpu = sum_fence = sum_copy = 0;
+          prof_since_ns = now;
+        }
+        frame_hint_.report(total_ns, static_cast<int64_t>(period_ns));
+        perf_.ensure_new_threads_pinned(now);
+      }
     }
     return kIOReturnSuccess;
   }

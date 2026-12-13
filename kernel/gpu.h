@@ -86,7 +86,14 @@ void event_signal(uint64_t name, uint64_t value);
 // again though it is what the screen shows. `since_ns` (CLOCK_MONOTONIC), where nonzero, is when
 // the compositor gave the swap, and `period_ns` the panel's refresh period, which the host times
 // its part of the frame against (kernel/gpu_link.h's kPresent).
-bool present_surface(uint32_t surface, bool* copied = nullptr, uint64_t since_ns = 0, uint64_t period_ns = 0);
+struct PresentSignal {
+  uint64_t name;
+  uint64_t value;
+};
+bool present_surface(uint32_t surface, bool* copied = nullptr, uint64_t since_ns = 0, uint64_t period_ns = 0,
+                     uint64_t wait_start_ns = 0, uint64_t wait_end_ns = 0, uint64_t send_ns = 0,
+                     const PresentSignal* signals = nullptr, size_t nsignals = 0,
+                     const PresentSignal* skipped = nullptr, size_t nskipped = 0);
 
 // ---- surfaces in place (with a host) -------------------------------------------------------------
 //

@@ -1,0 +1,374 @@
+From e56d81a5755056ddc843b63bd702525a377320e2 Mon Sep 17 00:00:00 2001
+From: cjosman <kahramanyigityuksel@gmail.com>
+Date: Sun, 13 Dec 2026 21:52:00 +0300
+Subject: [PATCH] Warhol: persistent reims-vgpu-compile worker pool with crash
+ recovery
+
+Signed-off-by: cjosman <kahramanyigityuksel@gmail.com>
+---
+ .../src/os/compile_helper.rs                  | 221 ++++++++++++++----
+ .../src/rt_platform/stage.rs                  |  10 +-
+ 2 files changed, 188 insertions(+), 43 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/os/compile_helper.rs b/crates/reims-vgpu-vulkan/src/os/compile_helper.rs
+index c4b517aa5..6fde2bfa1 100644
+--- a/crates/reims-vgpu-vulkan/src/os/compile_helper.rs
++++ b/crates/reims-vgpu-vulkan/src/os/compile_helper.rs
+@@ -221,6 +221,78 @@ pub(crate) struct HelperRun {
+     pub(crate) seats: Seats,
+     /// What its lines name it by.
+     pub(crate) label: String,
++    /// When true, keep the spawned helper alive across fills so its Vulkan instance and device
++    /// are created once; respawn automatically if it crashes, hits a cap, or is cancelled.
++    pub(crate) persistent: bool,
++}
++
++/// Maximum number of idle persistent helper workers retained in memory.
++const MAX_IDLE_WORKERS: usize = 2;
++
++/// Key identifying a compatible persistent helper process.
++#[derive(Debug, PartialEq, Eq)]
++struct PersistentKey {
++    program: PathBuf,
++    args: Vec<OsString>,
++    envs: Vec<(OsString, OsString)>,
++}
++
++/// A live persistent helper process kept warm between compile fills.
++struct PersistentWorker {
++    key: PersistentKey,
++    child: Child,
++    stdin: ChildStdin,
++    stdout: ChildStdout,
++}
++
++static PERSISTENT_WORKERS: Mutex<Vec<PersistentWorker>> = Mutex::new(Vec::new());
++
++fn take_persistent_worker(key: &PersistentKey) -> Option<PersistentWorker> {
++    let mut pool = PERSISTENT_WORKERS.lock();
++    while let Some(pos) = pool.iter().position(|w| &w.key == key) {
++        let mut worker = pool.swap_remove(pos);
++        // Verify the cached worker is still alive before reusing it.
++        match worker.child.try_wait() {
++            Ok(None) => return Some(worker),
++            _ => {
++                drop(worker.stdin);
++                drop(worker.stdout);
++                end_process(&mut worker.child);
++            }
++        }
++    }
++    None
++}
++
++fn return_persistent_worker(mut worker: PersistentWorker) {
++    if worker.child.try_wait().ok().flatten().is_some() {
++        drop(worker.stdin);
++        drop(worker.stdout);
++        end_process(&mut worker.child);
++        return;
++    }
++    let mut pool = PERSISTENT_WORKERS.lock();
++    if pool.len() < MAX_IDLE_WORKERS {
++        pool.push(worker);
++    } else {
++        drop(pool);
++        drop(worker.stdin);
++        drop(worker.stdout);
++        end_process(&mut worker.child);
++    }
++}
++
++fn success_status() -> ExitStatus {
++    #[cfg(unix)]
++    {
++        use std::os::unix::process::ExitStatusExt;
++        ExitStatus::from_raw(0)
++    }
++    #[cfg(windows)]
++    {
++        use std::os::windows::process::ExitStatusExt;
++        ExitStatus::from_raw(0)
++    }
+ }
+ 
+ /// The host's room beside the guest's RAM, in bytes, as [`Seats::room`] reads it: `None` where
+@@ -575,7 +647,7 @@ impl Helper {
+     /// cannot start.
+     pub(crate) fn start<T: Send + 'static>(
+         run: HelperRun,
+-        talk: impl FnOnce(ChildStdin, ChildStdout) -> T + Send + 'static,
++        talk: impl FnOnce(&mut ChildStdin, &mut ChildStdout) -> T + Send + 'static,
+         on_end: impl FnOnce(&HelperEnd, Footprints, Option<T>) + Send + 'static,
+     ) -> io::Result<Helper> {
+         let shared = Arc::new(Shared::default());
+@@ -632,7 +704,7 @@ impl Drop for Helper {
+ /// frees the seat and leaves its line.
+ fn watch<T: Send + 'static>(
+     run: HelperRun,
+-    talk: impl FnOnce(ChildStdin, ChildStdout) -> T + Send + 'static,
++    talk: impl FnOnce(&mut ChildStdin, &mut ChildStdout) -> T + Send + 'static,
+     place: Place,
+     shared: &Arc<Shared>,
+ ) -> (HelperEnd, Footprints, Option<T>) {
+@@ -859,43 +931,69 @@ fn unlock(files: &[File], taken: &[usize]) {
+     }
+ }
+ 
+-/// Starts the process and watches it, starts its talk, and polls the process, whose memory cap is
+-/// `cap`, until it ends or is killed; then waits for the talk's end.
++/// Starts the process (or reuses a warm persistent worker) and watches it, starts its talk, and
++/// polls the process, whose memory cap is `cap`, until it finishes or is killed; then waits for
++/// the talk's end.
+ fn run_watched<T: Send + 'static>(
+     run: HelperRun,
+     cap: u64,
+-    talk: impl FnOnce(ChildStdin, ChildStdout) -> T + Send + 'static,
++    talk: impl FnOnce(&mut ChildStdin, &mut ChildStdout) -> T + Send + 'static,
+     place: &Place,
+     shared: &Arc<Shared>,
+     clock: &OsClock,
+ ) -> (HelperEnd, Footprints, Option<T>) {
+     let none = Footprints::default();
+-    let mut command = Command::new(&run.program);
+-    command
+-        .args(&run.args)
+-        .envs(run.envs.iter().map(|(k, v)| (k, v)))
+-        .stdin(Stdio::piped())
+-        .stdout(Stdio::piped())
+-        // The helper's lines go to the host's stderr, as the library's do.
+-        .stderr(Stdio::inherit());
+-    host::prepare(&mut command);
+-    let mut child = match command.spawn() {
+-        Ok(child) => child,
+-        Err(e) => {
+-            let end = HelperEnd::NotStarted(format!("{}: {e}", run.program.display()));
+-            return (end, none, None);
+-        }
++    let key = PersistentKey {
++        program: run.program.clone(),
++        args: run.args.clone(),
++        envs: run.envs.clone(),
++    };
++    let reused = if run.persistent {
++        take_persistent_worker(&key)
++    } else {
++        None
++    };
++    let (mut child, stdin, stdout) = if let Some(worker) = reused {
++        (worker.child, worker.stdin, worker.stdout)
++    } else {
++        let mut command = Command::new(&run.program);
++        command
++            .args(&run.args)
++            .envs(run.envs.iter().map(|(k, v)| (k, v)))
++            .stdin(Stdio::piped())
++            .stdout(Stdio::piped())
++            // The helper's lines go to the host's stderr, as the library's do.
++            .stderr(Stdio::inherit());
++        host::prepare(&mut command);
++        let mut child = match command.spawn() {
++            Ok(child) => child,
++            Err(e) => {
++                let end = HelperEnd::NotStarted(format!("{}: {e}", run.program.display()));
++                return (end, none, None);
++            }
++        };
++        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
++            end_process(&mut child);
++            return (
++                HelperEnd::NotStarted("its talk: the process has no pipes".to_owned()),
++                none,
++                None,
++            );
++        };
++        (child, stdin, stdout)
+     };
+     let started = clock.now_mono();
+     let watched = match host::Watched::new(&child) {
+         Ok(watched) => watched,
+         Err(e) => {
++            drop(stdin);
++            drop(stdout);
+             end_process(&mut child);
+             return (HelperEnd::NotStarted(format!("its watch: {e}")), none, None);
+         }
+     };
+     shared.state.lock().pid = Some(child.id());
+-    let talking = match start_talk(&mut child, Arc::clone(shared), talk) {
++    let talking = match start_talk(stdin, stdout, Arc::clone(shared), talk) {
+         Ok(talking) => talking,
+         Err(e) => {
+             end_process(&mut child);
+@@ -908,30 +1006,65 @@ fn run_watched<T: Send + 'static>(
+         ceiling: run.limits.memory,
+         deadline,
+     };
+-    let (end, footprints) = poll(&mut child, &watched, caps, place, shared, clock);
+-    // The talk ends once the process has: its pipes read their end, and its writes fail.
+-    let said = talking.join().ok();
++    let (end, footprints, keep_alive) = poll(
++        &mut child,
++        &watched,
++        caps,
++        place,
++        shared,
++        clock,
++        run.persistent,
++    );
++    // For persistent workers that completed cleanly, `talking` already signalled `talk_done` and
++    // returns `(result, stdin, stdout)`. For crashed/killed/one-shot workers, closing the process
++    // ends its pipes and unblocks `talking`.
++    let joined = talking.join().ok();
++    let said = match joined {
++        Some((result, stdin, stdout)) => {
++            // Keep the worker warm only if it stayed healthy and well within memory cap.
++            if keep_alive && footprints.peak <= caps.memory / 2 {
++                return_persistent_worker(PersistentWorker {
++                    key,
++                    child,
++                    stdin,
++                    stdout,
++                });
++            } else {
++                drop(stdin);
++                drop(stdout);
++                if keep_alive {
++                    end_process(&mut child);
++                }
++            }
++            Some(result)
++        }
++        None => {
++            if keep_alive {
++                end_process(&mut child);
++            }
++            None
++        }
++    };
+     // `watched` goes before `child`, whose process handle it reads on Windows.
+     (end, footprints, said)
+ }
+ 
+-/// Runs `talk` with the process's pipes on a thread of its own.
++/// Runs `talk` with the process's pipes on a thread of its own, returning the pipes so a
++/// persistent worker can be reused for the next fill.
+ fn start_talk<T: Send + 'static>(
+-    child: &mut Child,
++    mut stdin: ChildStdin,
++    mut stdout: ChildStdout,
+     shared: Arc<Shared>,
+-    talk: impl FnOnce(ChildStdin, ChildStdout) -> T + Send + 'static,
+-) -> io::Result<JoinHandle<T>> {
+-    let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+-        return Err(io::Error::other("the process has no pipes"));
+-    };
++    talk: impl FnOnce(&mut ChildStdin, &mut ChildStdout) -> T + Send + 'static,
++) -> io::Result<JoinHandle<(T, ChildStdin, ChildStdout)>> {
+     std::thread::Builder::new()
+         .name("reims-vgpu.compile-helper-talk".to_owned())
+         .spawn(move || {
+             host::mask_broken_pipes();
+-            let result = talk(stdin, stdout);
++            let result = talk(&mut stdin, &mut stdout);
+             shared.state.lock().talk_done = true;
+             shared.changed.notify_all();
+-            result
++            (result, stdin, stdout)
+         })
+ }
+ 
+@@ -971,14 +1104,22 @@ fn poll(
+     place: &Place,
+     shared: &Shared,
+     clock: &OsClock,
+-) -> (HelperEnd, Footprints) {
++    persistent: bool,
++) -> (HelperEnd, Footprints, bool) {
+     let mut footprints = Footprints {
+         cap: caps.memory,
+         ..Footprints::default()
+     };
+-    let end = loop {
++    let (end, keep_alive) = loop {
+         if let Some(end) = ended(child) {
+-            break end;
++            break (end, false);
++        }
++        if persistent && shared.state.lock().talk_done {
++            // Confirm the worker did not exit right as it finished replying.
++            if let Some(end) = ended(child) {
++                break (end, false);
++            }
++            break (HelperEnd::Ended(success_status()), true);
+         }
+         let killed = if shared.state.lock().cancelled {
+             Some(HelperEnd::Cancelled)
+@@ -992,21 +1133,21 @@ fn poll(
+                 Ok(_) => caps.deadline.reached(clock).then_some(HelperEnd::OverTime),
+                 // A process that ended since the look above has no footprint to read.
+                 Err(e) => match ended(child) {
+-                    Some(end) => break end,
++                    Some(end) => break (end, false),
+                     None => Some(HelperEnd::Unwatched(format!("its footprint: {e}"))),
+                 },
+             }
+         };
+         if let Some(end) = killed {
+             end_process(child);
+-            break end;
++            break (end, false);
+         }
+         let mut state = shared.state.lock();
+-        if !state.cancelled {
++        if !state.cancelled && !(persistent && state.talk_done) {
+             shared.wait_a_poll(clock, &mut state);
+         }
+     };
+-    (end, footprints)
++    (end, footprints, keep_alive)
+ }
+ 
+ /// How the process ended, where it has. A look that fails kills it, as its caps cannot hold.
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/stage.rs b/crates/reims-vgpu-vulkan/src/rt_platform/stage.rs
+index 50ee1e64a..2d2eb9188 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/stage.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/stage.rs
+@@ -211,6 +211,7 @@ fn helper_run(uuid: [u8; 16]) -> Result<HelperRun, String> {
+         limits: Limits::of_host(),
+         seats: Seats::of_host(dir.join(LOCK)),
+         label: String::new(),
++        persistent: true,
+     })
+ }
+ 
+@@ -296,7 +297,7 @@ fn serve_helper(arg: Option<&OsStr>) -> Result<(), String> {
+         .ok_or_else(|| format!("no device has the deviceUUID {}", hex(&uuid)))?;
+     let (options, _) = super::device::shared_options(&instance, physical);
+     let mut to_parent = std::io::stdout().lock();
+-    rt::serve_stage(&instance, options, std::io::stdin().lock(), &mut to_parent)
++    rt::serve_stage_loop(&instance, options, std::io::stdin().lock(), &mut to_parent)
+         .and_then(|()| to_parent.flush())
+         .map_err(|e| format!("its pipes: {e}"))
+ }
+@@ -306,7 +307,10 @@ fn serve_helper(arg: Option<&OsStr>) -> Result<(), String> {
+ /// and a breach it names is recorded with `record`.
+ fn stage_start<K, S>(
+     run: impl Fn() -> Result<HelperRun, String> + Send + Sync + 'static,
+-    talk: impl Fn(&K, ChildStdin, ChildStdout) -> Result<S, rt::StageFill> + Send + Sync + 'static,
++    talk: impl Fn(&K, &mut ChildStdin, &mut ChildStdout) -> Result<S, rt::StageFill>
++        + Send
++        + Sync
++        + 'static,
+     record: impl Fn(&K, rt::StageBreach) + Send + Sync + 'static,
+ ) -> Start<K>
+ where
+@@ -367,7 +371,7 @@ fn fill_end<S>(
+ /// makes of the helper's end and the talk's result.
+ fn helper_start<K, T>(
+     run: impl Fn() -> Result<HelperRun, String> + Send + Sync + 'static,
+-    talk: impl Fn(&K, ChildStdin, ChildStdout) -> T + Send + Sync + 'static,
++    talk: impl Fn(&K, &mut ChildStdin, &mut ChildStdout) -> T + Send + Sync + 'static,
+     on_end: impl Fn(&K, &HelperEnd, Option<T>) -> FillEnd + Send + Sync + 'static,
+ ) -> Start<K>
+ where

@@ -136,6 +136,7 @@ struct TorchSession {
 
 // The panel is switched on or off (it starts on).
 void power(bool on);
+void brightness(float level);
 
 // How often iOS wants a motion sensor's samples (microseconds between them, 0: none).
 void sensor_interval(Sensor sensor, uint32_t us);

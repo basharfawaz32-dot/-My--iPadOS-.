@@ -60,9 +60,18 @@ struct Surface {
   uint64_t ram_at, ram_len;
 };
 
+constexpr uint32_t kHashSlots = 8192;  // power of 2, >= 2 * kMaxSurfaces
+constexpr uint32_t kHashEmpty = 0;
+constexpr uint32_t kHashTomb = 0xFFFFFFFFu;
+
 struct Table {
   shm::Lock lock;
   uint32_t next_id;
+  bool free_init;
+  int32_t free_head;
+  int32_t next_free[kMaxSurfaces];
+  uint32_t hash_slot[kHashSlots];  // slot_idx + 1, or kHashEmpty / kHashTomb
+  uint64_t ram_cursor;             // fast O(1) bump cursor in surface RAM
   Surface s[kMaxSurfaces];
 };
 
@@ -84,20 +93,84 @@ void file_of(uint32_t id, char* out, size_t cap) {
   snprintf(out, cap, "%s/ios-%u", path::shm_dir(), id);
 }
 
+void ensure_free_list() {
+  if (g->free_init) return;
+  g->free_init = true;
+  g->free_head = 0;
+  for (int i = 0; i < kMaxSurfaces - 1; ++i) g->next_free[i] = i + 1;
+  g->next_free[kMaxSurfaces - 1] = -1;
+}
+
+inline uint32_t id_hash(uint32_t id) { return (id * 2654435761u) & (kHashSlots - 1); }
+
+void hash_insert(uint32_t id, int slot) {
+  uint32_t h = id_hash(id);
+  for (uint32_t i = 0; i < kHashSlots; ++i) {
+    uint32_t& v = g->hash_slot[(h + i) & (kHashSlots - 1)];
+    if (v == kHashEmpty || v == kHashTomb) {
+      v = static_cast<uint32_t>(slot + 1);
+      return;
+    }
+  }
+}
+
+void hash_remove(uint32_t id, int slot) {
+  uint32_t h = id_hash(id);
+  uint32_t want = static_cast<uint32_t>(slot + 1);
+  for (uint32_t i = 0; i < kHashSlots; ++i) {
+    uint32_t& v = g->hash_slot[(h + i) & (kHashSlots - 1)];
+    if (v == kHashEmpty) return;
+    if (v == want) {
+      v = kHashTomb;
+      return;
+    }
+  }
+}
+
+void free_slot(int slot) {
+  g->s[slot].used = false;
+  g->s[slot].dying = false;
+  g->next_free[slot] = g->free_head;
+  g->free_head = slot;
+}
+
+int find_slot(uint32_t id, bool include_dying = false) {
+  if (!id) return -1;
+  uint32_t h = id_hash(id);
+  for (uint32_t i = 0; i < kHashSlots; ++i) {
+    uint32_t v = g->hash_slot[(h + i) & (kHashSlots - 1)];
+    if (v == kHashEmpty) return -1;
+    if (v == kHashTomb) continue;
+    int slot = static_cast<int>(v - 1);
+    const Surface& s = g->s[slot];
+    if (s.used && s.id == id) return (!include_dying && s.dying) ? -1 : slot;
+  }
+  return -1;
+}
+
 Surface* find(uint32_t id) {
-  for (auto& s : g->s)
-    if (s.used && !s.dying && s.id == id) return &s;
-  return nullptr;
+  int slot = find_slot(id, false);
+  return slot >= 0 ? &g->s[slot] : nullptr;
 }
 
 // Room for `len` bytes in the surface RAM of `size` bytes, among the surfaces there (g->lock
-// held): the lowest that fits, whole pages. False where none does.
+// held): O(1) bump fast path while below `size`, falling back to sorted gap-finding only when
+// approaching the surface RAM limit.
 bool ram_room(uint64_t len, uint64_t size, uint64_t* at) {
-  // The parts taken, in order: few enough (kMaxSurfaces) to sort at each create.
+  if (len <= size && g->ram_cursor <= size - len) {
+    *at = g->ram_cursor;
+    g->ram_cursor += len;
+    return true;
+  }
   static thread_local std::vector<std::pair<uint64_t, uint64_t>> taken;
   taken.clear();
-  for (const auto& s : g->s)
-    if (s.used && s.in_ram) taken.emplace_back(s.ram_at, s.ram_len);
+  uint64_t max_end = 0;
+  for (const auto& s : g->s) {
+    if (s.used && s.in_ram) {
+      taken.emplace_back(s.ram_at, s.ram_len);
+      if (s.ram_at + s.ram_len > max_end) max_end = s.ram_at + s.ram_len;
+    }
+  }
   std::sort(taken.begin(), taken.end());
   uint64_t from = 0;
   for (const auto& [start, bytes] : taken) {
@@ -106,6 +179,8 @@ bool ram_room(uint64_t len, uint64_t size, uint64_t* at) {
   }
   if (from > size || len > size - from) return false;
   *at = from;
+  if (from + len > max_end) max_end = from + len;
+  g->ram_cursor = max_end;
   return true;
 }
 
@@ -210,12 +285,18 @@ void drop_global(uint32_t id) {
   uint64_t ram_at = 0, ram_len = 0;
   {
     shm::Hold h(g->lock);
-    Surface* s = find(id);
-    if (s && --s->refs <= 0) {
+    ensure_free_list();
+    int slot = find_slot(id, false);
+    if (slot >= 0 && --g->s[slot].refs <= 0) {
+      Surface& s = g->s[slot];
       gone = true;
-      in_ram = s->in_ram, on_gpu = s->on_gpu, ram_at = s->ram_at, ram_len = s->ram_len;
-      if (in_ram) s->dying = true;  // its part of the surface RAM stays its own for now
-      else s->used = false;
+      in_ram = s.in_ram, on_gpu = s.on_gpu, ram_at = s.ram_at, ram_len = s.ram_len;
+      if (in_ram) {
+        s.dying = true;  // its part of the surface RAM stays its own for now
+      } else {
+        hash_remove(id, slot);
+        free_slot(slot);
+      }
     }
   }
   if (!gone) return;
@@ -238,8 +319,11 @@ void drop_global(uint32_t id) {
   if (gpu::surface_ram(&fd, &ram_size))
     fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, static_cast<off_t>(ram_at), static_cast<off_t>(ram_len));
   shm::Hold h(g->lock);
-  for (auto& s : g->s)
-    if (s.used && s.dying && s.id == id) s.used = false;
+  int slot = find_slot(id, true);
+  if (slot >= 0 && g->s[slot].used && g->s[slot].dying) {
+    hash_remove(id, slot);
+    free_slot(slot);
+  }
 }
 
 // The create/lookup reply ("lock result"): 0x88 bytes, then one 0x98-byte record per
@@ -553,13 +637,15 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       bool in_ram = gpu::surface_ram(&ram_fd, &ram_size);
       {
         shm::Hold h(g->lock);
-        in_ram = in_ram && ram_room(ram_len, ram_size, &ram_at);
-        for (auto& s : g->s)
-          if (!s.used) {
-            id = g->next_id++;
-            s = {true, id, 1, p, in_ram, false, false, ram_at, ram_len};
-            break;
-          }
+        ensure_free_list();
+        if (g->free_head >= 0) {
+          in_ram = in_ram && ram_room(ram_len, ram_size, &ram_at);
+          int slot = g->free_head;
+          g->free_head = g->next_free[slot];
+          id = g->next_id++;
+          g->s[slot] = {true, id, 1, p, in_ram, false, false, ram_at, ram_len};
+          hash_insert(id, slot);
+        }
       }
       if (!id) {
         create_failed("surface table full", p, kIOReturnNoMemory);

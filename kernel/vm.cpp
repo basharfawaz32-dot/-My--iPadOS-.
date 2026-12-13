@@ -145,6 +145,9 @@ void clear_outside_nesting(uint64_t lo, uint64_t hi) {
 
 void reserve_all() {
   if (identity::mac()) g_guest_hi = kGuestHiMac;
+  long host_page = sysconf(_SC_PAGESIZE);
+  if (host_page <= 0 || static_cast<uint64_t>(host_page) > kPage || (kPage % static_cast<uint64_t>(host_page)) != 0)
+    fatal("unsupported host page size %ld (guest page %llu)", host_page, (unsigned long long)kPage);
   void* r = mmap(reinterpret_cast<void*>(kGuestLo), g_guest_hi - kGuestLo, PROT_NONE,
                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
   if (r != reinterpret_cast<void*>(kGuestLo))

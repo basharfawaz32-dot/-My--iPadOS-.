@@ -46,6 +46,7 @@ namespace {
 
 constexpr uint32_t kFrameMagic = 0x42464449;  // 'IDFB'
 constexpr uint32_t kPowerMagic = 0x57504449;  // 'IDPW'
+constexpr uint32_t kBrightnessMagic = 0x52424449;  // 'IDBR'
 constexpr uint32_t kTouchMagic = 0x43544449;  // 'IDTC'
 constexpr uint32_t kPointerMagic = 0x54504449;  // 'IDPT'
 constexpr uint32_t kKeyMagic = 0x594b4449;    // 'IDKY'
@@ -63,6 +64,7 @@ uint32_t g_host_changes = 0;  // those of pictures the GPU's host shows itself (
 std::atomic<bool (*)(Picture*)> g_scanout_lock{nullptr};
 std::atomic<void (*)()> g_scanout_unlock{nullptr};
 bool g_power = true;
+int g_brightness_milli = -1;  // -1: iOS has not set brightness yet (under g_lock)
 uint32_t g_sensor_us[kSensors + 1] = {};  // by Sensor: how often iOS wants its samples, 0 none (under g_lock)
 // A client of the panel link: the app that shows the panel, a tool beside it (tools/panel.py).
 struct PanelClient {
@@ -268,6 +270,7 @@ void* serve_client(void* arg) {
   std::vector<uint8_t> out;
   uint64_t sent_hash = 0, scanned_at = 0;
   int sent_power = -1;
+  int sent_brightness = -1;
   uint32_t sent_sensor_us[kSensors + 1] = {};  // a new client samples nothing
   auto sensor_changed = [&]() {
     for (int s = 1; s <= kSensors; ++s)
@@ -277,16 +280,22 @@ void* serve_client(void* arg) {
   while (true) {
     uint32_t hdr[4] = {};
     pthread_mutex_lock(&g_lock);
-    while (!client.gone && g_changes == seen && sent_power == g_power && !sensor_changed())
+    while (!client.gone && g_changes == seen && sent_power == g_power &&
+           (g_brightness_milli < 0 || sent_brightness == g_brightness_milli) && !sensor_changed())
       pthread_cond_wait(&g_cond, &g_lock);
     bool gone = client.gone;
     bool power_changed = !gone && sent_power != g_power;
-    const int sensor = gone || power_changed ? 0 : sensor_changed();
+    bool bright_changed = !gone && !power_changed && g_brightness_milli >= 0 && sent_brightness != g_brightness_milli;
+    const int sensor = (gone || power_changed || bright_changed) ? 0 : sensor_changed();
     if (power_changed) {
       sent_power = g_power;
       hdr[0] = kPowerMagic;
       hdr[1] = g_power;
       hdr[2] = static_cast<uint32_t>(g_refresh_hz);
+    } else if (bright_changed) {
+      sent_brightness = g_brightness_milli;
+      hdr[0] = kBrightnessMagic;
+      hdr[1] = static_cast<uint32_t>(g_brightness_milli);
     } else if (sensor) {
       sent_sensor_us[sensor] = g_sensor_us[sensor];
       hdr[0] = kSensorRateMagic;
@@ -295,7 +304,7 @@ void* serve_client(void* arg) {
     }
     pthread_mutex_unlock(&g_lock);
     if (gone) break;
-    if (power_changed || sensor) {
+    if (power_changed || bright_changed || sensor) {
       if (!write_all(fd, hdr, sizeof hdr)) break;
       continue;
     }
@@ -1169,6 +1178,18 @@ void power(bool on) {
   pthread_mutex_lock(&g_lock);
   g_power = on;
   pthread_cond_broadcast(&g_cond);
+  pthread_mutex_unlock(&g_lock);
+}
+
+void brightness(float level) {
+  if (level < 0.0f) level = 0.0f;
+  if (level > 1.0f) level = 1.0f;
+  int milli = static_cast<int>(level * 1000.0f + 0.5f);
+  pthread_mutex_lock(&g_lock);
+  if (g_brightness_milli != milli) {
+    g_brightness_milli = milli;
+    pthread_cond_broadcast(&g_cond);
+  }
   pthread_mutex_unlock(&g_lock);
 }
 

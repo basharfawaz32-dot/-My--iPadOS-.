@@ -34,6 +34,8 @@
 #include "../../kernel/display_link.h"
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "iDroid", __VA_ARGS__)
+#define LOGNI(...) __android_log_print(ANDROID_LOG_INFO, "iDroid-Native", __VA_ARGS__)
+#define LOGNE(...) __android_log_print(ANDROID_LOG_ERROR, "iDroid-Native", __VA_ARGS__)
 
 enum { kBuffers = 16 };
 struct Buffer {
@@ -76,7 +78,7 @@ static uint32_t g_frame_width, g_frame_height;  // of the frame on the screen
 static int g_size_changed;                     // the frames' size is not the one last told
 static struct Buffer g_buffers[kBuffers];
 static int g_started;
-static float g_rate;      // the pictures a second the layer gets at most (0: not said)
+static float g_rate = 120.0f;  // default 120 Hz until iOS reports its rate
 static float g_rate_set;  // what the layer was last told
 
 // The layer's frame rate goes with the next transaction where it changed (g_lock held).
@@ -127,6 +129,7 @@ static void hint_init_for_tid(int32_t tid) {
   if (g_hint_session) {
     g_hint_applied_ns = target;
     LOGI("display link: ADPF hint session active (target %lld ns)", (long long)target);
+    LOGNI("ADPF hint session active (target %lld ns)", (long long)target);
   }
 }
 
@@ -138,6 +141,8 @@ static void hint_init_for_tid(int32_t tid) {
 static void set_rate(ASurfaceTransaction* t) {
   static void (*set_strategy)(ASurfaceTransaction*, ASurfaceControl*, float, int8_t, int8_t);
   static void (*set_compat)(ASurfaceTransaction*, ASurfaceControl*, float, int8_t);
+  static int32_t (*win_set_strategy)(ANativeWindow*, float, int8_t, int8_t);
+  static int32_t (*win_set_compat)(ANativeWindow*, float, int8_t);
   static int looked;
   if (!looked) {
     looked = 1;
@@ -145,15 +150,33 @@ static void set_rate(ASurfaceTransaction* t) {
         dlsym(RTLD_DEFAULT, "ASurfaceTransaction_setFrameRateWithChangeStrategy");
     set_compat = (void (*)(ASurfaceTransaction*, ASurfaceControl*, float, int8_t))
         dlsym(RTLD_DEFAULT, "ASurfaceTransaction_setFrameRate");
+    win_set_strategy = (int32_t (*)(ANativeWindow*, float, int8_t, int8_t))
+        dlsym(RTLD_DEFAULT, "ANativeWindow_setFrameRateWithChangeStrategy");
+    win_set_compat = (int32_t (*)(ANativeWindow*, float, int8_t))
+        dlsym(RTLD_DEFAULT, "ANativeWindow_setFrameRate");
   }
   if (!g_layer || g_rate == g_rate_set) return;
+  if (g_window) {
+    if (win_set_strategy) {
+      win_set_strategy(g_window, g_rate, 1 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE */,
+                       1 /* ANATIVEWINDOW_CHANGE_FRAME_RATE_ALWAYS */);
+    } else if (win_set_compat) {
+      win_set_compat(g_window, g_rate, 1 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE */);
+    }
+  }
   if (set_strategy) {
-    set_strategy(t, g_layer->control, g_rate, 0 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT */,
+    if (g_parent && g_parent_owned) {
+      set_strategy(t, g_parent, g_rate, 1 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE */,
+                   1 /* ANATIVEWINDOW_CHANGE_FRAME_RATE_ALWAYS */);
+    }
+    set_strategy(t, g_layer->control, g_rate, 1 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE */,
                  1 /* ANATIVEWINDOW_CHANGE_FRAME_RATE_ALWAYS */);
     g_rate_set = g_rate;
+    LOGNI("ANativeWindow+ASurfaceControl frame rate set to %.1f Hz (FIXED_SOURCE, strategy=ALWAYS)", g_rate);
   } else if (set_compat) {
-    set_compat(t, g_layer->control, g_rate, 0 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT */);
+    set_compat(t, g_layer->control, g_rate, 1 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE */);
     g_rate_set = g_rate;
+    LOGNI("ANativeWindow+ASurfaceControl frame rate set to %.1f Hz (FIXED_SOURCE, compat)", g_rate);
   }
 }
 
@@ -463,6 +486,7 @@ static void serve(int fd) {
   send_showing();
   pthread_mutex_unlock(&g_lock);
   LOGI("display link: the host is here");
+  LOGNI("AHardwareBuffer zero-copy display link connected");
   for (;;) {
     struct DisplayPacket p;
     _Alignas(struct cmsghdr) char control[CMSG_SPACE(sizeof(int) * 4)];
@@ -495,7 +519,10 @@ static void serve(int fd) {
     if (p.magic == kDisplayBuffer) {
       if (fence >= 0) close(fence);
       AHardwareBuffer* buffer = NULL;
-      if (AHardwareBuffer_recvHandleFromUnixSocket(fd, &buffer) != 0 || !buffer) break;
+      if (AHardwareBuffer_recvHandleFromUnixSocket(fd, &buffer) != 0 || !buffer) {
+        LOGNE("AHardwareBuffer_recvHandleFromUnixSocket failed (errno=%d)", errno);
+        break;
+      }
       pthread_mutex_lock(&g_lock);
       int slot = -1;
       for (int i = 0; i < kBuffers; ++i)
@@ -662,6 +689,7 @@ static void* listen_main(void* arg) {
   if (ls < 0 || bind(ls, (struct sockaddr*)&sa, (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + n)) != 0 ||
       listen(ls, 1) != 0) {
     LOGI("display link: cannot listen: %s", strerror(errno));
+    LOGNE("display link socket listen failed: %s", strerror(errno));
     if (ls >= 0) close(ls);
     return NULL;
   }
@@ -767,6 +795,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
         g_parent = new_parent;
         g_window = new_window;
         g_parent_owned = new_owned;
+        LOGNI("ASurfaceControl layer attached to ANativeWindow");
         if (new_owned) {
           ASurfaceTransaction* t = ASurfaceTransaction_create();
           ASurfaceTransaction_setVisibility(t, g_parent, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
@@ -775,6 +804,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
           ASurfaceTransaction_delete(t);
         }
       } else {
+        LOGNE("ASurfaceControl_create failed");
         ASurfaceControl_release(new_parent);
         if (new_window) ANativeWindow_release(new_window);
       }

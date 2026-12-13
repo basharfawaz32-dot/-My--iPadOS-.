@@ -53,6 +53,7 @@ final class AudioLink {
         byte[] header = new byte[16];
         while (running) {
             AudioTrack track = null;
+            long aaudio = 0;
             try (Socket s = new Socket()) {
                 s.connect(new InetSocketAddress("127.0.0.1", port), 1000);  // the port after the panel's
                 s.setTcpNoDelay(true);
@@ -67,6 +68,17 @@ final class AudioLink {
                 if (magic != FORMAT || bits != 16 || channels < 1 || channels > 2 || rate < 8000 || rate > 192000)
                     throw new IOException("unexpected format");
                 int frame = channels * 2;
+                aaudio = DisplayLink.LOADED ? nativeOpen(rate, channels) : 0;
+                if (aaudio != 0) {
+                    // Low-latency AAudio path: 5 ms read chunks into native lock-free ring (~24 ms target).
+                    byte[] samples = new byte[Math.max(frame, (rate / 200) * frame)];
+                    while (running) {
+                        in.readFully(samples);
+                        if (nativeWrite(aaudio, samples, 0, samples.length) < 0)
+                            throw new IOException("AAudio disconnected");
+                    }
+                    continue;
+                }
                 int mask = channels == 1 ? AudioFormat.CHANNEL_OUT_MONO : AudioFormat.CHANNEL_OUT_STEREO;
                 int tenth = rate / 10 * frame;  // bytes in 100 ms
                 track = new AudioTrack.Builder()
@@ -123,6 +135,7 @@ final class AudioLink {
                 synchronized (this) {
                     socket = null;
                 }
+                if (aaudio != 0) nativeClose(aaudio);
                 if (track != null) track.release();
             }
             try {
@@ -132,4 +145,8 @@ final class AudioLink {
             }
         }
     }
+
+    private static native long nativeOpen(int sampleRate, int channels);
+    private static native int nativeWrite(long handle, byte[] pcm, int offset, int length);
+    private static native void nativeClose(long handle);
 }

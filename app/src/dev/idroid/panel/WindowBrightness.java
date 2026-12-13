@@ -37,6 +37,13 @@ final class WindowBrightness {
         set(a.getWindow(), followsSystem(p) ? -1 : p.getInt(KEY, 50));
     }
 
+    /** Applies an iOS guest brightness change (0..1) directly to this Activity's window. */
+    static void setFromGuest(Activity a, float level) {
+        if (a == null) return;
+        int pct = Math.max(4, Math.min(100, Math.round(level * 100f)));
+        set(a.getWindow(), pct);
+    }
+
     static Switch controls(Activity a, Window overlay, SeekBar bar) {
         SharedPreferences p = prefs(a);
         bar.setContentDescription(a.getString(R.string.panel_brightness));

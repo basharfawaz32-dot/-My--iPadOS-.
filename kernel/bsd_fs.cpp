@@ -332,7 +332,7 @@ constexpr uint64_t kFsoptNoFollow = 0x1, kFsoptUtimesNull = 0x400, kFsoptNoFollo
                    kFsoptResolveBeneath = 0x1000;
 
 Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist, uint64_t buf,
-                   uint64_t size, uint64_t options, int fd = -1, bool dir_only = false) {
+                   uint64_t size, uint64_t options, int fd = -1, bool dir_only = false, uint64_t known_parent_ino = 0) {
   uint32_t al[6];  // bitmapcount|reserved, common, vol, dir, file, fork
   memcpy(al, gp<uint8_t>(alist), 24);
   uint32_t common = al[1], vol = al[2], dir = al[3], file = al[4];
@@ -400,8 +400,8 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
     st.st_ino = 2;
   else
     record_inode_path(mnt.fsid, st.st_ino, guest_path);
-  uint64_t parent_ino = vol_root ? 1 : 2;
-  if (!vol_root && (rc & (0x80u | 0x4000000u))) {
+  uint64_t parent_ino = vol_root ? 1 : (known_parent_ino ? known_parent_ino : 2);
+  if (!vol_root && !known_parent_ino && (rc & (0x80u | 0x4000000u))) {
     const char* slash = strrchr(guest_path, '/');
     if (slash && slash > guest_path) {
       char pg[path::kMax], ph[path::kMax];
@@ -1303,6 +1303,19 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       }
       char dir_host[path::kMax];
       path::resolve(dir_guest, true, dir_host);
+      uint64_t dir_parent_ino = 0;
+      {
+        const Mount& dmnt = mount_of(dir_guest);
+        if (strcmp(dir_guest, dmnt.on) == 0 || (!dir_guest[0] && !dmnt.on[1])) {
+          dir_parent_ino = 2;
+        } else {
+          struct stat dst{};
+          if (fstat(dfd, &dst) == 0) {
+            dir_parent_ino = dst.st_ino;
+            record_inode_path(dmnt.fsid, dir_parent_ino, dir_guest);
+          }
+        }
+      }
       uint64_t used = 0, count = 0;
       uint8_t dbuf[4096];
       while (true) {
@@ -1322,7 +1335,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           uint64_t left = a[3] - used;
           alignas(8) uint8_t rec[8192];
           Sys r = do_getattrlist(ch, cg, a[1], reinterpret_cast<uint64_t>(rec), sizeof rec - 8,
-                                 1 /*NOFOLLOW*/ | (a[4] & 0x8 /*FSOPT_PACK_INVAL_ATTRS*/));
+                                 1 /*NOFOLLOW*/ | (a[4] & 0x8 /*FSOPT_PACK_INVAL_ATTRS*/), -1, false, dir_parent_ino);
           uint32_t len = 0;
           memcpy(&len, rec, 4);
           // Records are 8-byte aligned and their length includes the padding (fts walks

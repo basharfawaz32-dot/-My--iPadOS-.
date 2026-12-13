@@ -17,6 +17,7 @@
 #include "path.h"
 #include "pidfd.h"
 #include "proc.h"
+#include "shm.h"
 #include "trap.h"
 
 namespace idroid::trap {
@@ -107,6 +108,8 @@ struct Sig {
   uint64_t slice_offset;
   uint8_t cdhash[20];
   bool has_cdhash;
+  uint32_t cd_offset;  // offset of best SHA-256 CodeDirectory within superblob (0 = none)
+  uint32_t cd_len;
   uint8_t* superblob;  // CS_SuperBlob (0xfade0cc0) for CS_OPS_BLOB
   uint32_t superblob_len;
   uint8_t* ents;       // XML entitlements blob, with its header
@@ -114,6 +117,59 @@ struct Sig {
   uint8_t* der;        // DER entitlements blob, with its header
   uint32_t der_len;
 };
+
+constexpr int kShmCdhashEntries = 256;
+struct ShmCdhashEntry {
+  uint32_t hash;
+  bool used;
+  bool has_cdhash;
+  uint8_t cdhash[20];
+  char path[384];
+};
+struct ShmCdhashCache {
+  shm::Lock lock;
+  uint32_t next;
+  uint32_t count;
+  ShmCdhashEntry entries[kShmCdhashEntries];
+};
+static_assert(sizeof(ShmCdhashCache) <= 128 * 1024);
+
+ShmCdhashCache* shm_cdhash_cache() {
+  return static_cast<ShmCdhashCache*>(proc::shared_slot("cdhash_cache", 128 * 1024));
+}
+
+void ensure_cdhash(Sig* s) {
+  if (s->has_cdhash || !s->cd_len || !s->superblob || s->cd_offset + s->cd_len > s->superblob_len) return;
+  ShmCdhashCache* sc = shm_cdhash_cache();
+  if (sc && strlen(s->path) < sizeof(ShmCdhashEntry::path)) {
+    shm::Hold h(sc->lock);
+    for (uint32_t i = 0; i < sc->count; ++i) {
+      const auto& e = sc->entries[i];
+      if (e.used && e.hash == s->hash && strcmp(e.path, s->path) == 0) {
+        if (e.has_cdhash) {
+          memcpy(s->cdhash, e.cdhash, 20);
+          s->has_cdhash = true;
+        }
+        return;
+      }
+    }
+  }
+  uint8_t digest[32];
+  sha256(s->superblob + s->cd_offset, s->cd_len, digest);
+  memcpy(s->cdhash, digest, 20);
+  s->has_cdhash = true;
+  if (sc && strlen(s->path) < sizeof(ShmCdhashEntry::path)) {
+    shm::Hold h(sc->lock);
+    uint32_t idx = sc->next++ % kShmCdhashEntries;
+    if (sc->count < kShmCdhashEntries) ++sc->count;
+    auto& e = sc->entries[idx];
+    e.hash = s->hash;
+    e.used = true;
+    e.has_cdhash = true;
+    memcpy(e.cdhash, s->cdhash, 20);
+    snprintf(e.path, sizeof e.path, "%s", s->path);
+  }
+}
 
 constexpr int kCache = 512;
 std::mutex g_sig_mu;
@@ -179,11 +235,10 @@ bool load(int fd, Sig* s) {
                   }
                   ok = true;
                 }
-                if (htype == 2 && (!s->has_cdhash || !best_sha256)) {
-                  uint8_t digest[32];
-                  sha256(b, blen, digest);
-                  memcpy(s->cdhash, digest, 20);
-                  s->has_cdhash = true;
+                if (htype == 2 && (!s->cd_len || !best_sha256) && boff + blen <= s->superblob_len) {
+                  // Defer software SHA-256 until CS_OPS_CDHASH is actually requested.
+                  s->cd_offset = boff;
+                  s->cd_len = blen;
                   best_sha256 = true;
                 }
               } else if (magic == 0xfade7171) {
@@ -241,11 +296,11 @@ Sig* find(uint32_t h, const char* guest_path, const FileId& file) {
 
 // The signature of the executable at guest_path, or, given img, of the file a process
 // started from it runs (which may since have been replaced at that path).
-const Sig* sig_of(const char* guest_path, const proc::ExecImage* img = nullptr) {
+Sig* sig_of(const char* guest_path, const proc::ExecImage* img = nullptr) {
   const uint32_t h = path_hash(guest_path);
   const FileId ran = img ? FileId{img->dev, img->ino, img->size, img->mtime_ns} : FileId{};
   if (ran.ino)
-    if (const Sig* c = find(h, guest_path, ran)) return c;
+    if (Sig* c = find(h, guest_path, ran)) return c;
   char hp[path::kMax];
   const bool resolved = path::resolve(guest_path, true, hp) == 0;
   struct stat st;
@@ -260,7 +315,7 @@ const Sig* sig_of(const char* guest_path, const proc::ExecImage* img = nullptr) 
            guest_path, img->host_pid);
   }
   if (fd < 0) {
-    if (const Sig* c = find(h, guest_path, now)) return c;
+    if (Sig* c = find(h, guest_path, now)) return c;
     if (resolved) fd = open(hp, O_RDONLY | O_CLOEXEC);
     if (fd >= 0 && fstat(fd, &st) == 0) now = file_id(st);
   }
@@ -358,7 +413,8 @@ Sys csops(Ctx&, const uint64_t* a) {
     case 5: {  // CDHASH
       if (usize < 20) return Sys::fail(d::ERANGE_);
       std::lock_guard<std::mutex> lock(g_sig_mu);
-      const Sig* s = sig_of(gpath, &img);
+      Sig* s = sig_of(gpath, &img);
+      ensure_cdhash(s);
       if (s->has_cdhash) memcpy(reinterpret_cast<void*>(uaddr), s->cdhash, 20);
       else memset(reinterpret_cast<void*>(uaddr), 0, 20);
       return Sys::ok();

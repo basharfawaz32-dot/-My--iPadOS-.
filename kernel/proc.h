@@ -108,6 +108,16 @@ struct NetSnapshot {
 int snapshot_net(NetSnapshot* out, int max_out);
 uint64_t start_abstime_of(int32_t pid);
 
+// Applies this process's P-core / E-core affinity to the calling thread.
+void apply_thread_affinity();
+// Starts a low-priority background thread that periodically enforces P-core/E-core affinity
+// off the frame critical path.
+void start_pcore_enforcer();
+// Cheap ~150 ns check on the frame path: if backboardd was clamped to E-cores by Android's
+// background->top-app transition, immediately re-pins self and wakes the background enforcer.
+void kick_pcore_enforcer();
+void enforce_pcore_affinity();
+
 // This process's credentials (XNU keeps them per process, across fork and exec).
 struct Cred {
   uint32_t ruid, euid, svuid, rgid, egid, svgid;

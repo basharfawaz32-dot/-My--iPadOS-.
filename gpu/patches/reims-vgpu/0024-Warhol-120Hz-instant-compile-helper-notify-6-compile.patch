@@ -1,0 +1,121 @@
+From ba9c705bc4af9bffc12b56a89ffe9e927d488c1c Mon Sep 17 00:00:00 2001
+From: cjosman <kahramanyigityuksel@gmail.com>
+Date: Sun, 13 Dec 2026 20:18:31 +0300
+Subject: [PATCH] Warhol 120Hz: instant compile-helper notify, 6 compile
+ threads, 5 swapchain images
+
+Signed-off-by: cjosman <kahramanyigityuksel@gmail.com>
+---
+ .../src/os/compile_helper.rs                  | 23 ++++++++++++++-----
+ crates/reims-vgpu-vulkan/src/swapchain.rs     |  4 ++--
+ crates/reims-vgpu/src/graphics/compile.rs     |  2 +-
+ 3 files changed, 20 insertions(+), 9 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/os/compile_helper.rs b/crates/reims-vgpu-vulkan/src/os/compile_helper.rs
+index fdfa4b2cf..c4b517aa5 100644
+--- a/crates/reims-vgpu-vulkan/src/os/compile_helper.rs
++++ b/crates/reims-vgpu-vulkan/src/os/compile_helper.rs
+@@ -535,6 +535,8 @@ struct State {
+     pid: Option<u32>,
+     /// How it ended, once it has. The library takes it in its `on_end`.
+     end: Option<HelperEnd>,
++    /// Whether the pipe talk thread has finished (wakes `poll()` immediately instead of waiting `POLL`).
++    talk_done: bool,
+ }
+ 
+ /// [`State`] under its lock, and the condition its changes are signalled on.
+@@ -545,9 +547,14 @@ struct Shared {
+ }
+ 
+ impl Shared {
+-    /// Waits on `state` until [`POLL`] from now, or until a change is signalled.
++    /// Waits on `state` until [`POLL`] from now (or 2 ms once pipe talk finished), or until a change is signalled.
+     fn wait_a_poll(&self, clock: &OsClock, state: &mut MutexGuard<'_, State>) {
+-        let deadline = Deadline::Mono(clock.now_mono().saturating_add(POLL));
++        let step = if state.talk_done {
++            Duration::from_millis(2)
++        } else {
++            POLL
++        };
++        let deadline = Deadline::Mono(clock.now_mono().saturating_add(step));
+         clock.wait_until(&self.changed, state, deadline);
+     }
+ }
+@@ -627,7 +634,7 @@ fn watch<T: Send + 'static>(
+     run: HelperRun,
+     talk: impl FnOnce(ChildStdin, ChildStdout) -> T + Send + 'static,
+     place: Place,
+-    shared: &Shared,
++    shared: &Arc<Shared>,
+ ) -> (HelperEnd, Footprints, Option<T>) {
+     let clock = OsClock::new();
+     let (seat, cap) = match take_seat(&run, &place, shared, &clock) {
+@@ -859,7 +866,7 @@ fn run_watched<T: Send + 'static>(
+     cap: u64,
+     talk: impl FnOnce(ChildStdin, ChildStdout) -> T + Send + 'static,
+     place: &Place,
+-    shared: &Shared,
++    shared: &Arc<Shared>,
+     clock: &OsClock,
+ ) -> (HelperEnd, Footprints, Option<T>) {
+     let none = Footprints::default();
+@@ -888,7 +895,7 @@ fn run_watched<T: Send + 'static>(
+         }
+     };
+     shared.state.lock().pid = Some(child.id());
+-    let talking = match start_talk(&mut child, talk) {
++    let talking = match start_talk(&mut child, Arc::clone(shared), talk) {
+         Ok(talking) => talking,
+         Err(e) => {
+             end_process(&mut child);
+@@ -911,6 +918,7 @@ fn run_watched<T: Send + 'static>(
+ /// Runs `talk` with the process's pipes on a thread of its own.
+ fn start_talk<T: Send + 'static>(
+     child: &mut Child,
++    shared: Arc<Shared>,
+     talk: impl FnOnce(ChildStdin, ChildStdout) -> T + Send + 'static,
+ ) -> io::Result<JoinHandle<T>> {
+     let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+@@ -920,7 +928,10 @@ fn start_talk<T: Send + 'static>(
+         .name("reims-vgpu.compile-helper-talk".to_owned())
+         .spawn(move || {
+             host::mask_broken_pipes();
+-            talk(stdin, stdout)
++            let result = talk(stdin, stdout);
++            shared.state.lock().talk_done = true;
++            shared.changed.notify_all();
++            result
+         })
+ }
+ 
+diff --git a/crates/reims-vgpu-vulkan/src/swapchain.rs b/crates/reims-vgpu-vulkan/src/swapchain.rs
+index d09a6de92..2aabc2af9 100644
+--- a/crates/reims-vgpu-vulkan/src/swapchain.rs
++++ b/crates/reims-vgpu-vulkan/src/swapchain.rs
+@@ -140,8 +140,8 @@ pub(crate) const RETIRED: usize = 4;
+ 
+ /// The images a swapchain asks for at least, by present mode.
+ pub(crate) const MAILBOX_IMAGES: u32 = 4;
+-/// With FIFO.
+-pub(crate) const FIFO_IMAGES: u32 = 3;
++/// With FIFO (5 on Android to match 120 Hz AImageReader headroom without acquire-fence stalls).
++pub(crate) const FIFO_IMAGES: u32 = if cfg!(target_os = "android") { 5 } else { 3 };
+ 
+ /// The formats the display draws into, the one a swapchain takes first ([`surface_format`]):
+ /// `B8G8R8A8_UNORM`, which every desktop's surfaces offer, then `R8G8B8A8_UNORM`, for a surface
+diff --git a/crates/reims-vgpu/src/graphics/compile.rs b/crates/reims-vgpu/src/graphics/compile.rs
+index 110e305b7..9dbc30933 100644
+--- a/crates/reims-vgpu/src/graphics/compile.rs
++++ b/crates/reims-vgpu/src/graphics/compile.rs
+@@ -151,7 +151,7 @@ use reims_vgpu_vulkan::exit_gate;
+ use zerocopy::FromBytes;
+ 
+ /// The most compile threads a device runs.
+-const MAX_THREADS: usize = 4;
++const MAX_THREADS: usize = 6;
+ 
+ /// The target of each compile's line.
+ const LOG_TARGET: &str = "reims_vgpu::graphics::compile";
+-- 
+2.56.1.windows.1
+

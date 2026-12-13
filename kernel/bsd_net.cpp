@@ -2173,6 +2173,33 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
     case B_getsockopt: case B_setsockopt:
       *out = socket_option(fd, a, n == B_getsockopt);
       return true;
+    case B_necp_match_policy: {
+      // XNU necp_match_policy(parameters, parameters_size, returned_result)
+      struct AggregateResult {
+        uint32_t routing_result;
+        uint32_t routing_result_parameter;
+        uint32_t filter_control_unit;
+        uint32_t flow_divert_aggregate_unit;
+        uint32_t policy_id;
+        uint32_t skip_policy_id;
+        uint32_t routed_interface_index;
+        uint32_t direct_results;
+      };
+      static_assert(sizeof(AggregateResult) == 32);
+      if (a[2]) {
+        if (!vm::range_in_guest(a[2], sizeof(AggregateResult))) {
+          *out = Sys::fail(d::EFAULT_);
+          return true;
+        }
+        bool up = net_ipv4_route();
+        AggregateResult res{};
+        res.routing_result = up ? 1u : 3u;  // PASS / DROP
+        res.routed_interface_index = up ? kInterfaceIndex : 0u;
+        memcpy(gp<void>(a[2]), &res, sizeof res);
+      }
+      *out = Sys::ok();
+      return true;
+    }
     case B_necp_open: *out = necp_open(); return true;
     case B_necp_client_action: *out = necp_action(a); return true;
     default: return false;

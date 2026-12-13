@@ -28,8 +28,9 @@ import java.util.List;
  */
 final class Gpu {
     private static final String TAG = "iDroid";
+    private static final String NATIVE_TAG = "iDroid-Native";
     /** The host's socket, in the abstract namespace: this app's processes alone may connect. */
-    private static final String SOCKET = "@dev.idroid.panel.gpu";
+    private static final String SOCKET = "@dev.idroid.panel.warhol.gpu";
     /** The Metal bundle: the phone's, the watch's, and macOS's (Contents/MacOS layout). */
     private static final String BUNDLE = "assets/gpu/reims-graphics.bundle/";
     private static final String WATCH_BUNDLE = "assets/gpu-watch/reims-graphics.bundle/";
@@ -125,7 +126,7 @@ final class Gpu {
                 cmd.add(host.getPath());
                 cmd.addAll(driver(c, turnip));
                 List<String> flags = Kernel.lines(new File(home, "gpu-host.args"));
-                if (flags.isEmpty()) cmd.add("-v"); else cmd.addAll(flags);
+                if (!flags.isEmpty()) cmd.addAll(flags);
                 // The pictures are the guest's panel (--mode): the app lays the panel out by
                 // them, and the identity says what the guest was told to draw. A watch's stay the
                 // iPhone's, as its case is sized from the watch's own (PanelView, WatchCase).
@@ -144,21 +145,30 @@ final class Gpu {
                 Process p = launch(cmd, dir, log, small);
                 // It listens once it has its device: a moment where there is one.
                 if (listens(p, log, from, SOCKET)) {
+                    String chosen = turnip ? "Turnip (libvulkan_freedreno.so)" : "native system Vulkan driver";
                     Log.i(TAG, "the GPU's host is up (" + (turnip ? "Turnip" : "the device's driver")
                             + (small ? ", for the apps alone" : "") + ")");
+                    Log.i(NATIVE_TAG, "GPU host ready using " + chosen
+                            + (small ? " (small floor, apps only)" : "")
+                            + " on " + android.os.Build.HARDWARE + "/" + android.os.Build.MODEL);
                     remember(c, home, turnip);
                     List<String> o = options(c, home);
                     if (small) Collections.addAll(o, "--gpu-not", "backboardd");
                     return o;
                 }
                 boolean ended = end(p);
+                String reason = lastFailureLine(log, from);
                 Log.w(TAG, "the GPU's host did not start with " + (turnip ? "Turnip" : "the device's driver"));
+                Log.w(NATIVE_TAG, "GPU host failed with " + (turnip ? "Turnip" : "native system Vulkan driver")
+                        + (reason != null ? ": " + reason : " (see files/gpu-host.log)"));
                 // One that has not ended may still hold the socket: no other is tried.
                 if (!ended) { stuck = true; break; }
             }
             Log.w(TAG, "no GPU's host (files/gpu-host.log): drawing on the CPU");
+            Log.w(NATIVE_TAG, "Falling back to CPU rendering: no Vulkan GPU host started");
         } catch (IOException | InterruptedException e) {
             Log.w(TAG, "no GPU's host: drawing on the CPU", e);
+            Log.e(NATIVE_TAG, "Falling back to CPU rendering due to exception", e);
         }
         return Collections.emptyList();
     }
@@ -213,7 +223,17 @@ final class Gpu {
      * which driver takes the device, the device's own first again then; none given: the device's
      * own first).
      */
+    /** Whether this device exposes Qualcomm's KGSL node (Adreno GPU). */
+    private static boolean isAdrenoGpu() {
+        return new File("/dev/kgsl-3d0").exists();
+    }
+
     private static List<Boolean> drivers(Context c, File home) {
+        if (!isAdrenoGpu()) {
+            Log.i(NATIVE_TAG, "Non-Adreno GPU detected (" + android.os.Build.HARDWARE
+                    + "): skipping Turnip/libadrenotools, using native system Vulkan driver");
+            return Collections.singletonList(false);
+        }
         boolean carried = carriesTurnip(c);
         boolean preferTurnip = carried && home != null && preferTurnip(home, stamp(c), Device.current(c));
         List<Boolean> order = new ArrayList<>();
@@ -287,13 +307,16 @@ final class Gpu {
         return p.waitFor(3, java.util.concurrent.TimeUnit.SECONDS);
     }
 
-    /** The host started in `dir`, its output added to `log`, its caches (compiled pipelines) under HOME. */
+    /** The host started in `dir`, its output added to `log`, its caches (compiled pipelines) under HOME/.cache. */
     private static Process launch(List<String> cmd, File dir, File log, boolean small) throws IOException {
+        File cacheDir = new File(dir, ".cache");
+        cacheDir.mkdirs();
         ProcessBuilder b = new ProcessBuilder(cmd)
                 .directory(dir)
                 .redirectErrorStream(true)
                 .redirectOutput(ProcessBuilder.Redirect.appendTo(log));
         b.environment().put("HOME", dir.getPath());
+        b.environment().put("XDG_CACHE_HOME", cacheDir.getPath());
         if (small) b.environment().put("M2V_SMALL_FLOOR", "1");
         b.environment().put("TMPDIR", new File(dir, "tmp").getPath());
         return b.start();
@@ -397,7 +420,11 @@ final class Gpu {
         float allowed = allowedRate(c, false);
         int limit = RefreshMode.current(c).hz;
         if (limit > 0 && allowed > limit) allowed = limit;
-        if (allowed >= 10) Collections.addAll(o, "--refresh", String.valueOf(Math.round(allowed)));
+        if (allowed >= 10) {
+            int hz = Math.round(allowed);
+            Collections.addAll(o, "--refresh", String.valueOf(hz));
+            Log.i(NATIVE_TAG, "Display refresh rate selected for guest: " + hz + " Hz");
+        }
         return o;
     }
 
@@ -459,7 +486,11 @@ final class Gpu {
         Display d = c.getSystemService(DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY);
         if (d == null) return 0;
         float peak = Settings.System.getFloat(c.getContentResolver(), "peak_refresh_rate", 0);
-        if (saver) peak = Math.min(peak == 0 ? 60 : peak, 60);
+        // Cap at 120 Hz so panels with 144 Hz modes do not bounce between 144 Hz and 60 Hz
+        // against system 120 Hz refresh-rate policies.
+        final float maxGuestHz = 120f;
+        peak = peak == 0 ? maxGuestHz : Math.min(peak, maxGuestHz);
+        if (saver) peak = Math.min(peak, 60);
         float active = d.getMode().getRefreshRate();
         // No known cap (no setting): keep the fastest mode at this resolution, as
         // before. With a cap but no mode fitting under it, clamp to the cap.
@@ -476,6 +507,25 @@ final class Gpu {
     private static boolean installBundle(Context c, String from, File to) throws IOException {
         return BundleAssets.install(
                 new File(c.getApplicationInfo().sourceDir), from, to, false, GuestFiles::chmod) > 0;
+    }
+
+    /** Returns the first diagnostic failure line written to `log` after `from`, or null. */
+    private static String lastFailureLine(File log, long from) {
+        try (RandomAccessFile r = new RandomAccessFile(log, "r")) {
+            r.seek(Math.min(from, r.length()));
+            byte[] b = new byte[(int) Math.min(r.length() - r.getFilePointer(), 65536)];
+            r.readFully(b);
+            String found = null;
+            for (String line : new String(b, java.nio.charset.StandardCharsets.UTF_8).split("\n")) {
+                line = line.trim();
+                if (line.contains("below the runtime") || line.contains("no graphics device")
+                        || line.contains("refused") || line.contains("ERROR_"))
+                    found = line;
+            }
+            return found;
+        } catch (IOException e) {
+            return null;
+        }
     }
 
     /** Whether `log`, from byte `from` on (its first 64 KiB of that), says `what`. */

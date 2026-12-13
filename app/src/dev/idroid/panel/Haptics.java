@@ -31,7 +31,8 @@ class Haptics implements HapticDetector.Sink {
             .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build();
 
     private final Vibrator vibrator;
-    private final boolean amplitude, primitives;
+    private final boolean amplitude, primitives, envelope;
+    private final float envMinHz, envMaxHz;
     private final int[] tapSupport;
     private long until;      // when the vibration under way ends by itself; 0: none
     private int amplitudeNow;
@@ -39,18 +40,35 @@ class Haptics implements HapticDetector.Sink {
     /** Try the vendor effects when Android cannot compose a tap at the requested strength. */
     static Haptics of(Context c) {
         Haptics h = new Haptics(c);
-        if (h.vibrator.hasVibrator() && !h.primitives) {
+        if (h.vibrator.hasVibrator() && !h.primitives && !h.envelope) {
             Haptics makers = LinearMotorHaptics.create(c);
             if (makers == null) makers = RichTapHaptics.create(c);
             if (makers != null) h = makers;
         }
-        Log.i(TAG, "played by " + h.getClass().getSimpleName());
+        Log.i(TAG, "played by " + h.getClass().getSimpleName() + (h.envelope ? " (API 36 WaveformEnvelope)" : ""));
+        Log.i("iDroid-Native", "Haptics engine: " + h.getClass().getSimpleName()
+                + (h.envelope ? " (API 36 WaveformEnvelopeBuilder)" : " (VibrationEffect fallback)"));
         return h;
     }
 
     Haptics(Context c) {
         vibrator = (Vibrator) c.getSystemService(Context.VIBRATOR_SERVICE);
         amplitude = vibrator.hasAmplitudeControl();
+        boolean env = false;
+        float minHz = 80f, maxHz = 250f;
+        if (Build.VERSION.SDK_INT >= 36 && vibrator.areEnvelopeEffectsSupported()) {
+            try {
+                android.os.vibrator.VibratorFrequencyProfile fp = vibrator.getFrequencyProfile();
+                if (fp != null && fp.getMaxFrequencyHz() > fp.getMinFrequencyHz()) {
+                    minHz = fp.getMinFrequencyHz();
+                    maxHz = fp.getMaxFrequencyHz();
+                    env = true;
+                }
+            } catch (Throwable ignored) { }
+        }
+        envelope = env;
+        envMinHz = minHz;
+        envMaxHz = maxHz;
         primitives = Build.VERSION.SDK_INT >= 30 && vibrator.areAllPrimitivesSupported(
                 VibrationEffect.Composition.PRIMITIVE_CLICK, VibrationEffect.Composition.PRIMITIVE_TICK);
         tapSupport = Build.VERSION.SDK_INT >= 30 && amplitude && !primitives
@@ -80,8 +98,26 @@ class Haptics implements HapticDetector.Sink {
         return 0.3f + 0.7f * (float) Math.sqrt(s);
     }
 
+    private float clampHz(float hz) {
+        float h = hz > 0f ? hz : SHARP_HZ;
+        return Math.max(envMinHz, Math.min(envMaxHz, h));
+    }
+
     @Override
     public void tap(float strength, float hz) {
+        if (envelope && Build.VERSION.SDK_INT >= 36) {
+            try {
+                float amp = Math.max(0.15f, Math.min(1.0f, felt(strength)));
+                float f = clampHz(hz);
+                VibrationEffect e = new VibrationEffect.WaveformEnvelopeBuilder()
+                        .setInitialFrequencyHz(f)
+                        .addControlPoint(amp, f, 6)
+                        .addControlPoint(0f, f, 8)
+                        .build();
+                play(e);
+                return;
+            } catch (Throwable ignored) { }
+        }
         boolean sharp = hz >= SHARP_HZ;
         if (primitives) {
             play(VibrationEffect.startComposition().addPrimitive(sharp && strength < 0.5f
@@ -110,6 +146,20 @@ class Haptics implements HapticDetector.Sink {
         // What plays already, and until after the detector's next word, is left alone: each pulse
         // starts the motor anew.
         if (a == amplitudeNow && until - now > 2 * HapticDetector.AGAIN_MS) return;
+        if (envelope && Build.VERSION.SDK_INT >= 36) {
+            try {
+                float amp = Math.max(0.15f, Math.min(1.0f, felt(strength)));
+                float f = clampHz(hz);
+                play(new VibrationEffect.WaveformEnvelopeBuilder()
+                        .setInitialFrequencyHz(f)
+                        .addControlPoint(amp, f, 10)
+                        .addControlPoint(amp, f, LONG_MS)
+                        .build());
+                amplitudeNow = a;
+                until = now + LONG_MS;
+                return;
+            } catch (Throwable ignored) { }
+        }
         play(VibrationEffect.createOneShot(LONG_MS, a));
         amplitudeNow = a;
         until = now + LONG_MS;

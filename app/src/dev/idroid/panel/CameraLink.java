@@ -7,7 +7,9 @@ import android.app.Activity;
 import android.app.ActivityManager;
 import android.content.pm.PackageManager;
 import android.graphics.ImageFormat;
+import android.graphics.Rect;
 import android.hardware.camera2.*;
+import android.hardware.camera2.params.MeteringRectangle;
 import android.hardware.camera2.params.StreamConfigurationMap;
 import android.hardware.display.DisplayManager;
 import android.content.Context;
@@ -26,6 +28,7 @@ import android.os.HandlerThread;
 import android.util.Log;
 import android.view.Surface;
 import java.io.Closeable;
+import java.io.DataInputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.OutputStream;
@@ -33,6 +36,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import org.json.JSONObject;
@@ -68,6 +72,10 @@ final class CameraLink implements Closeable {
     private ImageReader reader;
     private ImageReader stillReader;
     private CameraCaptureSession session;
+    private CameraCharacteristics activeInfo;
+    private boolean supportsContinuousAf;
+    private boolean hasFlash;
+    private int flashMode = 0;  // 0=OFF, 1=AUTO, 2=ON, 3=TORCH
     private Integer cameraRotation;
     /** CONTROL_ZOOM_RATIO for every request of the open camera, or null for none. */
     private Float zoomRatio;
@@ -128,8 +136,24 @@ final class CameraLink implements Closeable {
                     handler.post(() -> open(active));
                 else activity.requestPermissions(new String[]{Manifest.permission.CAMERA}, REQUEST);
             });
-            while (socket.getInputStream().read() == 1)
-                handler.post(() -> captureStill(active));
+            DataInputStream cmdIn = new DataInputStream(socket.getInputStream());
+            int cmd;
+            while ((cmd = cmdIn.read()) >= 0) {
+                if (cmd == 1) {
+                    handler.post(() -> captureStill(active));
+                } else if (cmd == 2) {
+                    // Tap-to-focus: 2 little-endian floats (nx, ny in 0..1)
+                    float nx = Float.intBitsToFloat(Integer.reverseBytes(cmdIn.readInt()));
+                    float ny = Float.intBitsToFloat(Integer.reverseBytes(cmdIn.readInt()));
+                    handler.post(() -> triggerFocus(active, nx, ny));
+                } else if (cmd == 3) {
+                    int flash = cmdIn.read();
+                    if (flash < 0) break;
+                    handler.post(() -> setFlashMode(active, flash));
+                } else {
+                    break;
+                }
+            }
         } catch (IOException e) {
             if (!closed) Log.w("iDroidCamera", "Capture connection closed", e);
         } finally {
@@ -176,6 +200,11 @@ final class CameraLink implements Closeable {
                     @Override public void onOpened(CameraDevice device) {
                         if (current != client || closed) { device.close(); return; }
                         camera = device;
+                        activeInfo = info;
+                        supportsContinuousAf = hasAfMode(info, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
+                        Boolean flashAvail = info.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
+                        hasFlash = Boolean.TRUE.equals(flashAvail);
+                        flashMode = 0;
                         cameraRotation = rotation;
                         zoomRatio = zoom;
                         copyRotation = softwareRotation;
@@ -401,14 +430,83 @@ final class CameraLink implements Closeable {
         return CaptureRequest.SCALER_ROTATE_AND_CROP_NONE;
     }
 
+    private static boolean hasAfMode(CameraCharacteristics info, int wanted) {
+        int[] modes = info.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES);
+        if (modes == null) return false;
+        for (int m : modes) if (m == wanted) return true;
+        return false;
+    }
+
+    private void applyFocusAndFlash(CaptureRequest.Builder builder, boolean stillCapture) {
+        if (supportsContinuousAf) {
+            builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
+        }
+        if (hasFlash) {
+            if (flashMode == 3) {
+                builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
+                builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_TORCH);
+            } else if (stillCapture && flashMode == 2) {
+                builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH);
+                builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_SINGLE);
+            } else if (stillCapture && flashMode == 1) {
+                builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH);
+            } else {
+                builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
+                builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF);
+            }
+        }
+    }
+
     private CaptureRequest request(int template, Surface target) throws CameraAccessException {
         CaptureRequest.Builder builder = camera.createCaptureRequest(template);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && cameraRotation != null)
             builder.set(CaptureRequest.SCALER_ROTATE_AND_CROP, cameraRotation);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && zoomRatio != null)
             builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoomRatio);
+        applyFocusAndFlash(builder, template == CameraDevice.TEMPLATE_STILL_CAPTURE);
         builder.addTarget(target);
         return builder.build();
+    }
+
+    private void triggerFocus(Client client, float nx, float ny) {
+        if (current != client || session == null || camera == null || reader == null) return;
+        try {
+            CaptureRequest.Builder builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && cameraRotation != null)
+                builder.set(CaptureRequest.SCALER_ROTATE_AND_CROP, cameraRotation);
+            applyFocusAndFlash(builder, false);
+            builder.addTarget(reader.getSurface());
+            if (activeInfo != null) {
+                Integer maxRegions = activeInfo.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF);
+                Rect sensor = activeInfo.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+                if (maxRegions != null && maxRegions > 0 && sensor != null && nx >= 0f && ny >= 0f) {
+                    int cx = Math.max(sensor.left, Math.min(sensor.right,
+                            sensor.left + Math.round(Math.max(0f, Math.min(1f, nx)) * sensor.width())));
+                    int cy = Math.max(sensor.top, Math.min(sensor.bottom,
+                            sensor.top + Math.round(Math.max(0f, Math.min(1f, ny)) * sensor.height())));
+                    int half = Math.max(64, Math.min(sensor.width(), sensor.height()) / 12);
+                    Rect region = new Rect(Math.max(sensor.left, cx - half), Math.max(sensor.top, cy - half),
+                            Math.min(sensor.right, cx + half), Math.min(sensor.bottom, cy + half));
+                    builder.set(CaptureRequest.CONTROL_AF_REGIONS,
+                            new MeteringRectangle[]{new MeteringRectangle(region, MeteringRectangle.METERING_WEIGHT_MAX)});
+                }
+            }
+            builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO);
+            builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START);
+            session.capture(builder.build(), null, handler);
+        } catch (CameraAccessException | IllegalStateException e) {
+            Log.w("iDroidCamera", "AF trigger failed", e);
+        }
+    }
+
+    private void setFlashMode(Client client, int mode) {
+        if (current != client || session == null || camera == null || reader == null) return;
+        flashMode = Math.max(0, Math.min(3, mode));
+        try {
+            session.setRepeatingRequest(request(CameraDevice.TEMPLATE_PREVIEW, reader.getSurface()), null, handler);
+        } catch (CameraAccessException | IllegalStateException e) {
+            Log.w("iDroidCamera", "Flash mode update failed", e);
+        }
     }
 
     private void startPreview(Client client, Size[] sizes, CameraCharacteristics info) {
@@ -468,24 +566,38 @@ final class CameraLink implements Closeable {
     private ImageReader makeReader(Client client, OutputStream out, Size size, int tag) {
         int width = size.getWidth(), height = size.getHeight(), rotation = copyRotation;
         int payload = 1 + Long.BYTES;
-        byte[] frame = new byte[payload + width * height * 3 / 2];
+        int frameBytes = payload + width * height * 3 / 2;
+        int poolCount = tag == 0 ? 2 : 1;  // double-buffered preview pool: overlaps copy & socket write
+        ArrayBlockingQueue<byte[]> pool = new ArrayBlockingQueue<>(poolCount);
+        for (int i = 0; i < poolCount; i++) {
+            byte[] buf = new byte[frameBytes];
+            buf[0] = (byte) tag;
+            pool.offer(buf);
+        }
         CameraYuv yuv = new CameraYuv(width, height, rotation);
-        frame[0] = (byte) tag;
-        ByteBuffer header = ByteBuffer.wrap(frame).order(ByteOrder.LITTLE_ENDIAN);
-        // Still capture serializes one frame in flight (sending && tag == 1 returns), so
-        // 2 buffers suffice for the still reader while preview keeps 3 for smooth draining.
+        // Still capture serializes one frame in flight, so 2 buffers suffice while preview keeps 3.
         int maxImages = tag == 1 ? 2 : 3;
         ImageReader images = ImageReader.newInstance(width, height, ImageFormat.YUV_420_888, maxImages);
         images.setOnImageAvailableListener(new ImageReader.OnImageAvailableListener() {
-            private boolean sending;
-
             @Override public void onImageAvailable(ImageReader source) {
                 if (current != client || (source != reader && source != stillReader)) return;
-                if (sending && tag == 1) return;
+                byte[] frame = pool.poll();
+                if (frame == null && tag == 1) return;
                 try (Image image = tag == 1 ? source.acquireNextImage() : source.acquireLatestImage()) {
-                    // Always drain preview buffers, even while the guest is busy consuming the last frame.
-                    if (image == null || sending) return;
-                    header.putLong(1, image.getTimestamp());
+                    // Always drain preview buffers, even while all pooled buffers are in flight.
+                    if (image == null || frame == null) {
+                        if (frame != null) pool.offer(frame);
+                        return;
+                    }
+                    long ts = image.getTimestamp();
+                    frame[1] = (byte) ts;
+                    frame[2] = (byte) (ts >>> 8);
+                    frame[3] = (byte) (ts >>> 16);
+                    frame[4] = (byte) (ts >>> 24);
+                    frame[5] = (byte) (ts >>> 32);
+                    frame[6] = (byte) (ts >>> 40);
+                    frame[7] = (byte) (ts >>> 48);
+                    frame[8] = (byte) (ts >>> 56);
                     Image.Plane[] planes = image.getPlanes();
                     Image.Plane y = planes[0], u = planes[1], v = planes[2];
                     yuv.copy(frame, payload,
@@ -495,16 +607,18 @@ final class CameraLink implements Closeable {
                     if (tag == 0) {
                         frame[0] = (byte) (previewShot ? 1 : 0);
                         previewShot = false;
+                    } else {
+                        frame[0] = 1;
                     }
                 }
-                sending = true;
+                final byte[] sendBuf = frame;
                 sender.post(() -> {
-                    try { out.write(frame); }
+                    try { out.write(sendBuf); }
                     catch (IOException e) { disconnect(client.socket); }
-                    handler.post(() -> {
-                        sending = false;
-                        if (tag == 1) onImageAvailable(source);
-                    });
+                    finally {
+                        pool.offer(sendBuf);
+                        if (tag == 1) handler.post(() -> onImageAvailable(source));
+                    }
                 });
             }
         }, handler);

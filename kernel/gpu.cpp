@@ -745,37 +745,76 @@ void event_port_gone(uint64_t name) {
 }
 
 namespace {
-// The display's connection to the host: the thread that shows swaps is its only user.
+// The display's connections to the host: present_swaps uses g_display_fd (kPresent, kEventSignal),
+// while show_swaps uses g_wait_fd (kEventWait) so Frame N+1's event_wait overlaps Frame N's kPresent.
 int g_display_fd = -1;
 int g_display_pid = 0;
+int g_wait_fd = -1;
+int g_wait_pid = 0;
 
-int32_t display_call(gpulink::Op op, std::initializer_list<uint64_t> in, uint64_t* out0 = nullptr) {
+int32_t conn_call(int& fd_slot, int& pid_slot, gpulink::Op op, std::initializer_list<uint64_t> in,
+                  uint64_t* out0 = nullptr) {
   if (g_host.empty()) return kIOReturnUnsupported;
-  if (g_display_pid != getpid()) {  // a fork's child: the parent's connection is not its own
-    if (g_display_fd >= 0) ::close(g_display_fd);
-    g_display_fd = -1;
-    g_display_pid = getpid();
+  if (pid_slot != getpid()) {  // a fork's child: the parent's connection is not its own
+    if (fd_slot >= 0) ::close(fd_slot);
+    fd_slot = -1;
+    pid_slot = getpid();
   }
-  if (g_display_fd < 0) g_display_fd = dial();
-  if (g_display_fd < 0) return kIOReturnNotReady;
-  const int32_t r = plain_call(g_display_fd, op, in, out0);
+  if (fd_slot < 0) {
+    fd_slot = dial();
+    if (fd_slot >= 0) {
+      int buf_sz = 262144;
+      setsockopt(fd_slot, SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof buf_sz);
+      setsockopt(fd_slot, SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof buf_sz);
+    }
+  }
+  if (fd_slot < 0) return kIOReturnNotReady;
+  const int32_t r = plain_call(fd_slot, op, in, out0);
   if (r == kIOReturnNotReady) {  // no answer, or the port names no event
-    ::close(g_display_fd);
-    g_display_fd = -1;
+    ::close(fd_slot);
+    fd_slot = -1;
   }
   return r;
+}
+
+int32_t display_call(gpulink::Op op, std::initializer_list<uint64_t> in, uint64_t* out0 = nullptr) {
+  return conn_call(g_display_fd, g_display_pid, op, in, out0);
+}
+
+int32_t wait_call(gpulink::Op op, std::initializer_list<uint64_t> in, uint64_t* out0 = nullptr) {
+  return conn_call(g_wait_fd, g_wait_pid, op, in, out0);
 }
 }  // namespace
 
 bool event_wait(uint64_t name, uint64_t value, uint32_t timeout_ms) {
-  return display_call(gpulink::kEventWait, {name, value, timeout_ms}) == 0;
+  return wait_call(gpulink::kEventWait, {name, value, timeout_ms}) == 0;
 }
 
 void event_signal(uint64_t name, uint64_t value) { display_call(gpulink::kEventSignal, {name, value}); }
 
-bool present_surface(uint32_t surface, bool* copied, uint64_t since_ns, uint64_t period_ns) {
+bool present_surface(uint32_t surface, bool* copied, uint64_t since_ns, uint64_t period_ns,
+                     uint64_t wait_start_ns, uint64_t wait_end_ns, uint64_t send_ns,
+                     const PresentSignal* signals, size_t nsignals,
+                     const PresentSignal* skipped, size_t nskipped) {
   uint64_t out = 0;
-  const bool shown = display_call(gpulink::kPresent, {surface, since_ns, period_ns}, &out) == 0;
+  const size_t nsig = (signals && nsignals <= 4) ? nsignals : 0;
+  const size_t nskip = (skipped && nsig + nskipped <= 4) ? nskipped : 0;
+  uint64_t in[15] = {surface, since_ns, period_ns, wait_start_ns, wait_end_ns, send_ns,
+                     static_cast<uint64_t>(nsig) | (static_cast<uint64_t>(nskip) << 16)};
+  size_t idx = 7;
+  for (size_t i = 0; i < nsig; ++i) {
+    in[idx++] = signals[i].name;
+    in[idx++] = signals[i].value;
+  }
+  for (size_t i = 0; i < nskip; ++i) {
+    in[idx++] = skipped[i].name;
+    in[idx++] = skipped[i].value;
+  }
+  const bool shown =
+      display_call(gpulink::kPresent,
+                   {in[0], in[1], in[2], in[3], in[4], in[5], in[6], in[7], in[8], in[9], in[10], in[11], in[12],
+                    in[13], in[14]},
+                   &out) == 0;
   if (copied) *copied = shown && out == 1;
   return shown;
 }
