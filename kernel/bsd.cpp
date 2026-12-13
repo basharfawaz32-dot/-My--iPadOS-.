@@ -1296,7 +1296,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     }
     case B_dup2: {
       int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), lo = -1;
-      int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), lo = -1;
+      if (to == kLogFd || fileport::is_endpoint(to)) return Sys::fail(d::EBADF_);
       bsd_aio::FdMutation aio_fd(from, to);
       if (!aio_fd.allowed()) return Sys::fail(d::EBADF_);
       if (from != to && to >= 0 && fcntl(from, F_GETFD) >= 0) {
