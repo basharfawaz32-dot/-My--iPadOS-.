@@ -151,6 +151,11 @@ final class GuestQuickActions {
             if (d == dialog) dialog = null;
             updateButton();
         });
+        LinearLayout navigation = row(box);
+        button(navigation, R.drawable.ic_tray_back, R.string.nav_back, () -> {
+            if (panel.backStart(0, panel.getHeight() / 2f)) panel.backEnd(true);
+        });
+        button(navigation, R.drawable.ic_tray_switcher, R.string.nav_switcher, panel::appSwitcher);
         LinearLayout top = row(box);
         button(top, R.drawable.nav_assist, R.string.nav_enable_assist, () -> guest('E'));
         ImageButton control = button(top, R.drawable.nav_control, R.string.nav_control, () -> guest('C'));

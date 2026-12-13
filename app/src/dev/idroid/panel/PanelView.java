@@ -1247,6 +1247,35 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
     }
 
+    // Use a pointer outside Android's ID range so cancelTouches() also releases this swipe.
+    private int switcherPointer = 32;
+
+    void appSwitcher() {
+        if (!showsIos()) return;
+        for (int pointer : pointerOfFinger) if (pointer != -1) return;
+        endFling();
+        final int id = ++switcherPointer;
+        final int f = fingerOf(id, true);
+        if (f < 0) return;
+        fingerX[f] = 0.5f;
+        fingerY[f] = 1f;
+        link.touch(System.nanoTime(), f, PanelLink.DOWN, fingerX[f], fingerY[f]);
+        for (int i = 1; i <= 28; i++) {
+            float remaining = 1f - i / 28f;
+            final float y = 0.62f + 0.38f * remaining * remaining;
+            postDelayed(() -> {
+                if (pointerOfFinger[f] != id) return;
+                fingerY[f] = y;
+                link.touch(System.nanoTime(), f, PanelLink.MOVE, fingerX[f], y);
+            }, i * 16L);
+        }
+        postDelayed(() -> {
+            if (pointerOfFinger[f] != id) return;
+            link.touch(System.nanoTime(), f, PanelLink.UP, fingerX[f], fingerY[f]);
+            pointerOfFinger[f] = -1;
+        }, 28 * 16L + 300);
+    }
+
     void home() {
         if (!showsIos()) return;
         link.key(PanelLink.USAGE_HOME, true);
