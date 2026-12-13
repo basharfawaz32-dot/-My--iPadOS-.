@@ -11,6 +11,11 @@
 #include "iosurface.h"
 #include "torch.h"
 
+#ifdef __ANDROID__
+#include <dirent.h>
+#include <sched.h>
+#include <sys/resource.h>
+#endif
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/prctl.h>
@@ -116,6 +121,145 @@ struct Table {
 
 Table* g;
 int g_self = 0;  // slot (== task) of this process
+
+#ifdef __ANDROID__
+struct CpuTopo {
+  bool ready = false;
+  bool has_split = false;
+  cpu_set_t p_mask;
+  cpu_set_t e_mask;
+};
+
+CpuTopo& cpu_topo() {
+  static CpuTopo t;
+  if (t.ready) return t;
+  t.ready = true;
+  struct {
+    long khz;
+    cpu_set_t mask;
+  } pols[16];
+  int npol = 0;
+  long min_khz = 0, max_khz = 0;
+  if (DIR* d = opendir("/sys/devices/system/cpu/cpufreq")) {
+    while (dirent* e = readdir(d)) {
+      if (npol >= 16 || strncmp(e->d_name, "policy", 6) != 0) continue;
+      char cp[256], buf[256];
+      snprintf(cp, sizeof cp, "/sys/devices/system/cpu/cpufreq/%s/cpuinfo_max_freq", e->d_name);
+      FILE* f = fopen(cp, "r");
+      if (!f) continue;
+      long khz = 0;
+      if (fscanf(f, "%ld", &khz) != 1) khz = 0;
+      fclose(f);
+      if (khz <= 0) continue;
+      snprintf(cp, sizeof cp, "/sys/devices/system/cpu/cpufreq/%s/related_cpus", e->d_name);
+      f = fopen(cp, "r");
+      if (!f) continue;
+      size_t n = fread(buf, 1, sizeof buf - 1, f);
+      fclose(f);
+      buf[n] = '\0';
+      pols[npol].khz = khz;
+      CPU_ZERO(&pols[npol].mask);
+      const char* p = buf;
+      while (*p) {
+        while (*p == ' ' || *p == ',' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
+        if (!*p) break;
+        char* end = nullptr;
+        long a = strtol(p, &end, 10);
+        if (end == p) break;
+        p = end;
+        long b = (*p == '-') ? strtol(p + 1, &end, 10) : a;
+        if (*p == '-' && end > p + 1) p = end;
+        for (long c = a; c <= b && c >= 0 && c < CPU_SETSIZE; ++c)
+          CPU_SET(static_cast<int>(c), &pols[npol].mask);
+      }
+      if (CPU_COUNT(&pols[npol].mask) == 0) continue;
+      if (min_khz == 0 || khz < min_khz) min_khz = khz;
+      if (khz > max_khz) max_khz = khz;
+      ++npol;
+    }
+    closedir(d);
+  }
+  if (npol >= 2 && max_khz > min_khz + min_khz / 10) {
+    CPU_ZERO(&t.p_mask);
+    CPU_ZERO(&t.e_mask);
+    for (int i = 0; i < npol; ++i) {
+      if (pols[i].khz > min_khz + min_khz / 20)
+        CPU_OR(&t.p_mask, &t.p_mask, &pols[i].mask);
+      else
+        CPU_OR(&t.e_mask, &t.e_mask, &pols[i].mask);
+    }
+    t.has_split = (CPU_COUNT(&t.p_mask) >= 4 && CPU_COUNT(&t.e_mask) >= 2);
+  }
+  return t;
+}
+
+int classify_placement(const char* name, const char* path) {
+  if (!strcmp(name, "backboardd") || !strcmp(name, "SpringBoard")) return 2;
+  if (strstr(path, ".appex/") != nullptr) return 0;
+  if (strstr(path, "/private/var/containers/Bundle/Application/") != nullptr ||
+      strstr(path, "/var/containers/Bundle/Application/") != nullptr ||
+      strstr(path, "/Applications/") != nullptr ||
+      strstr(path, "/var/containers/Bundle/") != nullptr ||
+      strstr(path, ".app/") != nullptr)
+    return 1;
+  return 0;
+}
+
+void pin_tid(pid_t tid, const cpu_set_t& mask) {
+  cpu_set_t cur;
+  CPU_ZERO(&cur);
+  if (sched_getaffinity(tid, sizeof cur, &cur) == 0 && CPU_EQUAL(&cur, &mask)) return;
+  sched_setaffinity(tid, sizeof mask, &mask);
+}
+
+void pin_pid_threads(pid_t host_pid, const cpu_set_t& mask) {
+  char path[64];
+  if (host_pid <= 0)
+    snprintf(path, sizeof path, "/proc/self/task");
+  else
+    snprintf(path, sizeof path, "/proc/%d/task", static_cast<int>(host_pid));
+  DIR* d = opendir(path);
+  if (!d) {
+    pin_tid(host_pid <= 0 ? 0 : host_pid, mask);
+    return;
+  }
+  while (dirent* e = readdir(d)) {
+    if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+    pid_t tid = static_cast<pid_t>(atoi(e->d_name));
+    if (tid > 0) pin_tid(tid, mask);
+  }
+  closedir(d);
+}
+
+void apply_exec_placement(const char* name, const char* path) {
+  // Promote UI-critical and foreground iOS apps immediately to performance cores
+  // and higher priority before image/cache loading. Background daemons and
+  // extensions stay on efficiency cores.
+  const CpuTopo& t = cpu_topo();
+  const int placement = classify_placement(name, path);
+  if (placement == 2) {
+    setpriority(PRIO_PROCESS, 0, -8);
+    if (t.has_split) {
+      sched_setaffinity(0, sizeof t.p_mask, &t.p_mask);
+      pin_pid_threads(0, t.p_mask);
+    }
+  } else if (placement == 1) {
+    setpriority(PRIO_PROCESS, 0, -6);
+    if (t.has_split) {
+      sched_setaffinity(0, sizeof t.p_mask, &t.p_mask);
+      pin_pid_threads(0, t.p_mask);
+    }
+  } else {
+    setpriority(PRIO_PROCESS, 0, 2);
+    if (t.has_split) {
+      sched_setaffinity(0, sizeof t.e_mask, &t.e_mask);
+      pin_pid_threads(0, t.e_mask);
+    }
+  }
+}
+#else
+void apply_exec_placement(const char*, const char*) {}
+#endif
 
 Proc& self() { return g->procs[g_self]; }
 
@@ -350,13 +494,15 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   snprintf(g_exe_path, 1024, "%s", path_buf);
   snprintf(self().path, sizeof self().path, "%s", path_buf);
   set_comm(self(), path_buf);
-  hold_image(path_buf);
   {
     // The host thread name shows the guest program in ps/top (15 characters).
     const char* base = strrchr(path_buf, '/');
-    prctl(PR_SET_NAME, base ? base + 1 : path_buf, 0, 0, 0);
-    log_program(base ? base + 1 : path_buf);
+    const char* name = base ? base + 1 : path_buf;
+    prctl(PR_SET_NAME, name, 0, 0, 0);
+    log_program(name);
+    apply_exec_placement(name, path_buf);
   }
+  hold_image(path_buf);
 
   ILOG(kLoad, "exec %s: fd0 %s", path_buf, fcntl(0, F_GETFD) >= 0 ? "open" : "closed");
   iosurface::reset();
