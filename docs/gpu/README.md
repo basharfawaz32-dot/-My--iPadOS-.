@@ -20,3 +20,8 @@ drivers). For build instructions, architecture overview, and test commands, see
   root, `gpu-host`'s performance hint session (83–93 frames a second on a Home Screen drag
   without it, 100–109 with it), and the fewer bytes synced and copied in per frame (announced
   host writes).
+- [Samsung Xclipse (Exynos 2200 / 2400 / 2400e / 2500)](xclipse-exynos.md) — verified capability
+  baseline across Xclipse 920/940/950, root cause of the v0.4/v0.5 `cameracaptured` compile-stall
+  and RSS blowup, how pool fairness (`0017`), deferred compute pipeline creation (`0018`), and the
+  30-second per-helper Android compile cap (`0022`) work together, and skipping Turnip on
+  non-KGSL/non-Qualcomm devices.

@@ -59,11 +59,12 @@ Besides the device and build requirements ([README.md](../README.md),
   workgroups of 512), and the GPU then draws for the apps alone, the window server
   compositing on the CPU (`--gpu-not backboardd`, with fwprep's `idroid-restore-apps`).
   Tested on ARM Mali-G78 (Google Pixel 6 / Tensor, driver `v1.r54p3`), which a phone's
-  system cannot use (it blends into `R32Float`). Samsung Xclipse 940 (Exynos 2400 /
-  2400e, RDNA 3 mobile) is experimental: it has an offline `metal2vulkan` capability
-  profile (`samsung-xclipse-940`), pinned golden shader coverage, and a committed
-  hardware device record (`gpu/record/xclipse940.igdv`) in CI, while live on-device
-  rendering validation is still in progress;
+  system cannot use (it blends into `R32Float`). Samsung Xclipse 920 / 940 / 950 (Exynos
+  2200 / 2400 / 2400e / 2500) is experimental: it has an offline `metal2vulkan` capability
+  profile (`samsung-xclipse-940`), pinned golden shader coverage, and a committed hardware
+  device record (`gpu/record/xclipse940.igdv`) in CI, plus Android deferred compute pipeline
+  creation (`0018`) and a 30-second per-helper compile wall-time cap (`0022`); see
+  [docs/gpu/xclipse-exynos.md](../docs/gpu/xclipse-exynos.md);
 - [rustup](https://rustup.rs). The reims-vgpu working copy names its toolchain (a dated
   nightly, installed on first use); that toolchain needs the Android target:
   `rustup target add aarch64-linux-android` run inside `work/src/reims-vgpu`.
@@ -88,6 +89,9 @@ Where the device's own driver is below the floor and the package carries Turnip
 hooks and `libidroid_vulkan.so`, which `build-apk.sh` packs as native libraries), the host
 is started again with `--driver` on the package's library directory, and Turnip draws:
 the Adreno 740's case ([docs/gpu/adreno-740-turnip.md](../docs/gpu/adreno-740-turnip.md)).
+On non-Qualcomm / non-KGSL devices (such as Samsung Xclipse, ARM Mali, MediaTek, and
+Google Tensor), `Gpu.carriesTurnip()` skips Turnip probing, launch attempts, and Settings
+UI options ([docs/gpu/xclipse-exynos.md](../docs/gpu/xclipse-exynos.md)).
 `files/gpu-driver` keeps which driver the last host took a device with, tried first at
 the next boot while the package and the system are the same (an update of either tries the
 device's own driver first again). The `driver` part needs Meson, Python's mako, packaging and pyyaml, flex,
@@ -356,7 +360,11 @@ framebuffers without risking `VkImageView` handle aliasing.
 and `kRgfxAccelMethodTakeAnswers`) and `kRgfxKextFeatureSharedPipelines`
 (`kRgfxSubmitShared`, seeded from `RGFX_FEATURE_PIPELINE_ANSWERS` at startup)
 so repeated or cross-process pipeline creations do not stall clients on
-synchronous `kRgfxAccelMethodSubmit` round-trips.
+synchronous `kRgfxAccelMethodSubmit` round-trips. On Android,
+`gpu/patches/reims-vgpu/0022-Android-cap-a-compile-helper-at-thirty-seconds.patch`
+lowers each out-of-process stage compile helper's wall-time limit from the
+desktop 10-minute cap to 30 seconds while keeping the memory ceiling unchanged
+([docs/gpu/xclipse-exynos.md](../docs/gpu/xclipse-exynos.md)).
 
 ## What does not work yet
 
