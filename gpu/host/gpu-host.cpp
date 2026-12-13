@@ -419,6 +419,16 @@ struct GpuPerf {
   // scrolling. Never "reims-vgpu.grap" at render priority: Linux truncates a thread's comm
   // to 15 bytes, so the background shader compile pool ("reims-vgpu.graphics-compile-0..3")
   // shares that prefix and is no part of a frame; it is lowered instead.
+  // Measured on the same phone, a clean stop wrote the library's own counts: with the
+  // truncated-name threads at nice 10 the average finished pipeline took 254.9/256 = 1.00 ms,
+  // first-use waits totalled 21.1 ms (longest 8.7 ms), 321 of 8663 pipeline-create replies
+  // took over 16 ms (longest 248 ms), the display median over 0.5-3 s intervals was 17.1
+  // frames/s and there were 1502 presents. At nice 0 (same narrow pinning) the same counts
+  // were 240.0/268 = 0.90 ms, 1.5 ms of first-use waits (longest 0.6 ms), 64 of 8675 replies
+  // over 16 ms (longest 52 ms), 21.4 frames/s and 3254 presents. Lowering the truncated-name
+  // set therefore slows both compilation and frames: a submit inlines or waits for lane work
+  // under that shared name. So those threads keep nice 0 and every CPU; only the set below,
+  // whose kept name is complete on its own, is lowered and pinned off the fast cores.
   // QueueCreate bursts call this often: a full scan waits 500 ms after the last (the first
   // always scans), and a thread it has placed is not placed again unless its TID now names
   // another thread.
@@ -448,26 +458,15 @@ struct GpuPerf {
                                   strncmp(comm, "gpu-service", 11) == 0 ||
                                   strncmp(comm, "ImageReader-", 12) == 0 ||
                                   strncmp(comm, "display-link", 12) == 0;
-        // Background library work: threads that are not the window thread. They get
-        // the low priority. Only a name already complete within the 15 bytes Linux
-        // keeps also proves the thread does no frame work, and only those are pinned
-        // off the fast cores below.
-        const bool background = !frame_thread && (strncmp(comm, "reims-vgpu", 10) == 0 ||
-                                                  strncmp(comm, "m2v-reaper", 10) == 0 ||
-                                                  strncmp(comm, "m2v-blocks", 10) == 0);
-        // Pinning every background thread to the efficiency cores measured slower on
-        // a POCO F4 GT: the display fell from a median of 20.4 to 11.9 frames/s and
-        // Submit (selector 0x105) rose from 1.46 to 2.59 ms a call. The reason is
-        // the truncated name: "reims-vgpu.grap" is the compile pool
-        // ("reims-vgpu.graphics-compile-*") and the frame-carrying lanes alike
-        // ("reims-vgpu.graphics-lane-*", "-queue-*"), whose work a submit inlines
-        // or waits for. Off the fast cores they held the submit up. So the pinned
-        // set is only what the kept name identifies on its own: the runtime's
-        // reaper and block threads and the gauge thread. The rest keep every CPU
-        // and lose only on priority, as before.
+        // Only threads a full kept name identifies get the low placement: the runtime's
+        // reaper and block threads (complete names) and the gauge thread (its 15 kept
+        // bytes). Every other reims-vgpu thread keeps its priority and CPUs: the
+        // truncated name also covers lane and queue threads a submit waits for, and
+        // lowering them measured slower above.
         const bool background_pinned = strncmp(comm, "m2v-reaper", 10) == 0 ||
                                        strncmp(comm, "m2v-blocks", 10) == 0 ||
                                        strncmp(comm, "reims-vgpu-gaug", 15) == 0;
+        const bool background = !frame_thread && background_pinned;
         if (frame_thread) {
           auto it = boosted_.find(tid);
           if (it == boosted_.end() || it->second != comm) {
@@ -477,7 +476,7 @@ struct GpuPerf {
         } else if (background) {
           auto it = lowered_.find(tid);
           if (it == lowered_.end() || it->second != comm) {
-            if (boost_tid(tid, 10, false, background_pinned)) lowered_[tid] = comm;
+            if (boost_tid(tid, 10, false, true)) lowered_[tid] = comm;
           }
           boosted_.erase(tid);
         }
