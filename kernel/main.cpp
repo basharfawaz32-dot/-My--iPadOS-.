@@ -210,9 +210,11 @@ int main(int argc, char** argv) {
     snprintf(mode, sizeof mode, "%ux%u@%u\n", phone.panel_width, phone.panel_height,
              identity::display_scale());
     std::string d(root);
+    while (d.size() > 1 && d.back() == '/') d.pop_back();
     size_t slash = d.find_last_of('/');
-    if (slash != std::string::npos) d.resize(slash);
-    const std::string marker = d + "/display-mode";
+    if (slash != std::string::npos) d.resize(slash ? slash : 1);
+    else d = ".";
+    const std::string marker = (d == "/" ? "" : d) + "/display-mode";
     char last[48] = {};
     if (FILE* f = fopen(marker.c_str(), "r")) {
       if (!fgets(last, sizeof last, f)) last[0] = 0;
@@ -222,10 +224,11 @@ int main(int argc, char** argv) {
       const std::string cache = std::string(root) +
           "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache"
           "/Library/Caches/com.apple.MobileGestalt.plist";
-      unlink(cache.c_str());
-      if (FILE* f = fopen(marker.c_str(), "w")) {
-        fputs(mode, f);
-        fclose(f);
+      if (unlink(cache.c_str()) == 0 || errno == ENOENT) {
+        if (FILE* f = fopen(marker.c_str(), "w")) {
+          fputs(mode, f);
+          fclose(f);
+        }
       }
     }
   }
