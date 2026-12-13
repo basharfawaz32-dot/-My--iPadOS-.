@@ -119,6 +119,7 @@ final class Gpu {
                 if (!hasMacBundle) return Collections.emptyList();
             }
             List<Driver> order = drivers(c, home);
+            List<String> chosen = device.ios() ? chosen(c, home) : Collections.emptyList();
             log.delete();
             boolean watch = device == Device.WATCH;
             boolean hasPanvk = hasDriver(c, Driver.PANVK);
@@ -135,6 +136,7 @@ final class Gpu {
                 List<String> cmd = new ArrayList<>();
                 cmd.add(host.getPath());
                 cmd.addAll(driver(c, drv));
+                cmd.addAll(chosen);
                 List<String> flags = Kernel.lines(new File(home, "gpu-host.args"));
                 if (flags.isEmpty()) cmd.add("-v"); else cmd.addAll(flags);
                 // The pictures are the guest's panel (--mode): the app lays the panel out by
@@ -215,6 +217,27 @@ final class Gpu {
         boolean cpuRendering() {
             return this == SERVICES || this == NO_HOST || this == REFUSED;
         }
+    }
+
+    /** The host's options by what was chosen in iOS's Settings: ikernel says them, one a line. */
+    private static List<String> chosen(Context c, File home) {
+        List<String> options = new ArrayList<>();
+        try {
+            Process p = new ProcessBuilder(c.getApplicationInfo().nativeLibraryDir + "/libikernel.so",
+                    "--root", new File(home, "root").getPath(), "--settings", "gpu-host").start();
+            p.getOutputStream().close();
+            try (java.io.BufferedReader in = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(p.getInputStream(), java.nio.charset.StandardCharsets.UTF_8))) {
+                for (String line; (line = in.readLine()) != null; ) options.add(line);
+            }
+            if (p.waitFor() == 0) return options;
+            Log.w(TAG, "ikernel --settings failed: the GPU's host starts with its defaults");
+        } catch (IOException e) {
+            Log.w(TAG, "no settings for the GPU's host", e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        return Collections.emptyList();
     }
 
     /**

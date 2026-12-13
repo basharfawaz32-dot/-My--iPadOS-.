@@ -24,7 +24,9 @@ R=build/registry/System/Library/Caches/idroid
 for f in registry.bin registry.version DeviceTree; do adb push -q "$R/$f" "$D/root/System/Library/Caches/idroid/$f" >/dev/null; done
 scripts/install-dns.sh
 scripts/prepare-data.sh >/dev/null
-adb shell "$DEV/fwprep settings -root $D/root"
+# Without Restart iOS: nothing here starts iOS again after it ended.
+adb shell "$DEV/fwprep settings -root $D/root -platform shell" ||
+  echo "boot.sh: iOS's Settings have no section iDroid, or an old one (see above)" >&2
 scripts/install-audio.sh
 scripts/install-installer.sh
 adb forward tcp:27042 tcp:27042 >/dev/null
