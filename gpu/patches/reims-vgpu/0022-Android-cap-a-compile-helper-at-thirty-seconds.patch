@@ -1,0 +1,101 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "google-labs-stitch[bot]"
+ <315546542+google-labs-stitch[bot]@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 08:11:59 +0000
+Subject: [PATCH] Android: cap a compile helper at thirty seconds
+
+Desktop hosts cap a stage compile helper at ten minutes (Limits::of_host()),
+which on Android leaves a wedged mobile Vulkan driver compile holding a helper
+seat and CPU core for far too long before recording a StageBreach::Time.
+
+Lower the Android compile helper wall-time limit to 30 seconds (ANDROID_TIME)
+while leaving the memory cap and non-Android caps unchanged. Factor the limit
+selection into helper_limits_for(android: bool) so Linux host unit tests
+exercise both the Android and desktop configurations alongside helper_limits().
+
+Upstream-Status: Pending
+Signed-off-by: Baran Yilmaz <gereksiz343575@gmail.com>
+---
+ .../src/rt_platform/stage.rs                  | 47 +++++++++++++++++--
+ 1 file changed, 43 insertions(+), 4 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/stage.rs b/crates/reims-vgpu-vulkan/src/rt_platform/stage.rs
+index 50ee1e64a812894fdd8c619f484e8c773c6dc34e..6bdb20e9d511edd13871b90a01d31e44df08c569 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/stage.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/stage.rs
+@@ -71,6 +71,7 @@ use std::io::Write as _;
+ use std::process::{ChildStdin, ChildStdout, ExitCode};
+ use std::sync::Arc;
+ use std::sync::atomic::{AtomicBool, Ordering};
++use std::time::Duration;
+ 
+ use ash::vk;
+ use metal2vulkan_runtime as rt;
+@@ -184,10 +185,31 @@ pub(crate) fn fills(device: rt::Device, uuid: [u8; 16]) -> StageFills<StageKey>
+     ))
+ }
+ 
++/// The longest an Android compile helper may run, in wall time from its start.
++///
++/// Desktop hosts allow ten minutes (`Limits::of_host()`), which on mobile leaves a wedged driver
++/// compile occupying a helper seat and CPU core for far too long before recording a time breach.
++const ANDROID_TIME: Duration = Duration::from_secs(30);
++
++/// A compile helper's caps for a target that is (`android == true`) or is not Android: the host's
++/// memory ceiling, with Android's wall-time cap lowered to [`ANDROID_TIME`].
++fn helper_limits_for(android: bool) -> Limits {
++    let mut limits = Limits::of_host();
++    if android {
++        limits.time = ANDROID_TIME;
++    }
++    limits
++}
++
++/// A compile helper's caps on this target ([`helper_limits_for`]).
++fn helper_limits() -> Limits {
++    helper_limits_for(cfg!(target_os = "android"))
++}
++
+ /// What runs the helper of a device whose `deviceUUID` is `uuid`: the program [`HELPER`] beside
+-/// the process's executable, given the UUID in hex, at the host's caps, taking one of the host's
+-/// seats, whose guard is [`LOCK`] in the library's cache directory, which it makes where it is
+-/// missing.
++/// the process's executable, given the UUID in hex, at this target's caps ([`helper_limits`]),
++/// taking one of the host's seats, whose guard is [`LOCK`] in the library's cache directory, which
++/// it makes where it is missing.
+ ///
+ /// Err: why there is no helper to run, as said.
+ fn helper_run(uuid: [u8; 16]) -> Result<HelperRun, String> {
+@@ -208,7 +230,7 @@ fn helper_run(uuid: [u8; 16]) -> Result<HelperRun, String> {
+         program,
+         args: vec![OsString::from(hex(&uuid))],
+         envs: Vec::new(),
+-        limits: Limits::of_host(),
++        limits: helper_limits(),
+         seats: Seats::of_host(dir.join(LOCK)),
+         label: String::new(),
+     })
+@@ -932,6 +954,23 @@ mod tests {
+         assert!(why.contains(HELPER), "{why}");
+     }
+ 
++    /// An Android compile helper's wall-time cap is 30 seconds while keeping the host's memory
++    /// cap; non-Android targets keep both of the host's caps, and `helper_limits()` matches the
++    /// active target.
++    #[test]
++    fn android_compile_helper_caps_time_at_thirty_seconds() {
++        let host = Limits::of_host();
++        let android = helper_limits_for(true);
++        assert_eq!(android.time, Duration::from_secs(30));
++        assert_eq!(android.memory, host.memory);
++
++        let desktop = helper_limits_for(false);
++        assert_eq!(desktop.time, host.time);
++        assert_eq!(desktop.memory, host.memory);
++
++        assert_eq!(helper_limits(), helper_limits_for(cfg!(target_os = "android")));
++    }
++
+     /// The helper's argument names its device's `deviceUUID` in hex, and an argument that names
+     /// none is refused, said so.
+     #[test]
