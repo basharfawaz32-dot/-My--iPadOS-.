@@ -126,6 +126,7 @@ void probe_add(uint64_t addr, int hits, int reg = -1, int64_t off = 0, int64_t o
 void probes_arm();
 void poke_add(uint64_t addr, uint32_t insn);
 void probes_enable(bool on);
+bool probes_configured();
 extern uint32_t g_probe_after;
 void probe_tick();  // every trap: arms the probes at the program's 2000th
 void install_seccomp();

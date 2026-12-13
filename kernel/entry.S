@@ -78,6 +78,37 @@ idroid_enter_guest_regs:
     .globl idroid_fast_svc_entry
     .type idroid_fast_svc_entry, %function
 idroid_fast_svc_entry:
+    // Zero-context-save fast path for mach_absolute_time (-3) and mach_continuous_time (-4).
+    // Preserves NZCV, TPIDR_EL0, SP, Q0..Q31, and all GPRs except x0 (result).
+    ldr  w16, [x17, #TH_TMP16]
+    add  w15, w16, #3
+    cbz  w15, .Lfast_time
+    add  w15, w16, #4
+    cbz  w15, .Lfast_time
+    b    .Lfast_svc_slow
+
+.Lfast_time:
+    adrp x15, g_fast_time_mode
+    ldr  w15, [x15, :lo12:g_fast_time_mode]
+    cbz  w15, .Lfast_svc_slow
+    isb
+    mrs  x0, cntvct_el0
+    adrp x16, g_fast_time_boot_cnt
+    ldr  x16, [x16, :lo12:g_fast_time_boot_cnt]
+    sub  x0, x0, x16
+    sub  w15, w15, #1
+    cbz  w15, .Lfast_time_add_base
+    add  x0, x0, x0, lsr #2
+.Lfast_time_add_base:
+    movz x15, #0x3600
+    movk x15, #0x016e, lsl #16
+    add  x0, x0, x15
+    ldr  x15, [x17, #TH_TMP15]
+    ldr  x16, [x17, #TH_TMP16]
+    ldr  x17, [x17, #TH_FAST_MC + MC_PC]
+    br   x17
+
+.Lfast_svc_slow:
     add x16, x17, #TH_FAST_MC           // x16 = &th->fast_uc.uc_mcontext
     stp x0,  x1,  [x16, #MC_REGS + 0*8]
     stp x2,  x3,  [x16, #MC_REGS + 2*8]
