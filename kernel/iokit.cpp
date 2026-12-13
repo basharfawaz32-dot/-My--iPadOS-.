@@ -1400,7 +1400,7 @@ bool prepare_picture(uint32_t swap_id, uint32_t surface_id, hostlink::Picture* p
   uint64_t tail_rows = 0;
   const bool valid_layout =
       w && h && w <= 8192 && h <= 8192 && (rgba16f || lay.bytes_per_element == 4) &&
-      lay.plane_count == 0 && lay.element_width == 1 && lay.element_height == 1 &&
+      lay.plane_count == 0 && lay.offset == 0 && lay.element_width == 1 && lay.element_height == 1 &&
       lay.bytes_per_row >= row_bytes &&
       !__builtin_mul_overflow(uint64_t{h - 1}, lay.bytes_per_row, &tail_rows) &&
       tail_rows <= lay.alloc_size && row_bytes <= lay.alloc_size - tail_rows;
