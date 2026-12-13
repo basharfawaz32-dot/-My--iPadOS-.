@@ -26,7 +26,7 @@
 // smaller limit for graphics pipeline sessions. Some devices refuse the full set (47 threads
 // on a OnePlus CPH2651) but accept the advertised count (5). After a refusal, try that count if
 // smaller, then halve down to one. Prefer the thread reporting the frame, then the frame-critical
-// pipeline threads (`reims-vgpu.wind`, `m2v-submit`, `m2v-complete`, `gpu-service`,
+// pipeline threads (`reims-vgpu.wind`, `m2v-submit`, `m2v-complete`, `rvg-walk`, `gpu-service`,
 // `display-link`), then the host's own threads, then the library's background workers (its
 // shader compile pool): under a cap of five the window thread must not fall behind them.
 //
@@ -151,7 +151,7 @@ class FrameHint {
   }
 
   // What `tid` is, from one comm read: `reims-vgpu.wind` draws the window; the translator's
-  // submit and completion threads and this host's service and display threads carry the frame;
+  // decode, submit and completion threads and this host's service and display threads carry the frame;
   // the rest of the library's threads wait on the host's calls (its compile pool and queues,
   // cut to the 15 bytes a thread's name keeps).
   static ThreadKind thread_kind(int32_t tid) {
@@ -159,7 +159,8 @@ class FrameHint {
     if (!thread_comm(tid, comm)) return ThreadKind::kHost;
     if (strncmp(comm, "reims-vgpu.wind", 15) == 0) return ThreadKind::kWindow;
     if (strncmp(comm, "m2v-submit", 10) == 0 || strncmp(comm, "m2v-complete", 12) == 0 ||
-        strncmp(comm, "gpu-service", 11) == 0 || strncmp(comm, "display-link", 12) == 0)
+        strncmp(comm, "gpu-service", 11) == 0 || strncmp(comm, "display-link", 12) == 0 ||
+        strncmp(comm, "rvg-walk\n", 9) == 0)
       return ThreadKind::kFrame;
     if (strncmp(comm, "reims-vgpu", 10) == 0) return ThreadKind::kLibrary;
     return ThreadKind::kHost;
