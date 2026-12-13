@@ -509,3 +509,121 @@ func TestMacCodePatchesAppliedAndNotRestored(t *testing.T) {
 		t.Fatal("saveAppsRestore wrote apps restore file for non-GPU-restorable macOS cache")
 	}
 }
+
+func TestWallpaperMetadataPreparationPaths(t *testing.T) {
+	// The two addresses the PhotosFormats patch is made at. It is applied to PhotosPosterProvider's
+	// private mappings alone, so the cache on disk must keep the words it was shipped with: the
+	// test writes known ones there, inside mappings the header declares, and every preparation
+	// path has to leave them as they are. The cache is sparse - a header and the two pages the
+	// patch sites fall in.
+	const (
+		proxy    = 0x1b41a920c
+		exporter = 0x1b41b2574
+		marker   = 0x5eed1234
+		page     = 0x1000
+		size     = exporter + 2*page
+	)
+	uuid := []byte{0x20, 0x31, 0xcc, 0x2c, 0xa3, 0x38, 0x37, 0x4f,
+		0xac, 0x86, 0xd0, 0x4d, 0x7e, 0x4b, 0x2b, 0x5c}
+	writeCache := func(dir string, id []byte) {
+		t.Helper()
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.Create(filepath.Join(dir, "dyld_shared_cache_arm64e"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if err := f.Truncate(size); err != nil {
+			t.Fatal(err)
+		}
+		hdr := make([]byte, 0x1000)
+		copy(hdr, "dyld_v1  arm64e")
+		binary.LittleEndian.PutUint32(hdr[0x10:], 0x800) // mappingOffset
+		binary.LittleEndian.PutUint32(hdr[0x14:], 2)     // mappingCount
+		put := func(at int, address, length, fileOffset uint64) {
+			b := hdr[at : at+32]
+			binary.LittleEndian.PutUint64(b[0:], address)
+			binary.LittleEndian.PutUint64(b[8:], length)
+			binary.LittleEndian.PutUint64(b[16:], fileOffset)
+			binary.LittleEndian.PutUint32(b[24:], 5) // maxProt
+			binary.LittleEndian.PutUint32(b[28:], 5) // initProt
+		}
+		put(0x800, proxy&^0xfff, page, proxy&^0xfff)
+		put(0x800+32, exporter&^0xfff, page, exporter&^0xfff)
+		copy(hdr[0x58:], id)
+		if _, err := f.WriteAt(hdr, 0); err != nil {
+			t.Fatal(err)
+		}
+		word := make([]byte, 4)
+		binary.LittleEndian.PutUint32(word, marker)
+		for _, off := range []int64{proxy, exporter} {
+			if _, err := f.WriteAt(word, off); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	readPatchSites := func(dir string) [2]uint32 {
+		t.Helper()
+		f, err := os.Open(filepath.Join(dir, "dyld_shared_cache_arm64e"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		var got [2]uint32
+		for i, off := range []int64{proxy, exporter} {
+			b := make([]byte, 4)
+			if _, err := f.ReadAt(b, off); err != nil {
+				t.Fatal(err)
+			}
+			got[i] = binary.LittleEndian.Uint32(b)
+		}
+		return got
+	}
+	readMetadata := func(dir string) []byte {
+		t.Helper()
+		got, err := os.ReadFile(filepath.Join(dir, wallpaperCacheMetadata))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	fresh, patchOnly, upgrade := t.TempDir(), t.TempDir(), t.TempDir()
+	upgradeCache := filepath.Join(upgrade, "private/preboot/Cryptexes/OS", iosCacheDir)
+	for _, dir := range []string{fresh, patchOnly, upgradeCache} {
+		writeCache(dir, uuid)
+	}
+	if err := prepareCache(fresh, Options{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := patchCache(patchOnly); err != nil {
+		t.Fatal(err)
+	}
+	if err := refreshWallpaperCacheMetadata(upgrade); err != nil {
+		t.Fatal(err)
+	}
+	want := readMetadata(fresh)
+	if len(want) != 264 || string(want[:8]) != "IDRJPEG1" ||
+		le.Uint64(want[32:]) != 0x1b41a920c || le.Uint32(want[248:]) != 0xf0165188 {
+		t.Fatalf("unexpected process patch metadata: %x", want)
+	}
+	for _, dir := range []string{fresh, patchOnly, upgradeCache} {
+		if got := readMetadata(dir); string(got) != string(want) {
+			t.Fatalf("%s produced different metadata", dir)
+		}
+		if got := readPatchSites(dir); got != [2]uint32{marker, marker} {
+			t.Fatalf("%s left the wallpaper patch in the cache on disk: %x", dir, got)
+		}
+	}
+	other := t.TempDir()
+	otherUUID := append([]byte(nil), uuid...)
+	otherUUID[0] ^= 1
+	writeCache(other, otherUUID)
+	if err := patchCache(other); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(other, wallpaperCacheMetadata)); !os.IsNotExist(err) {
+		t.Fatalf("unexpected metadata for another cache: %v", err)
+	}
+}

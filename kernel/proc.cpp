@@ -37,6 +37,7 @@
 #include "signals.h"
 #include "threads.h"
 #include "vm.h"
+#include "wallpaper_jpeg.h"
 
 namespace idroid {
 extern char g_exe_path[1024];
@@ -221,7 +222,7 @@ bool only_matches(const char* gpath) {
   return false;
 }
 
-// The strings added to a program's environment, into `out` (room for 17): the --guest-env
+// The strings added to a program's environment, into `out` (room for 19): the --guest-env
 // ones, or none of them when --only names other programs (some daemons do not survive a
 // changed environment), and the panel's, which every program gets. Returns how many.
 int guest_env(const char* gpath, const char** out) {
@@ -237,6 +238,12 @@ int guest_env(const char* gpath, const char** out) {
         replaced = strncmp(g_guest_env[i], g_guest_env[j], len) == 0;
       if (!replaced) out[n++] = g_guest_env[i];
     }
+  // A host test links this file without the encoder, which is a guest object built only for the
+  // device: the reference is weak, so the call is skipped where the encoder is absent.
+  if (wallpaper_jpeg::applies && wallpaper_jpeg::applies(gpath)) {
+    out[n++] = "CI_LOSSLESS_COMPRESSED_INTERMEDIATES=0";
+    out[n++] = "CI_LOSSY_COMPRESSED_INTERMEDIATES=0";
+  }
   if (g_panel_env) out[n++] = g_panel_env;
   return n;
 }
@@ -381,6 +388,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
     if (trap::entitlement(path_buf, key, value, sizeof value) && strcmp(value, "temporary-sandbox")) profile = true;
   if (trap::entitlement(path_buf, "com.apple.private.security.container-required", value, sizeof value)) profile = true;
   if (profile) set_sandboxed();
+  wallpaper_jpeg::install(path_buf);
   probes_enable(only_matches(path_buf));
   ThreadHost* th = current_thread();
   if (!th) th = thread_prepare();
@@ -743,7 +751,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     }
   }
   char** argv = copy_strings(a[3]);
-  const char* added[17];
+  const char* added[19];
   const int nadded = guest_env(gpath, added);
   char** envp = copy_strings(a[4], added, nadded);
   if (!spawn_container[0] && envp) {
@@ -1056,7 +1064,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   char path_copy[1024];
   snprintf(path_copy, sizeof path_copy, "%s", gpath);
   char** argv = copy_strings(a[1]);
-  const char* added[17];
+  const char* added[19];
   const int nadded = guest_env(gpath, added);
   char** envp = copy_strings(a[2], added, nadded);
   // Other threads of the old image end with it (exec keeps only the calling thread).

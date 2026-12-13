@@ -17,6 +17,7 @@ struct SharedCache {
   uint64_t dynamic_offset = 0, dynamic_size = 0;
 };
 extern SharedCache g_cache;
+bool cache_readonly_range(uint64_t address, uint64_t size);
 extern uint32_t g_platform;  // LC_BUILD_VERSION platform: 1 macOS, 2 iOS
 inline bool is_macos() { return g_platform == 1; }
 

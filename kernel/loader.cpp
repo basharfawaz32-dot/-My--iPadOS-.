@@ -27,6 +27,7 @@
 #include "signals.h"
 #include "trap.h"
 #include "vm.h"
+#include "wallpaper_jpeg.h"
 
 namespace idroid::loader {
 
@@ -588,6 +589,13 @@ const char* shared_cache_dir() {
   return found = kDirs[0];
 }
 
+bool cache_readonly_range(uint64_t address, uint64_t size) {
+  if (address < g_cache.base || !vm::range_in_guest(address, size)) return false;
+  for (int i = 0; i < g_nro_ranges; ++i)
+    if (address >= g_ro_ranges[i].lo && address + size <= g_ro_ranges[i].hi) return true;
+  return false;
+}
+
 void map_shared_cache(const char* guest_dir) {
   g_nknown = 0;
   g_cache = SharedCache{};
@@ -612,6 +620,7 @@ void map_shared_cache(const char* guest_dir) {
     map_cache_file(p, false);
   }
   closedir(d);
+  wallpaper_jpeg::load_metadata(host);
   if (gpu::present()) {
     // An iPad's QuartzCore is the phone's, at the phone's addresses (restore_metal_compositor
     // looks before it writes). macOS has no CPU-only QuartzCore patches to undo.

@@ -106,6 +106,104 @@ var codePatches = []codePatch{
 		words: []uint32{0xD503201F}}, // tbz -> nop
 }
 
+// This PhotosFormats patch is applied only in PhotosPosterProvider's private cache
+// mappings. fwprep supplies the code changes and the Darwin helper's address table
+// so the transformed cache on disk remains usable by other PhotosFormats clients.
+const wallpaperCacheUUID = "2031cc2ca338374fac86d04d7e4b2b5c"
+const wallpaperCacheMetadata = "idroid-wallpaper-jpeg"
+
+func saveWallpaperCacheMetadata(dir string) error {
+	f, err := os.Open(filepath.Join(dir, "dyld_shared_cache_arm64e"))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	var uuid [16]byte
+	if _, err := f.ReadAt(uuid[:], 0x58); err != nil {
+		return nil // no complete cache header
+	}
+	if fmt.Sprintf("%x", uuid) != wallpaperCacheUUID {
+		return nil
+	}
+	const proxy = 0x1b41a920c
+	const exporter = 0x1b41b2574
+	const jpegType = 0x1e0bdcdb8
+	delta := uint32((jpegType >> 12) - (proxy >> 12))
+	proxyWords := [4]uint32{
+		0x90000008 | (delta&3)<<29 | ((delta&0x1fffff)>>2)<<5,
+		0xf9400100 | ((jpegType&0xfff)/8)<<10,
+		0xd503201f, // nop
+		0,
+	}
+	out := append([]byte("IDRJPEG1"), uuid[:]...)
+	for _, address := range [...]uint64{
+		0x180000000, proxy, exporter,
+		// Match WallpaperJpegAPI in guest/wallpaper/jpeg_abi.h.
+		0x1b0f1abc0, // cvPixelFormat
+		0x1b0f2107c, // cvWidth
+		0x1b0f210d4, // cvHeight
+		0x1b0f320e0, // cvLock
+		0x1b0f32450, // cvBase
+		0x1b0f35cf4, // cvStride
+		0x1b0f328e0, // cvPlaneCount
+		0x1b0f31e30, // cvPlaneBase
+		0x1b0f3281c, // cvPlaneStride
+		0x1b0f323b8, // cvPlaneHeight
+		0x180551938, // libcMalloc
+		0x183b2c4f0, // cgDeviceRGB
+		0x183b32160, // cgBitmapCreate
+		0x183b53288, // cgBitmapImage
+		0x18067c96c, // cfMutableData
+		0x1878a7924, // cgDestination
+		0x1e27dd398, // jpegTypeIdentifier
+		0x1878a70e8, // cgAddImage
+		0x187892600, // cgFinalize
+		0x180620f18, // cfDataLength
+		0x180620f70, // cfDataBytes
+		0x1807740d0, // cfWriteURL
+		0x180601c70, // cfRelease
+		0x180549494, // libcFree
+		0x1b0f32164, // cvUnlock
+	} {
+		out = le.AppendUint64(out, address)
+	}
+	for _, word := range proxyWords {
+		out = le.AppendUint32(out, word)
+	}
+	path := filepath.Join(dir, wallpaperCacheMetadata)
+	if old, err := os.ReadFile(path); err == nil && bytes.Equal(old, out) {
+		return nil
+	}
+	return writeFileAtomic(path, out)
+}
+
+func finishCachePatches(dir string) error {
+	if err := saveRestoreFiles(dir); err != nil {
+		return err
+	}
+	return saveWallpaperCacheMetadata(dir)
+}
+
+// A phone upgraded in place only needs the metadata. Its cache pages and Data
+// volume are left alone.
+func refreshWallpaperCacheMetadata(root string) error {
+	for _, dir := range []string{
+		filepath.Join(root, "private/preboot/Cryptexes/OS", iosCacheDir),
+		filepath.Join(root, "private/preboot/Cryptexes/OS", macCacheDir),
+		filepath.Join(root, iosCacheDir),
+	} {
+		if _, err := os.Stat(filepath.Join(dir, "dyld_shared_cache_arm64e")); err == nil {
+			return saveWallpaperCacheMetadata(dir)
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
+}
+
 var le = binary.LittleEndian
 
 type mapping struct {
@@ -760,7 +858,7 @@ func prepareCache(dir string, o Options, progress func(done, total int)) error {
 	if failure != nil {
 		return failure
 	}
-	return saveRestoreFiles(dir)
+	return finishCachePatches(dir)
 }
 
 // The standalone cache command knows the UUID before any worker starts. During
@@ -856,7 +954,7 @@ func patchCache(dir string) error {
 			return fmt.Errorf("%s: %w", filepath.Base(p), err)
 		}
 	}
-	return saveRestoreFiles(dir)
+	return finishCachePatches(dir)
 }
 
 // A watch's root prepared by an older fwprep gets the code patches added since, before a
