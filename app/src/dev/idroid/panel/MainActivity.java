@@ -3,13 +3,19 @@
 package dev.idroid.panel;
 
 import android.app.Activity;
+import android.content.Intent;
 import android.os.Build;
 import android.os.Bundle;
+import android.view.DisplayCutout;
+import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
+import android.widget.FrameLayout;
+import android.widget.ImageButton;
+import android.widget.LinearLayout;
 import android.window.BackEvent;
 import android.window.OnBackAnimationCallback;
 import android.window.OnBackInvokedDispatcher;
@@ -34,6 +40,9 @@ public final class MainActivity extends Activity {
     private float sentVolume = -1;   // what the phone last told iOS
     private volatile long guestAt;   // when iOS's last came
     private PanelView panel;
+    private LinearLayout panelControls;
+    private ImageButton switchButton;
+    private final Runnable refreshSwitchButton = this::refreshSwitchButton;
     private GuestQuickActions quickActions;
     private HomeReady homeReady;
     private boolean watch;
@@ -59,6 +68,91 @@ public final class MainActivity extends Activity {
         macControls = new MacControls(this, () -> link);
         all.addView(macControls);
         return all;
+    }
+
+    private View withPanelControls(View guest) {
+        FrameLayout root = new FrameLayout(this);
+        // Keep guest gestures routed to the view that received the first finger.
+        root.setMotionEventSplittingEnabled(false);
+        root.addView(guest);
+
+        Ui ui = new Ui(this);
+        int size = ui.dp(48);
+        int margin = ui.dp(12);
+        panelControls = new LinearLayout(this);
+        panelControls.setVisibility(isInPictureInPictureMode() ? View.GONE : View.VISIBLE);
+
+        switchButton = panelButton(R.drawable.nav_switch, R.string.settings_device_switch_button);
+        switchButton.setBackground(ui.sheet(size / 2));
+        switchButton.setVisibility(View.GONE);
+        switchButton.setOnClickListener(v -> SettingsActivity.showDeviceSwitcher(this));
+        LinearLayout.LayoutParams switchPosition = new LinearLayout.LayoutParams(size, size);
+        switchPosition.setMarginEnd(ui.dp(8));
+        panelControls.addView(switchButton, switchPosition);
+
+        ImageButton settings = panelButton(R.drawable.ic_shortcut_settings, R.string.settings_title);
+        settings.setBackground(null);
+        settings.setOnClickListener(v -> openSettings());
+        panelControls.addView(settings, new LinearLayout.LayoutParams(size, size));
+        FrameLayout.LayoutParams position = new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, size, Gravity.TOP | Gravity.END);
+        position.topMargin = margin;
+        position.setMarginEnd(margin);
+        root.addView(panelControls, position);
+        if (Build.VERSION.SDK_INT >= 28) insetPanelControls(root, position, margin);
+        return root;
+    }
+
+    private ImageButton panelButton(int icon, int title) {
+        ImageButton button = new ImageButton(this);
+        button.setImageResource(icon);
+        button.setScaleType(android.widget.ImageView.ScaleType.CENTER);
+        button.setPadding(0, 0, 0, 0);
+        button.setContentDescription(getString(title));
+        button.setTooltipText(getString(title));
+        return button;
+    }
+
+    private void refreshSwitchButton() {
+        if (switchButton == null) return;
+        switchButton.removeCallbacks(refreshSwitchButton);
+        Device current = Device.current(this);
+        boolean available = false;
+        for (Device device : Device.listed()) {
+            if (device != current && device.firmwareReady(this)) {
+                available = true;
+                break;
+            }
+        }
+        switchButton.setVisibility(available ? View.VISIBLE : View.GONE);
+        if (resumed && !available && DownloadService.batchRunning() && !isInPictureInPictureMode())
+            switchButton.postDelayed(refreshSwitchButton, 1500);
+    }
+
+    @android.annotation.TargetApi(28)
+    private void insetPanelControls(FrameLayout root, FrameLayout.LayoutParams position, int margin) {
+        root.setOnApplyWindowInsetsListener((view, insets) -> {
+            DisplayCutout cutout = insets.getDisplayCutout();
+            int top = margin;
+            int end = margin;
+            if (cutout != null) {
+                top += cutout.getSafeInsetTop();
+                end += view.getLayoutDirection() == View.LAYOUT_DIRECTION_RTL
+                        ? cutout.getSafeInsetLeft() : cutout.getSafeInsetRight();
+            }
+            if (position.topMargin != top || position.getMarginEnd() != end) {
+                position.topMargin = top;
+                position.setMarginEnd(end);
+                panelControls.setLayoutParams(position);
+            }
+            return insets;
+        });
+    }
+
+    void openSettings() {
+        if (Build.VERSION.SDK_INT >= 31 && Device.current(this) == Device.PHONE && hasPip(this)
+                && wantsPip()) setPipParams(false);
+        startActivity(new Intent(this, SettingsActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_USER_ACTION));
     }
 
     private final Runnable reapplyImmersive = () -> {
@@ -95,13 +189,12 @@ public final class MainActivity extends Activity {
         link = new PanelLink(panel, this);
         panel.setLink(link);
         if (device.ios()) homeReady = new HomeReady(this, panel);
-        if (watch) setContentView(withWatchCase(panel));
-        else if (mac) setContentView(withMacControls(panel));
-        else if (device == Device.PAD) setContentView(panel.withZoomButton());
-        else {
-            setContentView(panel);
-            if (hasPip(this)) panel.onLayout(this::updatePip);
-        }
+        View guest = panel;
+        if (watch) guest = withWatchCase(panel);
+        else if (mac) guest = withMacControls(panel);
+        else if (device == Device.PAD) guest = panel.withZoomButton();
+        else if (hasPip(this)) panel.onLayout(this::updatePip);
+        setContentView(withPanelControls(guest));
         if (Build.VERSION.SDK_INT >= 30) installImmersiveInsetsListener();
         applyImmersiveMode();
         if (Build.VERSION.SDK_INT >= 34) followBackGestures();
@@ -329,7 +422,7 @@ public final class MainActivity extends Activity {
     }
 
     // Use the displayed panel, excluding any letterboxing. The guest keeps its boot geometry.
-    private android.app.PictureInPictureParams pipParams() {
+    private android.app.PictureInPictureParams pipParams(boolean autoEnter) {
         android.app.PictureInPictureParams.Builder b = new android.app.PictureInPictureParams.Builder();
         android.graphics.RectF bounds = new android.graphics.RectF();
         panel.screen(bounds);
@@ -347,14 +440,18 @@ public final class MainActivity extends Activity {
             b.setAspectRatio(new android.util.Rational(Math.max(4200, Math.min(23800, ratio)), 10000));
             if (!source.isEmpty()) b.setSourceRectHint(source);
         }
-        if (Build.VERSION.SDK_INT >= 31) b.setAutoEnterEnabled(wantsPip());
+        if (Build.VERSION.SDK_INT >= 31) b.setAutoEnterEnabled(autoEnter);
         return b.build();
     }
 
     private void updatePip() {
         if (Build.VERSION.SDK_INT < 31 || !resumed || panel == null || watch || !hasPip(this)
                 || isFinishing() || isDestroyed() || isInPictureInPictureMode()) return;
-        try { setPictureInPictureParams(pipParams()); }
+        setPipParams(wantsPip());
+    }
+
+    private void setPipParams(boolean autoEnter) {
+        try { setPictureInPictureParams(pipParams(autoEnter)); }
         catch (IllegalStateException | IllegalArgumentException e) { android.util.Log.w("iDroid", "PiP unavailable", e); }
     }
 
@@ -363,7 +460,7 @@ public final class MainActivity extends Activity {
         super.onUserLeaveHint();
         if (Build.VERSION.SDK_INT >= 31 || panel == null || watch || isFinishing()
                 || isInPictureInPictureMode() || !hasPip(this) || !wantsPip()) return;
-        try { enterPictureInPictureMode(pipParams()); }
+        try { enterPictureInPictureMode(pipParams(false)); }
         catch (IllegalStateException | IllegalArgumentException e) { android.util.Log.w("iDroid", "PiP unavailable", e); }
     }
 
@@ -377,6 +474,7 @@ public final class MainActivity extends Activity {
     public void onPictureInPictureModeChanged(boolean small, android.content.res.Configuration config) {
         super.onPictureInPictureModeChanged(small, config);
         if (panel == null) return;
+        panelControls.setVisibility(small ? View.GONE : View.VISIBLE);
         // The panel and audio stay connected until onStop. Release capture while minimized.
         if (small) {
             panel.cancelTouches();
@@ -387,6 +485,7 @@ public final class MainActivity extends Activity {
             if (panel.isPanelOn()) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             if (resumed) {
                 openCameraLink();
+                refreshSwitchButton();
                 applyImmersiveMode();
                 updatePip();
             }
@@ -397,6 +496,7 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         resumed = true;
+        refreshSwitchButton();
         if (panel != null && !isInPictureInPictureMode()) openCameraLink();
         updatePip();
         WindowBrightness.apply(this);
@@ -406,6 +506,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onPause() {
         resumed = false;
+        if (switchButton != null) switchButton.removeCallbacks(refreshSwitchButton);
         View decor = getWindow().peekDecorView();
         if (decor != null) decor.removeCallbacks(reapplyImmersive);
         pendingQuickActions = false;
@@ -418,6 +519,7 @@ public final class MainActivity extends Activity {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus) GuestClipboard.onPanelFocus(this);
         if (hasFocus) {
+            refreshSwitchButton();
             WindowBrightness.apply(this);
             if (pendingQuickActions) {
                 pendingQuickActions = false;

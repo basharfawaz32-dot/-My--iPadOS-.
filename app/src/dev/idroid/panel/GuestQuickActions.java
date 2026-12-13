@@ -3,7 +3,6 @@ package dev.idroid.panel;
 
 import android.app.Dialog;
 import android.content.Context;
-import android.content.Intent;
 import android.content.res.ColorStateList;
 import android.graphics.Canvas;
 import android.graphics.Paint;
@@ -128,7 +127,7 @@ final class GuestQuickActions {
         button(middle, R.drawable.nav_location, R.string.nav_location, () -> guest('L'));
         LinearLayout bottom = row(box);
         button(bottom, R.drawable.nav_switch, R.string.nav_switch,
-                () -> activity.startActivity(new Intent(activity, SettingsActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)));
+                activity::openSettings);
         bottom.addView(new HoldPower(), cell());
         dialog.setContentView(box);
         Window w = dialog.getWindow();

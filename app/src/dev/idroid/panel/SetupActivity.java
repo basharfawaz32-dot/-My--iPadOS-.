@@ -78,7 +78,17 @@ public final class SetupActivity extends Activity {
         root.setPadding(pad, dp(32), pad, dp(16));
 
         stepLabel = text(root, "", 13, GREY);
-        title = text(root, "", 28, WHITE);
+        LinearLayout header = new LinearLayout(this);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        root.addView(header);
+        title = text(header, "", 28, WHITE);
+        title.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        Button settings = new Button(this);
+        settings.setText(R.string.settings_title);
+        flat(settings);
+        settings.setOnClickListener(v -> startActivity(new Intent(this, SettingsActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)));
+        header.addView(settings);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setPadding(0, dp(4), 0, dp(16));
 
@@ -105,7 +115,7 @@ public final class SetupActivity extends Activity {
         setContentView(root);
 
         if (saved != null) step = Step.valueOf(saved.getString("step", Step.WELCOME.name()));
-        else if (DownloadService.running()) step = Step.FIRMWARE;
+        else if (DownloadService.setupRunning()) step = Step.FIRMWARE;
         else if (Kernel.hasFirmware(this) && Setup.phantom(this) == Setup.Phantom.ON) step = Step.BACKGROUND;
         else if (Setup.needsMacGuide(this)) step = Step.FIRST_BOOT;
         UpdateCheck.onLaunch(this);  // a newer release on GitHub: offered in a dialog
@@ -244,23 +254,19 @@ public final class SetupActivity extends Activity {
             return;
         }
         if (switching) return;
-        switching = true;
-        render();  // Start and the rows wait
-        final android.content.Context app = getApplicationContext();
-        new Thread(() -> {
-            Kernel.switchTo(app, d);
-            runOnUiThread(() -> {
-                switching = false;
-                if (isFinishing() || isDestroyed()) return;
-                if (!Setup.needed(app)) {  // set up already: the app opens as it
-                    startActivity(new Intent(app, MainActivity.class)
-                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
-                    finish();
-                } else {
-                    render();
-                }
-            });
-        }, "choose device").start();
+        android.content.Context app = getApplicationContext();
+        switching = Device.switchAsync(this, d, () -> {
+            switching = false;
+            if (isFinishing() || isDestroyed()) return;
+            if (!Setup.needed(app)) {  // set up already: the app opens as it
+                startActivity(new Intent(app, MainActivity.class)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
+                finish();
+            } else {
+                render();
+            }
+        });
+        if (switching) render();  // Start and the rows wait
     }
 
     private void device() {
@@ -465,6 +471,11 @@ public final class SetupActivity extends Activity {
         String total = Setup.bytes(FirmwareDownload.total(this));
         Device device = Device.current(this);
         text(body, getString(R.string.firmware_body, device.version, device.build, device.name, total, device.system), 16, WHITE);
+        button(body, getString(R.string.firmware_library), v -> startActivity(SettingsActivity.firmwareIntent(this)));
+        if (DownloadService.batchRunning()) {
+            text(body, getString(R.string.firmware_batch_busy), 15, GREY);
+            return;
+        }
         if (DownloadService.localRunning()) {
             text(body, getString(R.string.local_install), 15, WHITE);
             progress = ui.progress(body, dp(20));
@@ -495,11 +506,17 @@ public final class SetupActivity extends Activity {
                 progressDetail = text(body, "", 14, GREY);
                 updateProgress();
             } else {
-                button(body, getString(R.string.install_start), v -> {
-                    DownloadService.start(this);
-                    FirmwareInstall.status.phase = FirmwareInstall.Phase.RUNNING;
-                    main.postDelayed(this::render, 100);
-                });
+                if (Setup.storageOk(this)) {
+                    button(body, getString(R.string.install_start), v -> {
+                        DownloadService.start(this);
+                        FirmwareInstall.status.phase = FirmwareInstall.Phase.RUNNING;
+                        main.postDelayed(this::render, 100);
+                    });
+                } else {
+                    text(body, getString(R.string.device_storage_low, Setup.bytes(Setup.freeStorage(this)),
+                            Setup.bytes(Setup.storageNeeded(this))), 15, RED);
+                    button(body, getString(R.string.retry), v -> render());
+                }
                 button(body, getString(R.string.firmware_delete), v -> {
                     FirmwareDownload.delete(this);
                     render();

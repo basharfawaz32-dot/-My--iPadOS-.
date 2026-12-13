@@ -34,7 +34,7 @@ import java.util.zip.Inflater;
  * The firmware, from Apple's servers: of the IPSW (a zip archive, the phone's 11.4 GB) only
  * the members iDroid uses, read with byte ranges: the System volume's image, the OS cryptex's
  * (the shared cache; a watch has none) and the device tree. Which they are is the Device's. Each goes to files/firmware/NAME.part
- * in chunks of CHUNK bytes, CONNECTIONS of them at a time (Apple's servers give one connection
+ * in chunks of CHUNK bytes, several of them at a time (Apple's servers give one connection
  * only so much speed); files/firmware/NAME.part.chunks says how much of each chunk is on the
  * storage, so a download goes on from where it stopped. When all are there, its CRC (the zip's) is checked
  * and it is renamed NAME. Run by DownloadService; the guide shows `status`.
@@ -62,40 +62,62 @@ final class FirmwareDownload {
     static final Status status = new Status();
 
     /** How many ranges of a member are read at once. */
-    private static final int CONNECTIONS = 6;
+    static final int[] CONNECTION_CHOICES = {1, 3, 6};
+
+    static int connectionCount(Context c) {
+        return c.getSharedPreferences("firmware", Context.MODE_PRIVATE).getInt("connections", 6);
+    }
+
+    static void setConnectionCount(Context c, int count) {
+        c.getSharedPreferences("firmware", Context.MODE_PRIVATE).edit().putInt("connections", count).apply();
+    }
+
+    static final long STORAGE_RESERVE = 256L << 20;
     /** A member is fetched in chunks of this size; a stopped download loses at most the chunks under way. */
     private static final long CHUNK = 32L << 20;
 
     private final Context context;
+    private final Status progress;
+    private final int connectionCount;
     private final Device device;  // whose firmware this downloads
     private volatile boolean stopped;
     private final Set<HttpURLConnection> connections = Collections.synchronizedSet(new HashSet<>());
     private String etag;
 
-    FirmwareDownload(Context c) {
+    FirmwareDownload(Context c, Device device, Status progress) {
         context = c.getApplicationContext();
-        device = Device.current(context);
+        this.device = device;
+        this.progress = progress;
+        connectionCount = connectionCount(context);
     }
 
     static File dir(Context c) {
-        return new File(Kernel.home(c), "firmware");
+        return dir(c, Device.current(c));
+    }
+
+    private static File dir(Context c, Device device) {
+        return new File(device.home(c), "firmware");
     }
 
     /** Where a member goes, whole and checked. */
     static File file(Context c, String member) {
-        return new File(dir(c), member.substring(member.lastIndexOf('/') + 1));
+        return file(c, Device.current(c), member);
     }
 
-    private static File part(Context c, String member) {
-        return new File(file(c, member).getPath() + ".part");
+    private static File file(Context c, Device device, String member) {
+        return new File(dir(c, device), member.substring(member.lastIndexOf('/') + 1));
+    }
+
+    private static File part(Context c, Device device, String member) {
+        return new File(file(c, device, member).getPath() + ".part");
     }
 
     /**
      * How much of each chunk of a member's .part is on the storage: a line "I" for chunk I
      * whole, "I+N" for its first N bytes (where a stopped download left it).
      */
-    private static File chunks(Context c, String member) {
-        return new File(file(c, member).getPath() + ".part.chunks");
+    private static File chunks(Context c, Device device, String member) {
+        return new File(file(c, device, member).getPath() + ".part.chunks");
     }
 
     private static long chunkSize(long size, int i) {
@@ -106,8 +128,8 @@ final class FirmwareDownload {
      * How many bytes, from its start, of each chunk of the member's .part are there. A .part
      * without a list is one an earlier build wrote from its start, as far as its length.
      */
-    private static long[] chunksGot(Context c, String member, long size) {
-        File part = part(c, member), list = chunks(c, member);
+    private static long[] chunksGot(Context c, Device device, String member, long size) {
+        File part = part(c, device, member), list = chunks(c, device, member);
         long[] got = new long[(int) ((size + CHUNK - 1) / CHUNK)];
         if (!part.exists()) return got;
         if (!list.exists()) {
@@ -146,16 +168,25 @@ final class FirmwareDownload {
     }
 
     static boolean downloaded(Context c) {
-        for (String m : Device.current(c).members) if (!file(c, m).exists()) return false;
+        return downloaded(c, Device.current(c));
+    }
+
+    static boolean downloaded(Context c, Device device) {
+        for (String m : device.members) if (!file(c, device, m).exists()) return false;
         return true;
     }
 
     /** How much is on the device: what the guide shows before a download starts again. */
     static long have(Context c) {
+        return have(c, Device.current(c));
+    }
+
+    static long have(Context c, Device device) {
         long n = 0;
-        for (String m : Device.current(c).members) {
-            long size = sizeOf(c, m);
-            n += file(c, m).exists() ? size : bytes(chunksGot(c, m, size));
+        for (int i = 0; i < device.members.length; i++) {
+            String m = device.members[i];
+            long size = device.sizes[i];
+            n += file(c, device, m).exists() ? size : bytes(chunksGot(c, device, m, size));
         }
         return n;
     }
@@ -167,21 +198,16 @@ final class FirmwareDownload {
     }
 
     static boolean deleteMember(Context c, String member) {
-        File list = chunks(c, member);
+        Device device = Device.current(c);
+        File list = chunks(c, device, member);
         boolean deleted = true;
-        for (File f : new File[] {part(c, member), list, new File(list.getPath() + ".new"), file(c, member)}) {
+        for (File f : new File[] {part(c, device, member), list, new File(list.getPath() + ".new"), file(c, device, member)}) {
             if (!f.delete() && f.exists()) {
                 Log.w(TAG, "cannot delete " + f);
                 deleted = false;
             }
         }
         return deleted;
-    }
-
-    private static long sizeOf(Context c, String member) {
-        Device d = Device.current(c);
-        for (int i = 0; i < d.members.length; i++) if (d.members[i].equals(member)) return d.sizes[i];
-        throw new IllegalArgumentException(member);
     }
 
     /** Ends the download where it is (from any thread); run() returns with PAUSED. */
@@ -198,8 +224,8 @@ final class FirmwareDownload {
         for (HttpURLConnection c : open) c.disconnect();
     }
 
-    private static synchronized void addDone(long n) {
-        status.done += n;
+    private synchronized void addDone(long n) {
+        progress.done += n;
     }
 
     private static final class Stopped extends IOException { }
@@ -216,50 +242,50 @@ final class FirmwareDownload {
 
     /** Downloads what is missing; returns when it is all there, paused, or failed for good. */
     void run() {
-        status.error = null;
-        status.noSpace = false;
-        status.speed = 0;
-        status.done = have(context);
+        progress.error = null;
+        progress.noSpace = false;
+        progress.speed = 0;
+        progress.done = have(context, device);
         int wait = 2;
         while (true) {
-            status.phase = Phase.CONNECTING;
-            status.done = have(context);  // less what chunks cut short by a failure had of themselves
+            progress.phase = Phase.CONNECTING;
+            progress.done = have(context, device);  // less what chunks cut short by a failure had of themselves
             try {
-                dir(context).mkdirs();
+                dir(context, device).mkdirs();
                 List<Member> plan = plan();
                 for (Member m : plan) {
-                    if (file(context, m.name).exists()) continue;
+                    if (file(context, device, m.name).exists()) continue;
                     fetch(m);
                     wait = 2;
                 }
-                status.phase = Phase.DONE;
+                progress.phase = Phase.DONE;
                 return;
             } catch (Stopped e) {
-                status.phase = Phase.PAUSED;
+                progress.phase = Phase.PAUSED;
                 return;
             } catch (Failed e) {
                 Log.e(TAG, "firmware download failed", e);
-                status.error = e.getMessage();
-                status.noSpace = e.noSpace;
-                status.phase = Phase.FAILED;
+                progress.error = e.getMessage();
+                progress.noSpace = e.noSpace;
+                progress.phase = Phase.FAILED;
                 return;
             } catch (IOException e) {
                 if (stopped) {
-                    status.phase = Phase.PAUSED;
+                    progress.phase = Phase.PAUSED;
                     return;
                 }
                 if (isNoSpace(e)) {
-                    status.error = e.getMessage();
-                    status.noSpace = true;
-                    status.phase = Phase.FAILED;
+                    progress.error = e.getMessage();
+                    progress.noSpace = true;
+                    progress.phase = Phase.FAILED;
                     return;
                 }
                 // The network, most likely: again, after a while that grows to half a minute.
                 Log.w(TAG, "firmware download: " + e + "; again in " + wait + " s");
-                status.speed = 0;
-                status.phase = Phase.WAITING;
+                progress.speed = 0;
+                progress.phase = Phase.WAITING;
                 for (int s = wait; s > 0 && !stopped; s--) {
-                    status.retryIn = s;
+                    progress.retryIn = s;
                     try {
                         Thread.sleep(1000);
                     } catch (InterruptedException x) {
@@ -267,7 +293,7 @@ final class FirmwareDownload {
                     }
                 }
                 if (stopped) {
-                    status.phase = Phase.PAUSED;
+                    progress.phase = Phase.PAUSED;
                     return;
                 }
                 wait = Math.min(wait * 2, 30);
@@ -359,21 +385,22 @@ final class FirmwareDownload {
     // ---- the members ----
 
     private void fetch(Member m) throws IOException {
-        File part = part(context, m.name), whole = file(context, m.name), list = chunks(context, m.name);
+        File part = part(context, device, m.name), whole = file(context, device, m.name), list = chunks(context, device, m.name);
         long size = m.compressedSize;
-        long[] got = chunksGot(context, m.name, size);
+        long[] got = chunksGot(context, device, m.name, size);
         long have = bytes(got);
         if (have == 0) {  // nothing of it, or not this member's
             part.delete();
             list.delete();
         }
-        long free = Setup.freeStorage(context);
-        if (!new File(Kernel.home(context), "setup-ignore-space").exists() && free < size - have + (256L << 20))
+        File home = device.home(context);
+        long free = new android.os.StatFs(home.getPath()).getAvailableBytes();
+        if (!new File(home, "setup-ignore-space").exists() && free < size - have + STORAGE_RESERVE)
             throw new Failed("not enough free storage", true);
         if (have < size) {
             List<Integer> todo = new ArrayList<>();
             for (int i = 0; i < got.length; i++) if (got[i] < chunkSize(size, i)) todo.add(i);
-            status.phase = Phase.DOWNLOADING;
+            progress.phase = Phase.DOWNLOADING;
             if (!list.exists()) {
                 // A .part an earlier build wrote from its start, or none: the list says what of
                 // it is there before the .part is made whole size (which ends what an earlier
@@ -396,7 +423,7 @@ final class FirmwareDownload {
                 download(m, file.getChannel(), log, todo, got);
             }
         }
-        status.phase = Phase.VERIFYING;
+        progress.phase = Phase.VERIFYING;
         if (m.method == 8) {
             byte[] data = inflate(readAll(part), m.size);
             if (crc(data) != m.crc) {
@@ -419,7 +446,7 @@ final class FirmwareDownload {
     }
 
     /**
-     * The chunks `todo` of the member, CONNECTIONS at a time, each from where `got` says it
+     * The chunks `todo` of the member, several at a time, each from where `got` says it
      * stopped, written where they go in `out`. What is on the storage is put on `log`: a chunk
      * once whole, or as far as it got when the download stops or fails. Returns when all are
      * there, or throws what ended the first that failed (the others are ended with it).
@@ -428,7 +455,7 @@ final class FirmwareDownload {
             throws IOException {
         AtomicInteger next = new AtomicInteger();
         AtomicReference<IOException> failure = new AtomicReference<>();
-        int n = Math.min(CONNECTIONS, todo.size());
+        int n = Math.min(connectionCount, todo.size());
         Thread[] workers = new Thread[n];
         for (int w = 0; w < n; w++) {
             workers[w] = new Thread(() -> {
@@ -472,7 +499,7 @@ final class FirmwareDownload {
             workers[w].start();
         }
         // The speed, as the workers go.
-        long sampleAt = System.nanoTime(), sampleDone = status.done;
+        long sampleAt = System.nanoTime(), sampleDone = progress.done;
         for (Thread t : workers) {
             while (t.isAlive()) {
                 try {
@@ -482,10 +509,10 @@ final class FirmwareDownload {
                 }
                 long now = System.nanoTime();
                 if (now - sampleAt >= 1_000_000_000L) {
-                    double rate = (status.done - sampleDone) * 1e9 / (now - sampleAt);
-                    status.speed = status.speed == 0 ? rate : 0.8 * status.speed + 0.2 * rate;
+                    double rate = (progress.done - sampleDone) * 1e9 / (now - sampleAt);
+                    progress.speed = progress.speed == 0 ? rate : 0.8 * progress.speed + 0.2 * rate;
                     sampleAt = now;
-                    sampleDone = status.done;
+                    sampleDone = progress.done;
                 }
             }
         }

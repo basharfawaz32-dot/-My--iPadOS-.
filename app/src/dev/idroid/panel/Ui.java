@@ -152,6 +152,14 @@ final class Ui {
      * label on the left, the view on the right, the whole row tappable if asked.
      */
     void controlRow(LinearLayout group, String label, String detail, View control, View.OnClickListener click) {
+        LinearLayout texts = new LinearLayout(a);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        label(texts, label, 17, textPrimary);
+        if (detail != null) label(texts, detail, 13, textSecondary);
+        controlRow(group, texts, control, click);
+    }
+
+    void controlRow(LinearLayout group, View texts, View control, View.OnClickListener click) {
         separator(group);
         LinearLayout r = new LinearLayout(a);
         r.setGravity(Gravity.CENTER_VERTICAL);
@@ -161,10 +169,6 @@ final class Ui {
             r.setBackground(ripple());
             r.setOnClickListener(click);
         }
-        LinearLayout texts = new LinearLayout(a);
-        texts.setOrientation(LinearLayout.VERTICAL);
-        label(texts, label, 17, textPrimary);
-        if (detail != null) label(texts, detail, 13, textSecondary);
         r.addView(texts, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
         r.addView(control);
         group.addView(r);
