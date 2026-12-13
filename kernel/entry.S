@@ -94,11 +94,16 @@ idroid_fast_svc_entry:
 .Lfast_time:
     // Bail to the slow path (preserving guest x0 and NZCV) if thread suspend, child
     // auto-reap, or any unmasked guest signal is pending, so tight clock loops cannot
-    // defer signal delivery or suspend.
+    // defer signal delivery or suspend. Auto-reap is checked as call_leave() does: with
+    // SIGCHLD ignored, a later child exit only sets the process's child_exited flag, so
+    // the slow path must run whenever auto-reaping is on.
     ldr  w15, [x17, #TH_SUSPEND]
     cbnz w15, .Lfast_svc_slow
     adrp x15, g_need_reap_children
     ldrb w15, [x15, :lo12:g_need_reap_children]
+    cbnz w15, .Lfast_svc_slow
+    adrp x15, g_sigchld_autoreap
+    ldrb w15, [x15, :lo12:g_sigchld_autoreap]
     cbnz w15, .Lfast_svc_slow
     ldr  w15, [x17, #TH_PENDING_SIGS]
     adrp x16, g_pending_guest_sigs

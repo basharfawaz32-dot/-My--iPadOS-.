@@ -39,6 +39,9 @@
 extern "C" void idroid_signal_entry(int, siginfo_t*, void*);
 extern "C" __attribute__((visibility("hidden"))) uint32_t g_pending_guest_sigs = 0;
 extern "C" __attribute__((visibility("hidden"))) uint8_t g_need_reap_children = 0;
+// Read by the clock fast path in entry.S as one byte, like g_need_reap_children.
+extern "C" __attribute__((visibility("hidden"))) std::atomic<bool> g_sigchld_autoreap{false};
+static_assert(sizeof(std::atomic<bool>) == 1 && std::atomic<bool>::is_always_lock_free);
 
 namespace idroid {
 namespace d = darwin;
@@ -285,7 +288,6 @@ struct GuestSigAction {
 
 GuestSigAction g_guest_actions[32];
 std::atomic<int> g_sigact_lock{0};
-std::atomic<bool> g_sigchld_autoreap{false};
 std::atomic<bool> g_sigchld_caught{false};
 siginfo_t g_pending_siginfo[32];
 int32_t g_pending_sender_pid[32];
