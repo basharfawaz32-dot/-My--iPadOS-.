@@ -149,27 +149,34 @@ final class MotionSensors implements SensorEventListener {
     private final SensorEventListener motion = new SensorEventListener() {
         @Override
         public void onSensorChanged(SensorEvent e) {
-            int rot = displayRotation();
+            // Keep cached rate and userAcceleration in natural sensor coordinates and
+            // remap them with the same display rotation as the attitude when emitting,
+            // so a live display rotation never mixes two coordinate frames in one sample.
             if (e.sensor == rate) {
-                lastRate[0] = MotionAxes.remapX(rot, e.values[0], e.values[1]);
-                lastRate[1] = MotionAxes.remapY(rot, e.values[0], e.values[1]);
-                lastRate[2] = e.values[2];
+                System.arraycopy(e.values, 0, lastRate, 0, 3);
                 rateTime = e.timestamp;
                 return;
             }
             if (e.sensor == userAcceleration) {
                 // iOS's is in g, and the acceleration itself (Android's is the force).
-                lastAcceleration[0] = -MotionAxes.remapX(rot, e.values[0], e.values[1]) / G;
-                lastAcceleration[1] = -MotionAxes.remapY(rot, e.values[0], e.values[1]) / G;
-                lastAcceleration[2] = -e.values[2] / G;
+                for (int i = 0; i < 3; ++i) lastAcceleration[i] = -e.values[i] / G;
                 accelerationTime = e.timestamp;
                 return;
             }
+            int rot = displayRotation();
             SensorManager.getQuaternionFromVector(quaternion, e.values);  // w, x, y, z
             float[] m = new float[10];
             MotionAxes.remapQuaternion(rot, quaternion, m);
-            if (Math.abs(e.timestamp - rateTime) < 100_000_000L) System.arraycopy(lastRate, 0, m, 4, 3);
-            if (Math.abs(e.timestamp - accelerationTime) < 100_000_000L) System.arraycopy(lastAcceleration, 0, m, 7, 3);
+            if (Math.abs(e.timestamp - rateTime) < 100_000_000L) {
+                m[4] = MotionAxes.remapX(rot, lastRate[0], lastRate[1]);
+                m[5] = MotionAxes.remapY(rot, lastRate[0], lastRate[1]);
+                m[6] = lastRate[2];
+            }
+            if (Math.abs(e.timestamp - accelerationTime) < 100_000_000L) {
+                m[7] = MotionAxes.remapX(rot, lastAcceleration[0], lastAcceleration[1]);
+                m[8] = MotionAxes.remapY(rot, lastAcceleration[0], lastAcceleration[1]);
+                m[9] = lastAcceleration[2];
+            }
             link.deviceMotion(e.timestamp - (SystemClock.elapsedRealtimeNanos() - System.nanoTime()), m);
         }
 

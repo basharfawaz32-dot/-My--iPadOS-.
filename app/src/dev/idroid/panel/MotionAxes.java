@@ -50,8 +50,8 @@ final class MotionAxes {
         float w = q[0], x = q[1], y = q[2], z = q[3];
         switch (rotation) {
             case ROTATION_90:  // right-multiply by q_z(-90°) = (c, 0, 0, -c)
-                out[0] = (x + y) * INV_SQRT2;
-                out[1] = (y - x) * INV_SQRT2;
+                out[0] = (x - y) * INV_SQRT2;
+                out[1] = (y + x) * INV_SQRT2;
                 out[2] = (z - w) * INV_SQRT2;
                 out[3] = (w + z) * INV_SQRT2;
                 break;
@@ -62,8 +62,8 @@ final class MotionAxes {
                 out[3] = -z;
                 break;
             case ROTATION_270:  // right-multiply by q_z(+90°) = (c, 0, 0, +c)
-                out[0] = (x - y) * INV_SQRT2;
-                out[1] = (y + x) * INV_SQRT2;
+                out[0] = (x + y) * INV_SQRT2;
+                out[1] = (y - x) * INV_SQRT2;
                 out[2] = (z + w) * INV_SQRT2;
                 out[3] = (w - z) * INV_SQRT2;
                 break;

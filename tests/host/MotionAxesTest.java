@@ -93,6 +93,19 @@ public final class MotionAxesTest {
         check(near(out[0], 0) && near(out[1], 0) && near(out[2], 0) && near(Math.abs(out[3]), 1),
               "ROTATION_180 cancels 180° Z natural attitude to identity");
 
+        // Mixed-axis attitude verification: pitch +90° around natural X -> q_dev = (c, c, 0, 0),
+        // which maps natural (+X, +Y, +Z) -> world (+X, +Z, -Y).
+        // For every display rotation, rotating screen basis vectors e_x, e_y, e_z by q_screen
+        // must match rotating their natural counterparts by q_dev:
+        //   ROTATION_90:  screen +X = nat -Y -> -Z_w; screen +Y = nat +X -> +X_w; screen +Z = nat +Z -> -Y_w
+        //   ROTATION_180: screen +X = nat -X -> -X_w; screen +Y = nat -Y -> -Z_w; screen +Z = nat +Z -> -Y_w
+        //   ROTATION_270: screen +X = nat +Y -> +Z_w; screen +Y = nat -X -> -X_w; screen +Z = nat +Z -> -Y_w
+        float[] pitchX90 = {S2, S2, 0, 0};
+        checkScreenBasis(MotionAxes.ROTATION_0,   pitchX90,  1,  0,  0,   0,  0,  1,   0, -1,  0);
+        checkScreenBasis(MotionAxes.ROTATION_90,  pitchX90,  0,  0, -1,   1,  0,  0,   0, -1,  0);
+        checkScreenBasis(MotionAxes.ROTATION_180, pitchX90, -1,  0,  0,   0,  0, -1,   0, -1,  0);
+        checkScreenBasis(MotionAxes.ROTATION_270, pitchX90,  0,  0,  1,  -1,  0,  0,   0, -1,  0);
+
         // Arbitrary unit quaternion preserves unit norm across every rotation.
         float[] q = {0.5f, 0.5f, 0.5f, 0.5f};
         for (int rot = 0; rot <= 3; ++rot) {
@@ -100,6 +113,24 @@ public final class MotionAxesTest {
             float norm2 = out[0] * out[0] + out[1] * out[1] + out[2] * out[2] + out[3] * out[3];
             check(near(norm2, 1f), "rotation " + rot + " preserves quaternion unit norm");
         }
+    }
+
+    private static void checkScreenBasis(
+            int rot, float[] qDev,
+            float ex0, float ex1, float ex2,
+            float ey0, float ey1, float ey2,
+            float ez0, float ez1, float ez2) {
+        float[] out = new float[10];
+        MotionAxes.remapQuaternion(rot, qDev, out);
+        float x = out[0], y = out[1], z = out[2], w = out[3];
+        // Columns of rotation matrix R(q) = images of screen basis e_x, e_y, e_z in world space.
+        float rx0 = 1 - 2 * (y * y + z * z), rx1 = 2 * (x * y + w * z), rx2 = 2 * (x * z - w * y);
+        float ry0 = 2 * (x * y - w * z),     ry1 = 1 - 2 * (x * x + z * z), ry2 = 2 * (y * z + w * x);
+        float rz0 = 2 * (x * z + w * y),     rz1 = 2 * (y * z - w * x),     rz2 = 1 - 2 * (x * x + y * y);
+        check(near(rx0, ex0) && near(rx1, ex1) && near(rx2, ex2) &&
+              near(ry0, ey0) && near(ry1, ey1) && near(ry2, ey2) &&
+              near(rz0, ez0) && near(rz1, ez1) && near(rz2, ez2),
+              "mixed-axis pitchX90 rotation " + rot + " maps screen basis to expected world axes");
     }
 
     public static void main(String[] args) {
