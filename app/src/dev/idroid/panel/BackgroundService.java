@@ -23,25 +23,34 @@ import android.util.Log;
 public final class BackgroundService extends Service {
     private static final String CHANNEL = "running";
     private static final int NOTIFICATION = 2;
+    private static final String REQUEST = "request";
 
-    private static volatile BackgroundService running;
+    private static BackgroundService running;
+    private static int request;
 
-    static void start(Context c) {
+    static synchronized void start(Context c) {
         try {
-            c.startForegroundService(new Intent(c, BackgroundService.class));
+            c.startForegroundService(new Intent(c, BackgroundService.class).putExtra(REQUEST, ++request));
         } catch (RuntimeException e) {  // ForegroundServiceStartNotAllowedException, and the like
             Log.w("iDroid", "cannot keep iOS running in the background", e);
         }
     }
 
     /** The system has ended: the notification goes, and the process is no longer held. */
-    static void stop() {
+    static synchronized void stop() {
+        ++request;  // invalidate a start that Android has not yet delivered
         BackgroundService s = running;
         if (s != null) s.stopSelf();
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        synchronized (BackgroundService.class) {
+            return startNotification(intent, startId);
+        }
+    }
+
+    private int startNotification(Intent intent, int startId) {
         running = this;
         CharSequence title = Device.current(this).words(getString(R.string.running_title));
         NotificationManager nm = getSystemService(NotificationManager.class);
@@ -58,13 +67,17 @@ public final class BackgroundService extends Service {
                 .setOngoing(true)
                 .build();
         startForeground(NOTIFICATION, n);
+        // Honor Android's foreground-service deadline even if shutdown won before delivery.
+        if (intent == null || intent.getIntExtra(REQUEST, -1) != request) stopSelf(startId);
         // Not restarted by the system: a new process has no system running until a boot.
         return START_NOT_STICKY;
     }
 
     @Override
     public void onDestroy() {
-        if (running == this) running = null;
+        synchronized (BackgroundService.class) {
+            if (running == this) running = null;
+        }
         super.onDestroy();
     }
 

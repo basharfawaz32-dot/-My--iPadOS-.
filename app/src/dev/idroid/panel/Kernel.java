@@ -70,9 +70,20 @@ final class Kernel {
         return new File(home(c), "root/sbin/launchd").exists();
     }
 
-    /** Boots iOS unless it is running already (from this or an earlier app process). */
+    /** Boot and retain the guest even if the activity leaves for Settings during the probe. */
     static synchronized State boot(Context c) {
-        if (GuestPower.state(c) != GuestPower.ON) return State.FAILED;
+        State result = GuestPower.state(c) == GuestPower.ON ? bootGuest(c) : State.FAILED;
+        // Under the same lock as shutdown and switchTo: never let a stale panel callback
+        // start a service for a different boot, or override a pending host power-off.
+        if (result == State.RUNNING && GuestPower.state(c) == GuestPower.ON)
+            BackgroundService.start(c);
+        else
+            BackgroundService.stop();
+        return result;
+    }
+
+    /** Boots iOS unless it is running already (from this or an earlier app process). */
+    private static State bootGuest(Context c) {
         if (!hasFirmware(c)) return State.NO_FIRMWARE;
         if (process != null && process.isAlive()) return State.RUNNING;
         ExitReport.finish();
@@ -328,7 +339,11 @@ final class Kernel {
                     int status = p.exitValue();
                     if ("restart".equals(how) || (how == null && status == RESTART_STATUS)) restart = true;
                     else if ("halt".equals(how) || (how == null && status == HALT_STATUS)) restart = false;
-                    else return;  // killed, crashed, or stopped by the app: the boot watcher's to report
+                    else {
+                        // The activity may be stopped and have no UI boot watcher.
+                        BackgroundService.stop();
+                        return;
+                    }
                     ++generation;  // this boot's end is no failure
                 }
                 Log.i(TAG, "iOS ended itself: " + (restart ? "restart" : "shut down"));

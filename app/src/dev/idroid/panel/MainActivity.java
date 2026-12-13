@@ -144,18 +144,22 @@ public final class MainActivity extends Activity {
 
     private boolean pendingQuickActions;
 
-    /** Back from the right edge or the system button goes Home, unless the guest has no Home swipe. */
+    /** Back from the right edge or system button goes Home (Digital Crown on a watch). */
     private void backWithoutGesture() {
         if (macControls != null && macControls.isKeyboardOpen()) {
             macControls.setKeyboardOpen(false);
             return;
         }
-        // A watch has no bottom-edge Home gesture; its Digital Crown is on the case.
-        if (mac || watch || panel == null || !panel.showsIos()) {
+        if (mac || panel == null || !panel.showsIos() || (watch && link == null)) {
             moveTaskToBack(true);
             return;
         }
-        panel.home(false);
+        if (watch) {
+            link.key(PanelLink.USAGE_HOME, true);
+            link.key(PanelLink.USAGE_HOME, false);
+        } else {
+            panel.home(false);
+        }
     }
 
     /**
@@ -651,12 +655,7 @@ public final class MainActivity extends Activity {
             }
             else if (Kernel.started())
                 panel.clearFailure();  // a new system: the failure the last boot ended with is not its own
-            if (result == Kernel.State.RUNNING) {
-                BackgroundService.start(app);  // the running guest survives leaving the panel
-                if (Kernel.started()) watchBoot(app);
-            } else {
-                BackgroundService.stop();
-            }
+            if (result == Kernel.State.RUNNING && Kernel.started()) watchBoot(app);
         });
         if (!isInPictureInPictureMode()) openCameraLink();
         haptics = HapticLink.open(this);
@@ -701,7 +700,6 @@ public final class MainActivity extends Activity {
             for (int i = 0; i < 150; i++) {
                 android.os.SystemClock.sleep(2000);
                 if (!Kernel.ended()) continue;
-                Kernel.report(boot, BackgroundService::stop);  // this boot's system is gone
                 String why = Kernel.why(app);
                 Kernel.report(boot, () -> watchedPanel.showFailure(  // unless a later boot took over
                         Device.current(app).words(app.getString(R.string.status_failed)).toString(),
