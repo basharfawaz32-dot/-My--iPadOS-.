@@ -310,11 +310,54 @@ uint32_t task_info(int task, int32_t flavor, int32_t* out, uint32_t cap) {
       return cap < 5 ? cap : 5;
     case 25:  // TASK_WAIT_STATE_INFO (osfmk/mach/task_info.h: 2 u64 + 4 u32 = 8 words)
       return cap < 8 ? 0 : 8;
-    case 20: {  // MACH_TASK_BASIC_INFO
-      uint64_t v[5] = {memsize(), 64ull << 20, 64ull << 20, 0, 0};
-      memcpy(out, v, 40);
-      out[10] = 1;  // policy
-      return cap < 12 ? cap : 12;
+    case 1: case 21: case 26: {  // TASK_ABSOLUTETIME_INFO, TASK_POWER_INFO[_V2]
+      int hp = proc::host_pid_of(ipc::pid_of_task(task));
+      if (hp <= 0) return 0;
+      uint8_t counters[96] = {};
+      trap::task_counters(hp, counters, false);
+      uint32_t count = flavor == 1 ? 8 : flavor == 21 ? 12 : 26;
+      if (count > cap) count = cap;
+      memcpy(out, counters + 16, count < 4 ? count * 4 : 16);
+      if (flavor == 1 && count >= 8)
+        memcpy(out + 4, counters + 16, 16);  // threads_user, threads_system
+      if (flavor == 26 && count >= 22) {
+        uint64_t u = 0, s = 0;
+        memcpy(&u, counters + 16, 8);
+        memcpy(&s, counters + 24, 8);
+        uint64_t energy = (u + s) * 40;  // nanojoules estimate
+        memcpy(out + 20, &energy, 8);    // task_energy (arm64 offset 80)
+      }
+      return count;
+    }
+    case 20: case 22: case 23: {  // MACH_TASK_BASIC_INFO, TASK_VM_INFO[_PURGEABLE] (osfmk/mach/task_info.h)
+      proc::Memory m{};
+      if (!proc::memory(proc::host_pid_of(ipc::pid_of_task(task)), m)) {
+        if (flavor != 20) return 0;
+        uint64_t fallback[5] = {memsize(), 64ull << 20, 64ull << 20, 0, 0};
+        uint32_t n = cap < 12 ? cap : 12;
+        memcpy(out, fallback, n < 10 ? n * 4 : 40);
+        if (n >= 11) out[10] = 1;  // policy
+        return n;
+      }
+      uint64_t v[19] = {};
+      v[0] = m.size;
+      if (flavor == 20) {
+        v[1] = m.resident;
+        v[2] = m.peak;
+        v[5] = 1;  // policy
+        if (cap > 12) cap = 12;
+      } else {
+        // task_vm_info_data_t rev1 (38 natural_t = 152 bytes): phys_footprint sits at byte 144 (v[18]).
+        v[1] = 16384ull << 32;  // region_count, page_size
+        v[2] = m.resident;
+        v[3] = m.peak;
+        v[6] = m.anon;
+        v[8] = m.file;
+        v[18] = m.footprint();
+        if (cap > 38) cap = 38;  // TASK_VM_INFO_REV1_COUNT
+      }
+      memcpy(out, v, cap * 4);
+      return cap;
     }
     default:
       ILOG(kMissing, "task_info flavor %d: zeroes", flavor);
