@@ -1,0 +1,201 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OpenAI dot <dot@users.invalid>
+Date: Sun, 13 Dec 2026 21:35:57 +0800
+Subject: [PATCH] Keep XR10 mask multiply available in the feedback loop
+
+An ordered-capable GPU may choose the feedback loop variant with no input attachments. Accept the existing fixed-function multiply only for this variant, keep the ordered shader path and independent alpha plane, and bump cache semantics from 2435 to 2436. The existing range note covers UNORM clamping. Port the earlier local mask fix to the current 42-patch stack.
+
+Upstream-Status: Pending
+Signed-off-by: OpenAI dot <dot@users.invalid>
+Signed-off-by: hector <14220132+hectorqin@users.noreply.github.com>
+---
+ crates/metal2vulkan/src/cache/mod.rs          |  2 +-
+ .../lower/stage_io/extended_unorm_color.rs    |  6 ++-
+ .../src/pipeline/extended_blend.rs            | 18 ++++---
+ .../src/pipeline/extended_blend/tests.rs      | 14 +++++-
+ .../tests/engine_extended_range/targets.rs    | 50 ++++++++++++-------
+ 5 files changed, 62 insertions(+), 28 deletions(-)
+
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 9a7914d7a72cb535c1def0239ad380a1b80d175c..5dc6062fb52282b3385d6a45d54ae0652eae86d7 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2435;
++pub const SEMANTICS_VERSION: u32 = 2436;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
+index b6ed3e4ef276bb09a6a985dcc2e00f5c72fb8bef..a92cb2f32512d0399fbb576273a80effb26a49c1 100644
+--- a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
++++ b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
+@@ -100,7 +100,11 @@ pub(super) fn plan(
+         return Err(Unsupported::not_implemented(Feature::Format).into());
+     }
+     if let Some(b) = e.blend {
+-        if covered(e.pixel_format, &b) || fixed_plane_multiply(e.pixel_format, &b, cx.profile) {
++        let feedback_without_inputs =
++            cx.inputs.input_attachments.is_empty() && !cx.inputs.arrayed_fetches.contains(&color);
++        if covered(e.pixel_format, &b)
++            || fixed_plane_multiply(e.pixel_format, &b, cx.profile, feedback_without_inputs)
++        {
+             cx.precision.extend(notes(e.pixel_format, &b));
+         } else if shader_blend_supported(e.pixel_format, &b) {
+             plan_shader_blend(cx, color, e, &b)?;
+diff --git a/crates/metal2vulkan/src/pipeline/extended_blend.rs b/crates/metal2vulkan/src/pipeline/extended_blend.rs
+index 3b13c0a4ddb0fc9e03ad18aeef47e8cd69a5fb8f..2e4461577e06e66d6d8282de53cefabf0e4679f2 100644
+--- a/crates/metal2vulkan/src/pipeline/extended_blend.rs
++++ b/crates/metal2vulkan/src/pipeline/extended_blend.rs
+@@ -317,21 +317,22 @@ pub(crate) fn plane_multiply(pf: PixelFormat, b: &ExtendedUnormBlend) -> bool {
+         && b.destination_rgb == BlendFactor::Zero
+ }
+ 
+-/// Without ordered reads, put XR black in the color plane's spare alpha lane.
++/// When this variant has no ordered reads, put XR black in the color plane's spare alpha lane.
+ /// For a mask `s` in `[0, 1]` and normalized destination code `d`, the product
+ /// encodes as `(1 - s) * (384 / 1023) + s * d`. UNORM clamps wider factors
+-/// (see `ExtendedRangeBlendWindow`).
++/// (see `ExtendedRangeBlendWindow`). A device with neither path still takes the fixed form;
++/// a device with both features takes it on the feedback-loop path, not on an ordered input.
+ pub(crate) fn fixed_plane_multiply(
+     pf: PixelFormat,
+     b: &ExtendedUnormBlend,
+     p: &DeviceProfile,
++    feedback_without_inputs: bool,
+ ) -> bool {
++    let features = &p.fields().enabled.features;
+     plane_multiply(pf, b)
+-        && !p
+-            .fields()
+-            .enabled
+-            .features
+-            .contains(&VkFeature::RasterizationOrderColorAttachmentAccess)
++        && (!features.contains(&VkFeature::RasterizationOrderColorAttachmentAccess)
++            || (feedback_without_inputs
++                && features.contains(&VkFeature::AttachmentFeedbackLoopLayout)))
+ }
+ 
+ /// Whether `f` is a blend factor shader-emulated extended-range blending evaluates in the
+@@ -524,7 +525,8 @@ pub(crate) fn extended_blend_for(
+         return Err(refused());
+     }
+     let b = ExtendedUnormBlend::of(a);
+-    if fixed_plane_multiply(pf, &b, p) {
++    // The linker's ordered shader branch already handled the input-attachment form.
++    if fixed_plane_multiply(pf, &b, p, true) {
+         return Ok(Some(ExtendedBlend {
+             state: BlendState {
+                 src_color: V::SRC_ALPHA,
+diff --git a/crates/metal2vulkan/src/pipeline/extended_blend/tests.rs b/crates/metal2vulkan/src/pipeline/extended_blend/tests.rs
+index 564ebcf796019b3cd8fab4e64785077f910ddc50..b76090a736ac6922705255b6f9c0ce8dbf79e4b8 100644
+--- a/crates/metal2vulkan/src/pipeline/extended_blend/tests.rs
++++ b/crates/metal2vulkan/src/pipeline/extended_blend/tests.rs
+@@ -282,7 +282,6 @@ fn two_plane_blends_split_between_the_planes() {
+             "saturated",
+             two_plane(F::SourceAlphaSaturated, F::One, O::Add),
+         ),
+-        ("multiply", two_plane(F::DestinationColor, F::Zero, O::Add)),
+         ("constant", two_plane(F::BlendColor, F::One, O::Add)),
+         ("second", two_plane(F::One, F::OneMinusSource1Alpha, O::Add)),
+         ("reverse", two_plane(F::One, F::One, O::ReverseSubtract)),
+@@ -290,6 +289,19 @@ fn two_plane_blends_split_between_the_planes() {
+         let e = extended_blend(&c, &p).expect_err(name);
+         assert!(two_plane_refusal(&e), "{name}: {e}");
+     }
++    let multiply = two_plane(F::DestinationColor, F::Zero, O::Add);
++    let b = ExtendedUnormBlend::of(&multiply);
++    let features = &p.fields().enabled.features;
++    assert!(features.contains(&VkFeature::AttachmentFeedbackLoopLayout));
++    assert!(features.contains(&VkFeature::RasterizationOrderColorAttachmentAccess));
++    assert!(!fixed_plane_multiply(multiply.pixel_format, &b, &p, false));
++    assert!(fixed_plane_multiply(multiply.pixel_format, &b, &p, true));
++    let state = extended_blend(&multiply, &p).unwrap().unwrap().state;
++    assert_eq!(
++        (state.src_color, state.dst_color),
++        (V::SRC_ALPHA, V::ONE_MINUS_SRC_COLOR)
++    );
++    assert_eq!((state.src_alpha, state.dst_alpha), (V::ZERO, V::ZERO));
+     // The alpha plane.
+     for (name, c, want) in [
+         (
+diff --git a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
+index 4c3d760566589816ec460ac0d5d5ab83e2d2fac9..8bf1a51fc29e2aded2e88445ba589f37b05865a4 100644
+--- a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
++++ b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
+@@ -888,8 +888,8 @@ fn two_plane_targets_render_their_alpha_planes_past_the_last_attachment() {
+ ///
+ /// Paths without that ordering guarantee — dynamic rendering / feedback-loop paths with empty
+ /// `input_attachments`, devices lacking `RasterizationOrderColorAttachmentAccess`, arrayed
+-/// fetches, or alpha planes past `IN_PLACE_COLORS` — refuse shader blending. Devices lacking
+-/// the feature can still multiply a two-plane target using fixed-function blending.
++/// fetches, or alpha planes past `IN_PLACE_COLORS` — refuse shader blending. The same two-plane
++/// multiply works in fixed function on an unordered device or on the feedback-loop path.
+ #[test]
+ fn uncovered_two_plane_and_bgr10_blends_require_ordered_input_attachments() {
+     use crate::device::requirements::VkFeature;
+@@ -964,12 +964,10 @@ fn uncovered_two_plane_and_bgr10_blends_require_ordered_input_attachments() {
+     //    with `input_attachments` populated for WebKit/CA's 3-attachment pass
+     //    `[RGB10A8_2P_XR10, RGBA16Float, R32Float]` (alpha plane at attachment 3 < 4).
+     let ordered = venue("lavapipe");
++    let features = &ordered.fields().enabled.features;
++    assert!(features.contains(&VkFeature::AttachmentFeedbackLoopLayout));
+     assert!(
+-        ordered
+-            .fields()
+-            .enabled
+-            .features
+-            .contains(&VkFeature::RasterizationOrderColorAttachmentAccess),
++        features.contains(&VkFeature::RasterizationOrderColorAttachmentAccess),
+         "lavapipe enables RasterizationOrderColorAttachmentAccess"
+     );
+     let v_ordered = compile(&bc, "rt6_fill_vertex", &ordered).expect("vertex");
+@@ -1042,17 +1040,35 @@ fn uncovered_two_plane_and_bgr10_blends_require_ordered_input_attachments() {
+                 .unwrap_or_else(|e| panic!("ordered {name} L3: {e}"));
+         }
+ 
+-        // Without `input_attachments` (dynamic rendering / feedback-loop path, or `bare` pass),
+-        // even on a profile with `AttachmentFeedbackLoopLayout` AND
+-        // `RasterizationOrderColorAttachmentAccess`, the pipeline MUST stay refused.
++        // A profile with both features can take the WebKit multiply through fixed function
++        // when the active feedback-loop path supplied no ordered input attachments.
+         let bare_inputs = fragment_inputs(&r, &ordered);
+-        let e = compile_with(&bc, "rt6_fill_rgba16float", &ordered, &bare_inputs)
+-            .expect_err("without input_attachments must refuse");
+-        assert!(
+-            matches!(&e, Error::Unsupported(u)
+-                if u.cause == Some(Cause::Format(FormatCause::TwoPlaneBlend))),
+-            "bare {name}: {e:?}"
+-        );
++        if name == "multiply" {
++            let f = compile_with(&bc, "rt6_fill_rgba16float", &ordered, &bare_inputs)
++                .expect("feedback loop multiply");
++            assert!(f.interface.in_place_colors.is_empty());
++            assert!(f.precision.contains(&PrecisionNote::ExtendedRangeBlendWindow));
++            let l = link(&[&v_ordered, &f], &render(&r), &ordered).expect("feedback loop link");
++            let states = &l.graphics.as_ref().unwrap().color_attachments;
++            let rgb = states[0].unwrap().blend.unwrap();
++            assert_eq!(
++                (rgb.src_color, rgb.dst_color),
++                (V::SRC_ALPHA, V::ONE_MINUS_SRC_COLOR)
++            );
++            assert_eq!((rgb.src_alpha, rgb.dst_alpha), (V::ZERO, V::ZERO));
++            let alpha = states[3].unwrap().blend.unwrap();
++            assert_eq!((alpha.src_color, alpha.dst_color), (V::DST_COLOR, V::ZERO));
++            let w = relocate(&f, &l.table).expect("relocate");
++            check_words_valid(&w, &f.requirements, &ordered).expect("feedback loop multiply L3");
++        } else {
++            let e = compile_with(&bc, "rt6_fill_rgba16float", &ordered, &bare_inputs)
++                .expect_err("without input_attachments must refuse other modes");
++            assert!(
++                matches!(&e, Error::Unsupported(u)
++                    if u.cause == Some(Cause::Format(FormatCause::TwoPlaneBlend))),
++                "bare {name}: {e:?}"
++            );
++        }
+ 
+         // With arrayed fetch on color 0, input attachments cannot serve it: must stay refused.
+         let mut arrayed_inputs = inputs.clone();
