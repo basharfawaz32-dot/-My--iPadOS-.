@@ -152,6 +152,10 @@ enum Device {
         if (disp == null && dman != null) disp = dman.getDisplay(android.view.Display.DEFAULT_DISPLAY);
         if (disp != null) disp.getRealMetrics(dm);
         else dm = c.getResources().getDisplayMetrics();
+        MacDesktop.Config cfg = MacDesktopPrefs.load(c);
+        if (cfg.enabled) {
+            return MacDesktop.resolveGeometry(cfg, dm.widthPixels, dm.heightPixels, dm.densityDpi);
+        }
         int w = Math.max(dm.widthPixels, dm.heightPixels);
         int h = Math.min(dm.widthPixels, dm.heightPixels);
         if (w < 1280 || h < 720) { w = 1920; h = 1080; }

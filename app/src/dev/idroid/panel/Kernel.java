@@ -28,6 +28,7 @@ final class Kernel {
      */
     static volatile int panelPort = PanelLink.PORT;
     static volatile BootStats stats;
+    private static volatile String activeMacPanelSpec;
     private static Process process;  // the first ikernel process (launchd), if this app process started it
     private static volatile int generation;  // one more for each boot, to tell a watcher its boot is gone
     private static final Object bootLock = new Object();  // a boot beginning and a watcher reporting do not cross
@@ -78,6 +79,7 @@ final class Kernel {
         // Hardware rendering, where the GPU's host starts.
         Device device = Device.current(c);
         PhoneDisplay display = null;
+        String macPanelSpec = null;
         if (device == Device.PHONE) {
             android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
             int quality = prefs.getInt(PhoneDisplay.SCALE, 3);
@@ -95,8 +97,9 @@ final class Kernel {
             }
         } else if (device == Device.MAC) {
             int[] geom = Device.macPanelGeometry(c);
+            macPanelSpec = MacDesktop.panelSpec(geom);
             cmd.add("--panel");
-            cmd.add(geom[0] + "x" + geom[1] + "@" + geom[2]);
+            cmd.add(macPanelSpec);
             cmd.add("--touch-rotate");
             cmd.add("0");
         }
@@ -147,6 +150,7 @@ final class Kernel {
                 boot.gpu = requestsGpu;
             }
             ExitReport.watch(c, process);
+            activeMacPanelSpec = macPanelSpec;
             panelPort = port;
             savePort(c, port);
             Log.i(TAG, "booted: " + ikernel);
@@ -265,6 +269,7 @@ final class Kernel {
         killAll();
         stats = null;
         process = null;
+        activeMacPanelSpec = null;
         // The processes are ending, not ended: until the old system's panel link is gone a
         // boot would take it for a running system of the new device and start nothing.
         long deadline = android.os.SystemClock.uptimeMillis() + PANEL_GONE_MS;
@@ -278,6 +283,19 @@ final class Kernel {
         if (Device.current(c) != Device.PHONE || !hasFirmware(c)) return;
         switchTo(c, Device.PHONE);
         boot(c);
+    }
+
+    /** Restarts macOS with freshly resolved panel geometry when desktop settings change. */
+    static synchronized void restartMac(Context c) {
+        if (Device.current(c) != Device.MAC || !hasFirmware(c)) return;
+        switchTo(c, Device.MAC);
+        boot(c);
+    }
+
+    /** Returns the active macOS panel spec if this process booted macOS and it is still alive. */
+    static String runningMacPanelSpec() {
+        Process p = process;
+        return p != null && p.isAlive() ? activeMacPanelSpec : null;
     }
 
     /** What the activity on screen does when iOS ends itself (MainActivity). */
@@ -344,6 +362,7 @@ final class Kernel {
         killAll();
         stats = null;
         process = null;
+        activeMacPanelSpec = null;
     }
 
     /**

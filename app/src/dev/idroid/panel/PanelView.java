@@ -188,6 +188,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private float mouseLastX, mouseLastY;
     private int mouseButtons;
     private boolean mouseSplashPress;  // a press the splash took: none of it goes to the desktop
+    private volatile boolean naturalScroll;
     /**
      * The GPU layer's count of frames when this boot began (clearFailure): a frame since then is
      * this boot's own, and the layer shows the panel. The count is the process's and never goes
@@ -218,6 +219,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         mac = device == Device.MAC;
         if (mac) {
             setPointerIcon(PointerIcon.getSystemIcon(context, PointerIcon.TYPE_NULL));
+            naturalScroll = MacDesktopPrefs.load(context).naturalScroll;
             int[] geom = Device.macPanelGeometry(context);
             defaultAspect = (float) geom[0] / geom[1];
         } else {
@@ -1303,6 +1305,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         return edge;
     }
 
+    void reloadMacPrefs() {
+        if (mac) naturalScroll = MacDesktopPrefs.load(getContext()).naturalScroll;
+    }
+
     static boolean isMouseEvent(MotionEvent e) {
         if (e.isFromSource(InputDevice.SOURCE_MOUSE)) return true;
         return e.getPointerCount() > 0 && e.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE;
@@ -1351,7 +1357,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (action == MotionEvent.ACTION_SCROLL) {
             float vy = e.getAxisValue(MotionEvent.AXIS_VSCROLL);
             float hx = e.getAxisValue(MotionEvent.AXIS_HSCROLL);
-            if (vy != 0f || hx != 0f) link.wheel(vy * 3.0f, -hx * 3.0f);
+            if (vy != 0f || hx != 0f) {
+                float sign = naturalScroll ? -1f : 1f;
+                link.wheel(vy * 3.0f * sign, -hx * 3.0f * sign);
+            }
             return true;
         }
         if (action == MotionEvent.ACTION_HOVER_EXIT) {

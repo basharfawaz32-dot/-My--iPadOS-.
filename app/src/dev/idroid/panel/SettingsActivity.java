@@ -4,12 +4,27 @@ package dev.idroid.panel;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Intent;
+import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.hardware.display.DisplayManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.Settings;
+import android.text.InputType;
 import android.text.TextUtils;
+import android.util.DisplayMetrics;
+import android.view.Display;
 import android.view.Gravity;
 import android.view.View;
+import android.widget.Button;
+import android.widget.EditText;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -27,7 +42,7 @@ import java.io.InputStream;
  * own (AndroidManifest.xml), so that opening it leaves iOS's where it is.
  */
 public final class SettingsActivity extends Activity {
-    private enum Page { MAIN, ABOUT, LICENSES, TEXT }
+    private enum Page { MAIN, ABOUT, LICENSES, TEXT, MAC_DESKTOP }
 
     private Ui ui;
     private int WHITE, GREY, GREEN, RED;  // the palette (Ui), under the names the code reads
@@ -37,20 +52,46 @@ public final class SettingsActivity extends Activity {
     private Page page = Page.MAIN;
     private String textAsset;  // the TEXT page's: an asset of the APK (the licenses)
     private String hint;       // a choice just made, said under the card it belongs to
+    private boolean showDesktopSetup;
+    private boolean resumedOnce;
+    private boolean restartingMac;
     private TextView back, title;
     private LinearLayout body;
     private ScrollView scroll;
     private TextView updateDetail, logsDetail;
     private final BootDiagnostics diagnostics = new BootDiagnostics();
     private AlertDialog crashes;
+    private DisplayManager displayManager;
+    private final DisplayManager.DisplayListener desktopDisplayListener = new DisplayManager.DisplayListener() {
+        @Override public void onDisplayAdded(int displayId) { refreshDesktopIfVisible(); }
+        @Override public void onDisplayRemoved(int displayId) { refreshDesktopIfVisible(); }
+        @Override public void onDisplayChanged(int displayId) { refreshDesktopIfVisible(); }
+    };
+
+    private void refreshDesktopIfVisible() {
+        if (!isFinishing() && !isDestroyed() && (page == Page.MAC_DESKTOP || page == Page.MAIN)) {
+            render();
+        }
+    }
 
     @Override protected void onStart() {
         super.onStart();
         diagnostics.resume();
+        if (displayManager == null) displayManager = getSystemService(DisplayManager.class);
+        if (displayManager != null) {
+            displayManager.registerDisplayListener(desktopDisplayListener, new Handler(Looper.getMainLooper()));
+        }
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        if (resumedOnce) refreshDesktopIfVisible();
+        resumedOnce = true;
     }
 
     @Override protected void onStop() {
         diagnostics.pause();
+        if (displayManager != null) displayManager.unregisterDisplayListener(desktopDisplayListener);
         if (crashes != null) crashes.dismiss();
         super.onStop();
     }
@@ -108,6 +149,7 @@ public final class SettingsActivity extends Activity {
         if (saved != null) {
             page = Page.valueOf(saved.getString("page", Page.MAIN.name()));
             textAsset = saved.getString("text");
+            showDesktopSetup = saved.getBoolean("desktop_setup", false);
         }
         if (Build.VERSION.SDK_INT >= 33) takeBack();
         render();
@@ -118,6 +160,7 @@ public final class SettingsActivity extends Activity {
         super.onSaveInstanceState(out);
         out.putString("page", page.name());
         out.putString("text", textAsset);
+        out.putBoolean("desktop_setup", showDesktopSetup);
     }
 
     @android.annotation.TargetApi(33)
@@ -154,6 +197,7 @@ public final class SettingsActivity extends Activity {
             case ABOUT: about(); break;
             case LICENSES: licenses(); break;
             case TEXT: text(); break;
+            case MAC_DESKTOP: macDesktop(); break;
         }
     }
 
@@ -170,6 +214,10 @@ public final class SettingsActivity extends Activity {
             boolean now = d == current;
             String detail = d.system + " " + d.version + (now ? " · " + getString(R.string.settings_device_current) : "");
             row(g, d.name, detail, v -> { if (!now) switchTo(d); });
+        }
+        if (current == Device.MAC) {
+            LinearLayout desktop = group(null);
+            row(desktop, getString(R.string.mac_desktop_title), desktopSummary(), v -> go(Page.MAC_DESKTOP));
         }
         if (current.ios()) {
             row(g, getString(R.string.ipa_pick), getString(R.string.ipa_pick_detail, current.system),
@@ -340,6 +388,467 @@ public final class SettingsActivity extends Activity {
             hint = getString(R.string.phone_next_boot);
             render();
         });
+    }
+
+    // ---- Desktop on a computer ----
+
+    @SuppressWarnings("deprecation")
+    private int[] currentTargetDisplayMetrics() {
+        Display ext = MacExternalDisplay.pickDisplay(this);
+        DisplayMetrics dm = new DisplayMetrics();
+        if (ext != null) {
+            ext.getRealMetrics(dm);
+            return new int[] {dm.widthPixels, dm.heightPixels, dm.densityDpi};
+        }
+        if (displayManager == null) displayManager = getSystemService(DisplayManager.class);
+        Display def = displayManager != null ? displayManager.getDisplay(Display.DEFAULT_DISPLAY) : null;
+        if (def != null) {
+            def.getRealMetrics(dm);
+            return new int[] {dm.widthPixels, dm.heightPixels, dm.densityDpi};
+        }
+        dm = getResources().getDisplayMetrics();
+        return new int[] {dm.widthPixels, dm.heightPixels, dm.densityDpi};
+    }
+
+    @SuppressWarnings("deprecation")
+    private static String describeDisplay(Display d) {
+        if (d == null) return "";
+        DisplayMetrics dm = new DisplayMetrics();
+        d.getRealMetrics(dm);
+        String res = dm.widthPixels > 0 && dm.heightPixels > 0
+                ? dm.widthPixels + "x" + dm.heightPixels
+                : "";
+        String name = d.getName();
+        if (name != null) name = name.trim();
+        if (name != null && !name.isEmpty() && !res.isEmpty()) return name + " (" + res + ")";
+        if (!res.isEmpty()) return res;
+        return name != null && !name.isEmpty() ? name : "External";
+    }
+
+    private String desktopSummary() {
+        Display ext = MacExternalDisplay.pickDisplay(this);
+        if (ext != null) return getString(R.string.mac_desktop_summary_connected, describeDisplay(ext));
+        MacDesktop.Config cfg = MacDesktopPrefs.load(this);
+        if (!cfg.enabled) return getString(R.string.mac_desktop_summary_off);
+        int[] dm = currentTargetDisplayMetrics();
+        return getString(R.string.mac_desktop_summary_on, MacDesktop.resolutionSummary(cfg, dm[0], dm[1], dm[2]));
+    }
+
+    private void macDesktop() {
+        title.setText(R.string.mac_desktop_title);
+        MacDesktop.Config cfg = MacDesktopPrefs.load(this);
+        int[] dm = currentTargetDisplayMetrics();
+        Display ext = MacExternalDisplay.pickDisplay(this);
+        boolean devOn = Setup.developerOptions(this);
+        boolean adbOn = MacDesktopPrefs.isUsbDebuggingEnabled(this);
+
+        // 1. Live environment checklist
+        LinearLayout envCard = group(getString(R.string.mac_desktop_status_heading));
+        LinearLayout envBody = new LinearLayout(this);
+        envBody.setOrientation(LinearLayout.VERTICAL);
+        envBody.setPadding(dp(16), 0, dp(16), dp(16));
+        envCard.addView(envBody);
+
+        String androidFinding;
+        int androidColor;
+        if (Build.VERSION.SDK_INT >= 35) {
+            androidFinding = getString(R.string.mac_desktop_check_android_uhid, Build.VERSION.RELEASE, Build.VERSION.SDK_INT);
+            androidColor = GREEN;
+        } else if (Build.VERSION.SDK_INT >= 30) {
+            androidFinding = getString(R.string.mac_desktop_check_android_mirror, Build.VERSION.RELEASE, Build.VERSION.SDK_INT);
+            androidColor = ui.warn;
+        } else {
+            androidFinding = getString(R.string.mac_desktop_check_android_sdk, Build.VERSION.RELEASE, Build.VERSION.SDK_INT);
+            androidColor = ui.warn;
+        }
+        ui.check(envBody, getString(R.string.mac_desktop_check_android), androidFinding, androidColor);
+        ui.check(envBody, getString(R.string.mac_desktop_check_dev),
+                getString(devOn ? R.string.mac_desktop_check_dev_on : R.string.mac_desktop_check_dev_off),
+                devOn ? GREEN : ui.warn);
+        if (!devOn) {
+            ui.button(envBody, getString(R.string.phantom_open_about),
+                    v -> openSettingsAction(Settings.ACTION_DEVICE_INFO_SETTINGS));
+        }
+        ui.check(envBody, getString(R.string.mac_desktop_check_adb),
+                getString(adbOn ? R.string.mac_desktop_check_adb_on : R.string.mac_desktop_check_adb_off),
+                adbOn ? GREEN : ui.warn);
+        if (devOn && !adbOn) {
+            ui.button(envBody, getString(R.string.phantom_open_devoptions),
+                    v -> openSettingsAction(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS));
+        }
+        ui.check(envBody, getString(R.string.mac_desktop_check_display),
+                ext != null ? getString(R.string.mac_desktop_check_display_found, describeDisplay(ext))
+                        : getString(R.string.mac_desktop_check_display_none),
+                ext != null ? GREEN : GREY);
+
+        // 2. Computer setup guide (scrcpy)
+        if (!cfg.setupDone || showDesktopSetup) {
+            LinearLayout setupCard = group(getString(R.string.mac_desktop_setup_heading));
+            LinearLayout setupBody = new LinearLayout(this);
+            setupBody.setOrientation(LinearLayout.VERTICAL);
+            setupBody.setPadding(dp(16), dp(12), dp(16), dp(16));
+            setupCard.addView(setupBody);
+
+            ui.label(setupBody, getString(R.string.mac_desktop_setup_body), 14, WHITE);
+            codeBlockWithOs(setupBody, getString(R.string.mac_desktop_setup_install_label),
+                    cfg.hostOs, cfg.hostOs.installCommand(), false, cfg);
+            if (cfg.hostOs == MacDesktop.HostOs.LINUX) {
+                TextView linuxNote = ui.label(setupBody, getString(R.string.mac_desktop_setup_linux_note), 13, GREY);
+                linuxNote.setPadding(0, dp(8), 0, 0);
+            }
+            LinearLayout actions = new LinearLayout(this);
+            actions.setOrientation(LinearLayout.HORIZONTAL);
+            actions.setPadding(0, dp(8), 0, 0);
+            ui.button(actions, getString(R.string.mac_desktop_setup_releases),
+                    v -> UpdateCheck.open(this, MacDesktop.SCRCPY_RELEASES_URL));
+            Button doneBtn = ui.button(actions, getString(R.string.mac_desktop_setup_done), v -> {
+                cfg.setupDone = true;
+                showDesktopSetup = false;
+                MacDesktopPrefs.save(this, cfg);
+                render();
+            });
+            ui.primary(doneBtn);
+            setupBody.addView(actions);
+        } else {
+            LinearLayout setupRow = group(null);
+            row(setupRow, getString(R.string.mac_desktop_setup_reopen),
+                    getString(R.string.mac_desktop_setup_reopen_detail), v -> {
+                        showDesktopSetup = true;
+                        render();
+                    });
+        }
+
+        // 3. Launch command & Start button
+        LinearLayout launchCard = group(getString(R.string.mac_desktop_launch_heading));
+        LinearLayout launchBody = new LinearLayout(this);
+        launchBody.setOrientation(LinearLayout.VERTICAL);
+        launchBody.setPadding(dp(16), dp(12), dp(16), dp(16));
+        launchCard.addView(launchBody);
+
+        if (cfg.mode.usesScrcpy()) {
+            String cmd = MacDesktop.buildCommand(cfg, dm[0], dm[1], dm[2]);
+            codeBlockWithOs(launchBody, getString(R.string.mac_desktop_launch_cmd_label),
+                    cfg.hostOs, cmd, true, cfg);
+            TextView tip = ui.label(launchBody,
+                    getString(cfg.hostOs == MacDesktop.HostOs.MACOS
+                            ? R.string.mac_desktop_launch_tip_macos : R.string.mac_desktop_launch_tip_pc),
+                    13, GREY);
+            tip.setPadding(0, dp(10), 0, 0);
+        } else {
+            ui.label(launchBody, getString(R.string.mac_desktop_launch_external_note), 14, GREY);
+        }
+        Button startBtn = ui.button(launchBody,
+                getString(restartingMac ? R.string.mac_desktop_restarting : R.string.mac_desktop_start),
+                v -> startMacDesktop(cfg));
+        startBtn.setEnabled(!restartingMac);
+        ui.primary(startBtn);
+        LinearLayout.LayoutParams startLp = (LinearLayout.LayoutParams) startBtn.getLayoutParams();
+        startLp.width = LinearLayout.LayoutParams.MATCH_PARENT;
+        startLp.topMargin = dp(14);
+        startLp.rightMargin = 0;
+        startBtn.setLayoutParams(startLp);
+
+        // 4. Display & input options
+        LinearLayout opts = group(getString(R.string.mac_desktop_options_heading));
+        ui.switchRow(opts, getString(R.string.mac_desktop_enable),
+                getString(cfg.enabled ? R.string.mac_desktop_enable_on : R.string.mac_desktop_enable_off),
+                cfg.enabled, (button, checked) -> {
+                    cfg.enabled = checked;
+                    MacDesktopPrefs.save(this, cfg);
+                    button.post(this::render);
+                });
+        row(opts, getString(R.string.mac_desktop_resolution),
+                presetDetail(cfg, dm[0], dm[1], dm[2]), v -> chooseDesktopPreset(cfg));
+        row(opts, getString(R.string.mac_desktop_mode),
+                modeLabel(cfg.mode), v -> chooseDesktopMode(cfg));
+        boolean swapAltCmd = MacDesktopPrefs.swapAltCmd(this);
+        ui.switchRow(opts, getString(R.string.mac_desktop_swap_alt_cmd),
+                getString(swapAltCmd ? R.string.mac_desktop_swap_alt_cmd_on : R.string.mac_desktop_swap_alt_cmd_off),
+                swapAltCmd, (button, checked) -> {
+                    MacDesktopPrefs.setSwapAltCmd(this, checked);
+                    button.post(this::render);
+                });
+        ui.switchRow(opts, getString(R.string.mac_desktop_natural_scroll),
+                getString(cfg.naturalScroll ? R.string.mac_desktop_natural_scroll_on : R.string.mac_desktop_natural_scroll_off),
+                cfg.naturalScroll, (button, checked) -> {
+                    cfg.naturalScroll = checked;
+                    MacDesktopPrefs.save(this, cfg);
+                    button.post(this::render);
+                });
+        ui.switchRow(opts, getString(R.string.mac_desktop_hide_overlay),
+                getString(cfg.hideOverlay ? R.string.mac_desktop_hide_overlay_on : R.string.mac_desktop_hide_overlay_off),
+                cfg.hideOverlay, (button, checked) -> {
+                    cfg.hideOverlay = checked;
+                    MacDesktopPrefs.save(this, cfg);
+                    button.post(this::render);
+                });
+        if (cfg.mode.usesScrcpy()) {
+            ui.switchRow(opts, getString(R.string.mac_desktop_forward_audio),
+                    getString(cfg.forwardAudio ? R.string.mac_desktop_forward_audio_on : R.string.mac_desktop_forward_audio_off),
+                    cfg.forwardAudio, (button, checked) -> {
+                        cfg.forwardAudio = checked;
+                        MacDesktopPrefs.save(this, cfg);
+                        button.post(this::render);
+                    });
+        }
+        if (cfg.mode == MacDesktop.Mode.MIRROR_UHID) {
+            ui.switchRow(opts, getString(R.string.mac_desktop_turn_screen_off),
+                    getString(cfg.turnScreenOff ? R.string.mac_desktop_turn_screen_off_on : R.string.mac_desktop_turn_screen_off_off),
+                    cfg.turnScreenOff, (button, checked) -> {
+                        cfg.turnScreenOff = checked;
+                        MacDesktopPrefs.save(this, cfg);
+                        button.post(this::render);
+                    });
+        }
+        ui.footer(opts, getString(R.string.mac_desktop_footer));
+    }
+
+    /**
+     * Renders a dark code block with an OS switcher (macOS | Windows | Linux) pinned to its
+     * top-right corner, plus Copy (and optional Share) actions below.
+     */
+    private void codeBlockWithOs(LinearLayout parent, String headerLabel, MacDesktop.HostOs selected,
+                                 String command, boolean allowShare, MacDesktop.Config cfg) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable boxBg = new GradientDrawable();
+        boxBg.setColor(ui.bg);
+        boxBg.setCornerRadius(dp(10));
+        boxBg.setStroke(dp(1), ui.line);
+        box.setBackground(boxBg);
+        box.setPadding(dp(12), dp(10), dp(12), dp(10));
+        parent.addView(box, ui.wrap(dp(10)));
+
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        TextView headTitle = ui.label(header, headerLabel, 12, GREY);
+        headTitle.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+
+        LinearLayout osTabs = new LinearLayout(this);
+        osTabs.setOrientation(LinearLayout.HORIZONTAL);
+        GradientDrawable tabsBg = new GradientDrawable();
+        tabsBg.setColor(ui.card);
+        tabsBg.setCornerRadius(dp(8));
+        osTabs.setBackground(tabsBg);
+        osTabs.setPadding(dp(2), dp(2), dp(2), dp(2));
+
+        for (MacDesktop.HostOs os : MacDesktop.HostOs.values()) {
+            boolean active = os == selected;
+            TextView pill = new TextView(this);
+            pill.setText(os.label);
+            pill.setTextSize(11);
+            pill.setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+            pill.setTextColor(active ? Color.BLACK : GREY);
+            pill.setPadding(dp(8), dp(4), dp(8), dp(4));
+            if (active) {
+                GradientDrawable pillBg = new GradientDrawable();
+                pillBg.setColor(ui.accent);
+                pillBg.setCornerRadius(dp(6));
+                pill.setBackground(pillBg);
+            }
+            pill.setOnClickListener(v -> {
+                if (cfg.hostOs != os) {
+                    cfg.hostOs = os;
+                    MacDesktopPrefs.save(this, cfg);
+                    render();
+                }
+            });
+            osTabs.addView(pill);
+        }
+        header.addView(osTabs);
+        box.addView(header, ui.wrap(0));
+
+        TextView codeView = ui.label(box, command, 12, WHITE);
+        codeView.setTypeface(Typeface.MONOSPACE);
+        codeView.setTextIsSelectable(true);
+        codeView.setPadding(0, dp(10), 0, dp(6));
+
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        Button copyBtn = ui.button(actions, getString(R.string.mac_desktop_copy), null);
+        copyBtn.setOnClickListener(v -> {
+            ClipboardManager cm = getSystemService(ClipboardManager.class);
+            if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("scrcpy", command));
+            copyBtn.setText(R.string.mac_desktop_copied);
+        });
+        if (allowShare) {
+            ui.button(actions, getString(R.string.mac_desktop_share), v -> {
+                try {
+                    Intent share = new Intent(Intent.ACTION_SEND)
+                            .setType("text/plain")
+                            .putExtra(Intent.EXTRA_TEXT, command);
+                    startActivity(Intent.createChooser(share, getString(R.string.mac_desktop_share_title)));
+                } catch (ActivityNotFoundException ignored) { }
+            });
+        }
+        box.addView(actions);
+    }
+
+    private String presetDetail(MacDesktop.Config cfg, int dispW, int dispH, int dispDpi) {
+        if (cfg.preset == MacDesktop.Preset.AUTO) {
+            return getString(R.string.mac_desktop_resolution_auto_detail,
+                    MacDesktop.resolutionSummary(cfg, dispW, dispH, dispDpi));
+        }
+        if (cfg.preset == MacDesktop.Preset.CUSTOM) {
+            return getString(R.string.mac_desktop_resolution_custom_detail,
+                    MacDesktop.resolutionSummary(cfg, dispW, dispH, dispDpi));
+        }
+        return cfg.preset.label;
+    }
+
+    private String modeLabel(MacDesktop.Mode mode) {
+        switch (mode) {
+            case VIRTUAL_UHID: return getString(R.string.mac_desktop_mode_virtual_uhid);
+            case MIRROR_UHID: return getString(R.string.mac_desktop_mode_mirror_uhid);
+            case VIRTUAL_SDK: return getString(R.string.mac_desktop_mode_virtual_sdk);
+            case EXTERNAL_DISPLAY: return getString(R.string.mac_desktop_mode_external);
+            default: return mode.name();
+        }
+    }
+
+    private String modeDetail(MacDesktop.Mode mode) {
+        switch (mode) {
+            case VIRTUAL_UHID: return getString(R.string.mac_desktop_mode_virtual_uhid_desc);
+            case MIRROR_UHID: return getString(R.string.mac_desktop_mode_mirror_uhid_desc);
+            case VIRTUAL_SDK: return getString(R.string.mac_desktop_mode_virtual_sdk_desc);
+            case EXTERNAL_DISPLAY: return getString(R.string.mac_desktop_mode_external_desc);
+            default: return "";
+        }
+    }
+
+    private void chooseDesktopPreset(MacDesktop.Config cfg) {
+        MacDesktop.Preset[] presets = MacDesktop.Preset.values();
+        String[] labels = new String[presets.length];
+        int[] dm = currentTargetDisplayMetrics();
+        for (int i = 0; i < presets.length; i++) {
+            if (presets[i] == MacDesktop.Preset.AUTO) {
+                MacDesktop.Config autoCfg = new MacDesktop.Config();
+                autoCfg.preset = MacDesktop.Preset.AUTO;
+                labels[i] = getString(R.string.mac_desktop_resolution_auto_detail,
+                        MacDesktop.resolutionSummary(autoCfg, dm[0], dm[1], dm[2]));
+            } else if (presets[i] == MacDesktop.Preset.CUSTOM) {
+                labels[i] = getString(R.string.mac_desktop_resolution_custom_detail,
+                        cfg.customWidth + "\u00d7" + cfg.customHeight);
+            } else {
+                labels[i] = presets[i].label;
+            }
+        }
+        ui.choose(getString(R.string.mac_desktop_resolution), labels, cfg.preset.ordinal(), which -> {
+            MacDesktop.Preset picked = presets[which];
+            if (picked == MacDesktop.Preset.CUSTOM) {
+                promptCustomResolution(cfg);
+            } else {
+                cfg.preset = picked;
+                MacDesktopPrefs.save(this, cfg);
+                render();
+            }
+        });
+    }
+
+    private void promptCustomResolution(MacDesktop.Config cfg) {
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(dp(20), dp(12), dp(20), dp(4));
+
+        TextView note = new TextView(this);
+        note.setText(R.string.mac_desktop_custom_hint);
+        note.setTextColor(GREY);
+        note.setTextSize(13);
+        form.addView(note);
+
+        EditText widthInput = new EditText(this);
+        widthInput.setHint(R.string.mac_desktop_custom_width);
+        widthInput.setInputType(InputType.TYPE_CLASS_NUMBER);
+        widthInput.setTextColor(WHITE);
+        widthInput.setHintTextColor(GREY);
+        widthInput.setText(String.valueOf(cfg.customWidth));
+        form.addView(widthInput, ui.wrap(dp(12)));
+
+        EditText heightInput = new EditText(this);
+        heightInput.setHint(R.string.mac_desktop_custom_height);
+        heightInput.setInputType(InputType.TYPE_CLASS_NUMBER);
+        heightInput.setTextColor(WHITE);
+        heightInput.setHintTextColor(GREY);
+        heightInput.setText(String.valueOf(cfg.customHeight));
+        form.addView(heightInput, ui.wrap(dp(8)));
+
+        new AlertDialog.Builder(this, R.style.Idroid_Dialog)
+                .setTitle(R.string.mac_desktop_custom_title)
+                .setView(form)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(android.R.string.ok, (d, w) -> {
+                    int parsedW = cfg.customWidth;
+                    int parsedH = cfg.customHeight;
+                    try { parsedW = Integer.parseInt(widthInput.getText().toString().trim()); }
+                    catch (NumberFormatException ignored) { }
+                    try { parsedH = Integer.parseInt(heightInput.getText().toString().trim()); }
+                    catch (NumberFormatException ignored) { }
+                    cfg.preset = MacDesktop.Preset.CUSTOM;
+                    cfg.customWidth = MacDesktop.clampWidth(Math.max(parsedW, parsedH));
+                    cfg.customHeight = MacDesktop.clampHeight(Math.min(parsedW, parsedH));
+                    MacDesktopPrefs.save(this, cfg);
+                    render();
+                })
+                .show();
+    }
+
+    private void chooseDesktopMode(MacDesktop.Config cfg) {
+        MacDesktop.Mode[] modes = MacDesktop.Mode.values();
+        String[] labels = new String[modes.length];
+        for (int i = 0; i < modes.length; i++) {
+            labels[i] = modeLabel(modes[i]) + " — " + modeDetail(modes[i]);
+        }
+        ui.choose(getString(R.string.mac_desktop_mode), labels, cfg.mode.ordinal(), which -> {
+            cfg.mode = modes[which];
+            MacDesktopPrefs.save(this, cfg);
+            render();
+        });
+    }
+
+    private void startMacDesktop(MacDesktop.Config cfg) {
+        if (restartingMac) return;
+        cfg.enabled = true;
+        MacDesktopPrefs.save(this, cfg);
+        String desiredSpec = MacDesktop.panelSpec(Device.macPanelGeometry(this));
+        String runningSpec = Kernel.runningMacPanelSpec();
+        if (runningSpec != null && !runningSpec.equals(desiredSpec)) {
+            new AlertDialog.Builder(this, R.style.Idroid_Dialog)
+                    .setTitle(getString(R.string.mac_desktop_restart_title, desiredSpec))
+                    .setMessage(getString(R.string.mac_desktop_restart_body, runningSpec))
+                    .setNegativeButton(R.string.mac_desktop_open_without_restart, (d, w) -> openMainActivity())
+                    .setPositiveButton(R.string.mac_desktop_restart_now, (d, w) -> {
+                        if (restartingMac) return;
+                        restartingMac = true;
+                        render();
+                        android.content.Context app = getApplicationContext();
+                        new Thread(() -> {
+                            Kernel.restartMac(app);
+                            runOnUiThread(() -> {
+                                restartingMac = false;
+                                if (!isFinishing() && !isDestroyed()) openMainActivity();
+                            });
+                        }, "restart-mac").start();
+                    })
+                    .show();
+            return;
+        }
+        openMainActivity();
+    }
+
+    private void openMainActivity() {
+        startActivity(new Intent(this, MainActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                        | Intent.FLAG_ACTIVITY_CLEAR_TOP
+                        | Intent.FLAG_ACTIVITY_SINGLE_TOP));
+    }
+
+    private void openSettingsAction(String action) {
+        try {
+            startActivity(new Intent(action));
+        } catch (ActivityNotFoundException e) {
+            android.widget.Toast.makeText(this, action, android.widget.Toast.LENGTH_SHORT).show();
+        }
     }
 
     private void about() {

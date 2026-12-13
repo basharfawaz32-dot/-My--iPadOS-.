@@ -3,6 +3,7 @@
 package dev.idroid.panel;
 
 import android.app.Activity;
+import android.content.res.Configuration;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.KeyEvent;
@@ -115,8 +116,11 @@ public final class MainActivity extends Activity {
         panel.setLink(link);
         if (device.ios()) homeReady = new HomeReady(this, panel);
         if (watch) setContentView(withWatchCase(panel));
-        else if (mac) setContentView(withMacControls(panel));
-        else if (device == Device.PAD) setContentView(panel.withZoomButton());
+        else if (mac) {
+            setContentView(withMacControls(panel));
+            macControls.reloadPrefs();
+            macControls.updateHardwareKeyboard(getResources().getConfiguration());
+        } else if (device == Device.PAD) setContentView(panel.withZoomButton());
         else {
             setContentView(Build.VERSION.SDK_INT >= 30 ? aboveNavigationBar(panel) : panel);
             if (hasPip(this)) panel.onLayout(this::updatePip);
@@ -468,10 +472,21 @@ public final class MainActivity extends Activity {
     }
 
     @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (mac && macControls != null) macControls.updateHardwareKeyboard(newConfig);
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
         resumed = true;
         if (quickActions != null) quickActions.setActive(!isInPictureInPictureMode());
+        if (mac && panel != null) panel.reloadMacPrefs();
+        if (mac && macControls != null) {
+            macControls.reloadPrefs();
+            macControls.updateHardwareKeyboard(getResources().getConfiguration());
+        }
         if (panel != null && !isInPictureInPictureMode()) openCameraLink();
         updatePip();
         WindowBrightness.apply(this);
