@@ -9,19 +9,21 @@ import java.io.IOException;
 final class PhoneProfile {
     static final String ENABLED = "phone-performance";
 
-    // The SM8650 has two efficiency cores and six performance cores. Identify the
-    // clusters by capacity, without assuming the vendor's CPU numbering.
-    static int performanceCpus(String soc, String gpu, int[] capacity) {
-        if (!"SM8650".equalsIgnoreCase(soc) || !gpu.matches("(?i)Adreno ?750(v[0-9]+)?")
-                || capacity.length != 8) return 0;
+    // Select at least half the cores only when it is separated from the little cores.
+    // Never pin a homogeneous CPU, a lone prime core or an incomplete topology.
+    static int performanceCpus(int[] capacity) {
+        if (capacity.length < 4 || capacity.length > 31) return 0;
         int peak = 0, mask = 0;
         for (int c : capacity) {
             if (c <= 0 || c > 1024) return 0;
             peak = Math.max(peak, c);
         }
-        for (int i = 0; i < capacity.length; i++)
+        for (int i = 0; i < capacity.length; i++) {
             if (capacity[i] * 4 >= peak * 3) mask |= 1 << i;
-        return Integer.bitCount(mask) == 6 ? mask : 0;
+            else if (capacity[i] * 5 > peak * 3) return 0;
+        }
+        int count = Integer.bitCount(mask);
+        return count >= 4 && count * 2 >= capacity.length && count < capacity.length ? mask : 0;
     }
 
     private static String read(String path) throws IOException {
@@ -31,14 +33,15 @@ final class PhoneProfile {
         }
     }
 
-    static int detect(String soc) {
-        if (!"SM8650".equalsIgnoreCase(soc)) return 0;
+    static int detect() {
         try {
-            String gpu = read("/sys/class/kgsl/kgsl-3d0/gpu_model");
-            int[] capacity = new int[8];
+            String cpu = "/sys/devices/system/cpu/";
+            String present = read(cpu + "present");
+            if (!present.matches("0-[0-9]{1,2}")) return 0;
+            int[] capacity = new int[Integer.parseInt(present.substring(2)) + 1];
             for (int i = 0; i < capacity.length; i++)
-                capacity[i] = Integer.parseInt(read("/sys/devices/system/cpu/cpu" + i + "/cpu_capacity"));
-            return performanceCpus(soc, gpu, capacity);
+                capacity[i] = Integer.parseInt(read(cpu + "cpu" + i + "/cpu_capacity"));
+            return performanceCpus(capacity);
         } catch (IOException | SecurityException | NumberFormatException e) {
             return 0;
         }

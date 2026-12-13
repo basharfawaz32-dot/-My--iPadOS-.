@@ -81,7 +81,7 @@ final class Kernel {
         int uiCpus = 0;
         if (device == Device.PHONE) {
             android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
-            if (prefs.getBoolean(PhoneProfile.ENABLED, false)) uiCpus = Gpu.phonePerformanceCpus(c);
+            if (prefs.getBoolean(PhoneProfile.ENABLED, false)) uiCpus = Gpu.verifiedPhoneCpus(c, home);
             int quality = prefs.getInt(PhoneDisplay.SCALE, uiCpus != 0 ? 2 : 3);
             // 只在启动时读取一次，保证内核与 GPU 使用同一个分辨率。
             PowerManager power = quality == PhoneDisplay.AUTO ? c.getSystemService(PowerManager.class) : null;

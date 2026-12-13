@@ -180,6 +180,12 @@ final class Gpu {
      * carries it. A few seconds; not on the main thread.
      */
     static Probe probe(Context c) {
+        return probe(c, 0);
+    }
+
+    // Test the actual driver and affinity together before applying the requested
+    // profile. Leave the setup probe and normal driver history independent.
+    private static Probe probe(Context c, int cpus) {
         if (!supportsHost()) return Probe.NO_HOST;
         File host = new File(c.getApplicationInfo().nativeLibraryDir, HOST);
         if (!host.exists()) return Probe.NO_HOST;
@@ -191,8 +197,9 @@ final class Gpu {
             boolean watch = Device.current(c) == Device.WATCH;
             boolean stuck = false;
             for (int pass = 0; pass < (watch ? 2 : 1) && !stuck; pass++)
-            for (boolean turnip : drivers(c, null)) {
+            for (boolean turnip : cpus == 0 ? drivers(c, null) : Collections.singletonList(true)) {
                 List<String> cmd = new ArrayList<>();
+                if (cpus != 0) Collections.addAll(cmd, "/system/bin/taskset", Integer.toHexString(cpus));
                 cmd.add(host.getPath());
                 cmd.addAll(driver(c, turnip));
                 Collections.addAll(cmd, "-v", SOCKET + "-probe");
@@ -201,7 +208,8 @@ final class Gpu {
                 boolean up = listens(p, log, from, SOCKET + "-probe");
                 boolean ended = end(p);
                 if (up) {
-                    remember(c, home, turnip);
+                    if (cpus == 0) remember(c, home, turnip);
+                    else if (!ended) return Probe.REFUSED;
                     return pass == 1 ? Probe.APPS : Probe.YES;
                 }
                 if (!ended) { stuck = true; break; }
@@ -239,9 +247,16 @@ final class Gpu {
     }
 
     static int phonePerformanceCpus(Context c) {
-        if (Build.VERSION.SDK_INT < 31 || !carriesTurnip(c) || !new File("/system/bin/taskset").canExecute())
+        if (!supportsHost() || !carriesTurnip(c) || !new File("/system/bin/taskset").canExecute()
+                || !new File("/dev/kgsl-3d0").exists())
             return 0;
-        return PhoneProfile.detect(Build.SOC_MODEL);
+        return PhoneProfile.detect();
+    }
+
+    static int verifiedPhoneCpus(Context c, File home) {
+        if (new File(home, "no-gpu").exists()) return 0;
+        int cpus = phonePerformanceCpus(c);
+        return cpus != 0 && probe(c, cpus) == Probe.YES ? cpus : 0;
     }
 
     static boolean carriesTurnip(Context c) {
