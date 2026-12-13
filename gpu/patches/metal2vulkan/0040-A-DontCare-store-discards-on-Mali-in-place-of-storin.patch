@@ -1,0 +1,312 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid <idroid@localhost>
+Date: Sun, 13 Dec 2026 00:55:38 +0000
+Subject: [PATCH] A DontCare store discards on Mali, in place of storing
+
+ARM's proprietary driver and Mesa's PanVK both name a tile-based deferred
+renderer, whose tiles reach memory only where a store action says they do.
+A DontCare store cost it the flush of every tile the pass covered for texels
+Metal leaves undefined; Vulkan's DONT_CARE leaves the same texels undefined
+and flushes none. The rendering an encoder ends early and begins again keeps
+what the pass's draws wrote to the tiles it kept, which Metal allows the
+action to hold too, so only the band a store left undefined is narrower, by
+what the last rendering's tiles held. Every other store action, and the same
+one on every other device, is as it was.
+---
+ crates/metal2vulkan-runtime/src/device.rs     | 14 ++++++
+ crates/metal2vulkan-runtime/src/pass.rs       | 25 ++++++++--
+ .../src/render_encoder.rs                     | 17 ++++---
+ .../src/tests/one_path.rs                     | 11 +++++
+ crates/metal2vulkan-runtime/src/tests/pass.rs | 47 ++++++++++++-------
+ 5 files changed, 87 insertions(+), 27 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 283413eea289e8967ae24e2a23bdd94c8109bde6..dd16ab8cec8a0b416cdc14e19fa50c0a8f4d8584 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -272,6 +272,13 @@ pub(crate) struct Core {
+     /// Whether the device needs the Adreno 840 FlexRender two-subpass own-inputs workaround
+     /// (`VK_DRIVER_ID_QUALCOMM_PROPRIETARY`).
+     pub(crate) adreno_two_subpasses: bool,
++    /// The device's driver is a Mali one, ARM's (`VK_DRIVER_ID_ARM_PROPRIETARY`) or Mesa's PanVK
++    /// (`VK_DRIVER_ID_MESA_PANVK`): a tile-based deferred renderer, whose tiles flush to memory
++    /// only where a store action says they do, so a `DontCare` store discards them in place of
++    /// storing what Metal leaves undefined ([`pass::ops`]), and whose tile memory is kept across an
++    /// attachment's load and its own-input reads by the two-subpass form (`crate::render_pass`)
++    /// of a single-sample pass.
++    pub(crate) mali: bool,
+     pub(crate) counters: Counters,
+     /// What the device's timestamps count.
+     pub(crate) ticks: Ticks,
+@@ -980,6 +987,12 @@ impl Device {
+         // Qualcomm's driver, every version: the one measured is the only one known, and a fill
+         // recorded the other way writes the same bytes on a driver without the fault.
+         let fill_skips = vulkan12.driver_id == vk::DriverId::QUALCOMM_PROPRIETARY;
++        // A Mali driver: ARM's or Mesa's PanVK, either way a tile-based deferred renderer whose
++        // tile memory the store actions alone carry to memory.
++        let mali = matches!(
++            vulkan12.driver_id,
++            vk::DriverId::ARM_PROPRIETARY | vk::DriverId::MESA_PANVK
++        );
+         // On aarch64 Android with ARM's proprietary Mali driver, data caches are architecturally
+         // PIPT (ARMv8-A/v9-A DDI 0487, D4.4) so cache maintenance to Point of Coherency covers
+         // all virtual aliases of the same physical page (including cross-process memfd mappings),
+@@ -1027,6 +1040,7 @@ impl Device {
+             unified_memory,
+             fill_skips,
+             adreno_two_subpasses: fill_skips,
++            mali,
+             counters,
+             ticks,
+             calibrated,
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index bad60d2729b171c5399e99f4d9e5ec8c77be5770..412304c126e6e06f2172522065b33fa7335a9c86 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -1195,6 +1195,7 @@ impl Pass {
+             any_resolve |= resolve.is_some();
+             colors.resize_with(index + 1, || None);
+             let mut t = target(
++                core,
+                 texture,
+                 attachment,
+                 c.load_action,
+@@ -1256,6 +1257,7 @@ impl Pass {
+                     },
+                 };
+                 Some(target(
++                    core,
+                     texture,
+                     attachment,
+                     z.load_action,
+@@ -1311,6 +1313,7 @@ impl Pass {
+                 };
+                 any_resolve |= resolve.is_some();
+                 Some(target(
++                    core,
+                     texture,
+                     attachment,
+                     s.load_action,
+@@ -1342,7 +1345,7 @@ impl Pass {
+                 _ => {}
+             }
+         }
+-        let planes = planes(&colors, d)?;
++        let planes = planes(core, &colors, d)?;
+         let mut pass = Pass {
+             colors,
+             planes,
+@@ -1483,10 +1486,17 @@ pub(crate) fn mixes_linear(
+ /// The Vulkan load and store operations of Metal's `load` and `store` actions: the load one to
+ /// one, and `STORE` for `Store`, `DontCare` ([`StoreAction::DontCare`]), `Unknown`
+ /// ([`StoreAction::Unknown`]) and the two that resolve, whose resolve is the attachment's
+-/// ([`Target::info`]).
++/// ([`Target::info`]). Where `mali` ([`Core::mali`]) holds, a `DontCare` store is Vulkan's
++/// `DONT_CARE`: a Mali tile-based deferred renderer flushes a tile to memory only where its
++/// store action says it does, so the discard costs no bandwidth, and Metal leaves the texels
++/// undefined after it — one of the outcomes a `STORE` keeps, where the tile's contents are
++/// undefined past the rendering; a rendering the encoder ends early and begins again (a `Load` it
++/// loads) keeps what the pass's draws wrote to the tiles it kept, which Metal allows a `DontCare`
++/// store to hold too.
+ ///
+ /// Err: [`Gap::RenderPass`] of [`RenderPassKind::StoreAction`].
+ pub(crate) fn ops(
++    mali: bool,
+     load: LoadAction,
+     store: StoreAction,
+ ) -> Result<(vk::AttachmentLoadOp, vk::AttachmentStoreOp), Error> {
+@@ -1497,6 +1507,7 @@ pub(crate) fn ops(
+     };
+     let gap = |kind| Err(Error::Unsupported(Gap::RenderPass { kind }));
+     let store = match store {
++        StoreAction::DontCare if mali => vk::AttachmentStoreOp::DONT_CARE,
+         StoreAction::DontCare
+         | StoreAction::Store
+         | StoreAction::Unknown
+@@ -1594,7 +1605,11 @@ fn resolve(
+ /// Err: [`Gap::RenderPass`] of [`RenderPassKind::SecondPlane`] for an attachment of a format with
+ /// a second plane whose texture holds none; [`Error::Vulkan`] where a plane's view cannot be made;
+ /// as [`ops`].
+-fn planes(colors: &[Option<Target>], d: &RenderPassDescriptor) -> Result<Vec<Target>, Error> {
++fn planes(
++    core: &Core,
++    colors: &[Option<Target>],
++    d: &RenderPassDescriptor,
++) -> Result<Vec<Target>, Error> {
+     let formats: Vec<Option<PixelFormat>> = (colors.iter())
+         .map(|t| t.as_ref().map(|t| t.texture.descriptor().pixel_format))
+         .collect();
+@@ -1637,6 +1652,7 @@ fn planes(colors: &[Option<Target>], d: &RenderPassDescriptor) -> Result<Vec<Tar
+             LoadAction::Load | LoadAction::DontCare => vk::ClearValue::default(),
+         };
+         planes.push(target(
++            core,
+             texture,
+             attachment,
+             c.load_action,
+@@ -1653,6 +1669,7 @@ fn planes(colors: &[Option<Target>], d: &RenderPassDescriptor) -> Result<Vec<Tar
+ ///
+ /// Err: as [`ops`].
+ fn target(
++    core: &Core,
+     texture: &Texture,
+     attachment: Attachment,
+     load: LoadAction,
+@@ -1660,7 +1677,7 @@ fn target(
+     clear: vk::ClearValue,
+     resolve: Option<Box<Resolve>>,
+ ) -> Result<Target, Error> {
+-    let (load, store) = ops(load, store)?;
++    let (load, store) = ops(core.mali, load, store)?;
+     // A colour the pass does not load (`DontCare`) begins cleared to zero bits. A fragment
+     // function may read such a colour (`[[color(n)]]`) before any draw of the pass writes it, and
+     // an Apple GPU answers zeros there, which a program like Core Animation's compositor relies
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index e7ec603d1aa9b71027da2f5350fdd9d0b69d29af..7e4c37900ddfb5705d958836e1ce7720f35170eb 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -2671,7 +2671,11 @@ impl RenderCommandEncoder {
+         action: StoreAction,
+         index: usize,
+     ) -> Result<(), Error> {
+-        later_store(action, self.pass.colors.get(index).and_then(Option::as_ref))
++        later_store(
++            self.core.mali,
++            action,
++            self.pass.colors.get(index).and_then(Option::as_ref),
++        )
+     }
+ 
+     /// `setDepthStoreAction:`: the store action of the depth attachment, as
+@@ -2679,7 +2683,7 @@ impl RenderCommandEncoder {
+     ///
+     /// Err: as [`set_color_store_action`](Self::set_color_store_action).
+     pub fn set_depth_store_action(&mut self, action: StoreAction) -> Result<(), Error> {
+-        later_store(action, self.pass.depth.as_ref())
++        later_store(self.core.mali, action, self.pass.depth.as_ref())
+     }
+ 
+     /// `setStencilStoreAction:`: the store action of the stencil attachment, as
+@@ -2687,7 +2691,7 @@ impl RenderCommandEncoder {
+     ///
+     /// Err: as [`set_color_store_action`](Self::set_color_store_action).
+     pub fn set_stencil_store_action(&mut self, action: StoreAction) -> Result<(), Error> {
+-        later_store(action, self.pass.stencil.as_ref())
++        later_store(self.core.mali, action, self.pass.stencil.as_ref())
+     }
+ 
+     /// `memoryBarrierWithScope:afterStages:beforeStages:` and
+@@ -6167,16 +6171,17 @@ fn around(
+ /// A store action an encoder sets for an attachment its pass left unknown, `target` where the
+ /// pass has that attachment: the pass stores it whatever the action, and resolves it where it
+ /// names a resolve texture, so only an action the rendering could not have begun with is
+-/// refused.
++/// refused. `mali` is the device's ([`Core::mali`]), whose `DontCare` the pass's rendering
++/// takes as Vulkan's own.
+ ///
+ /// Err: [`Refusal::ResolveTexture`] for an action that resolves an attachment that does not;
+ /// [`Gap::RenderPass`] of [`RenderPassKind::LateStore`] for one that does not resolve an
+ /// attachment that does; as [`ops`].
+-fn later_store(action: StoreAction, target: Option<&Target>) -> Result<(), Error> {
++fn later_store(mali: bool, action: StoreAction, target: Option<&Target>) -> Result<(), Error> {
+     let Some(target) = target else {
+         return Ok(());
+     };
+-    ops(LoadAction::Load, action)?;
++    ops(mali, LoadAction::Load, action)?;
+     match (resolving(action, true)?, target.resolve.is_some()) {
+         (true, false) if action != StoreAction::Unknown => {
+             Err(Error::Refused(Refusal::ResolveTexture))
+diff --git a/crates/metal2vulkan-runtime/src/tests/one_path.rs b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+index d25de4335980e4d1fc24b7eb783a12dfad6ec072..ba43cd347fecfe3b1317ebc56d3430f98ad35bbb 100755
+--- a/crates/metal2vulkan-runtime/src/tests/one_path.rs
++++ b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+@@ -101,6 +101,17 @@ const ALLOWED: &[(&str, &str)] = &[
+         "metal2vulkan-runtime/src/device.rs",
+         "&& vulkan12.driver_id == vk::DriverId::ARM_PROPRIETARY;",
+     ),
++    // The driver's own name of an architecture, as the PunkVI change has it: a Mali driver,
++    // ARM's or Mesa's PanVK, a tile-based deferred renderer whose tiles a store action alone
++    // carries to memory and whose own-input passes load in a subpass of their own.
++    (
++        "metal2vulkan-runtime/src/device.rs",
++        "vulkan12.driver_id,",
++    ),
++    (
++        "metal2vulkan-runtime/src/device.rs",
++        "vk::DriverId::ARM_PROPRIETARY | vk::DriverId::MESA_PANVK",
++    ),
+     // A diagnostics knob, as the upstream series has it: `M2V_DUMP_SPIRV` names a directory the
+     // modules of a pipeline the driver refuses are written to, and holds no translation branch.
+     (
+diff --git a/crates/metal2vulkan-runtime/src/tests/pass.rs b/crates/metal2vulkan-runtime/src/tests/pass.rs
+index 87dc227146084ffa721fc66d4f07cc3834836004..99d1fe7df3c4717626bcff861be7bcf6a7d84095 100644
+--- a/crates/metal2vulkan-runtime/src/tests/pass.rs
++++ b/crates/metal2vulkan-runtime/src/tests/pass.rs
+@@ -36,17 +36,19 @@ use ash::vk;
+ use metal2vulkan::metal::format::FormatEmulation;
+ 
+ /// Each load action is Vulkan's of the same name, and every store action but
+-/// `CustomSampleDepthStore`, a gap, stores.
++/// `CustomSampleDepthStore`, a gap, stores; a `DontCare` store on a Mali device
++/// ([`crate::device::Core::mali`]) is Vulkan's `DONT_CARE`, whose tiles it discards in place.
+ #[test]
+ fn load_actions_are_one_to_one_and_plain_store_actions_store() {
+-    let pairs = [
+-        (LoadAction::DontCare, vk::AttachmentLoadOp::DONT_CARE),
+-        (LoadAction::Load, vk::AttachmentLoadOp::LOAD),
+-        (LoadAction::Clear, vk::AttachmentLoadOp::CLEAR),
+-    ];
+-    for (load, op) in pairs {
+-        for (store, store_op) in [
+-            (StoreAction::DontCare, vk::AttachmentStoreOp::STORE),
++    let stores = |mali| {
++        [
++            (
++                StoreAction::DontCare,
++                match mali {
++                    true => vk::AttachmentStoreOp::DONT_CARE,
++                    false => vk::AttachmentStoreOp::STORE,
++                },
++            ),
+             (StoreAction::Store, vk::AttachmentStoreOp::STORE),
+             (StoreAction::Unknown, vk::AttachmentStoreOp::STORE),
+             (
+@@ -57,18 +59,29 @@ fn load_actions_are_one_to_one_and_plain_store_actions_store() {
+                 StoreAction::StoreAndMultisampleResolve,
+                 vk::AttachmentStoreOp::STORE,
+             ),
++        ]
++    };
++    for mali in [false, true] {
++        for (load, op) in [
++            (LoadAction::DontCare, vk::AttachmentLoadOp::DONT_CARE),
++            (LoadAction::Load, vk::AttachmentLoadOp::LOAD),
++            (LoadAction::Clear, vk::AttachmentLoadOp::CLEAR),
+         ] {
+-            assert!(
+-                ops(load, store).ok() == Some((op, store_op)),
+-                "{load:?} {store:?}"
+-            );
++            for (store, store_op) in stores(mali) {
++                assert!(
++                    ops(mali, load, store).ok() == Some((op, store_op)),
++                    "{mali} {load:?} {store:?}"
++                );
++            }
+         }
+     }
+-    match ops(LoadAction::Load, StoreAction::CustomSampleDepthStore) {
+-        Err(Error::Unsupported(Gap::RenderPass { kind })) => {
+-            assert_eq!(kind, RenderPassKind::StoreAction)
++    for mali in [false, true] {
++        match ops(mali, LoadAction::Load, StoreAction::CustomSampleDepthStore) {
++            Err(Error::Unsupported(Gap::RenderPass { kind })) => {
++                assert_eq!(kind, RenderPassKind::StoreAction)
++            }
++            other => panic!("CustomSampleDepthStore: {:?}", other.map(|_| "ops")),
+         }
+-        other => panic!("CustomSampleDepthStore: {:?}", other.map(|_| "ops")),
+     }
+ }
+ 

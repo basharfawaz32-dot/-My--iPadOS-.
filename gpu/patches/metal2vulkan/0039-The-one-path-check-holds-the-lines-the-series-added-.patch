@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid <idroid@localhost>
+Date: Sun, 13 Dec 2026 00:53:11 +0000
+Subject: [PATCH] The one-path check holds the lines the series added it did
+ not list
+
+The three the scan found stray: Qualcomm's driver, named for the fill the
+FlexRender driver skips, and ARM's, named for the PIPT data caches an
+in-place import takes, both as device creation reads them, and M2V_DUMP_SPIRV,
+the diagnostics knob a refused pipeline's modules are written under. Listed
+now, each with its reason, so the check holds of the series it is part of.
+---
+ .../src/tests/one_path.rs                     | 24 +++++++++++++++++++
+ 1 file changed, 24 insertions(+)
+ mode change 100644 => 100755 crates/metal2vulkan-runtime/src/tests/one_path.rs
+
+diff --git a/crates/metal2vulkan-runtime/src/tests/one_path.rs b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+old mode 100644
+new mode 100755
+index 78da036e553d05f885feb95874ba453c8224061b..d25de4335980e4d1fc24b7eb783a12dfad6ec072
+--- a/crates/metal2vulkan-runtime/src/tests/one_path.rs
++++ b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+@@ -87,6 +87,30 @@ const ALLOWED: &[(&str, &str)] = &[
+         "metal2vulkan-runtime/src/device.rs",
+         "properties.properties.device_type,",
+     ),
++    // The driver's own name of a driver bug, as the upstream series has it: Qualcomm's, whose
++    // fills the FlexRender driver skips are recorded as updates (a fill the other way writes the
++    // same bytes on a driver without the fault).
++    (
++        "metal2vulkan-runtime/src/device.rs",
++        "let fill_skips = vulkan12.driver_id == vk::DriverId::QUALCOMM_PROPRIETARY;",
++    ),
++    // The driver's own name of an architecture, as the upstream series has it: ARM's proprietary
++    // Mali driver, whose PIPT data caches (ARMv8-A/v9-A DDI 0487, D4.4) let a non-coherent host
++    // pointer be imported in place.
++    (
++        "metal2vulkan-runtime/src/device.rs",
++        "&& vulkan12.driver_id == vk::DriverId::ARM_PROPRIETARY;",
++    ),
++    // A diagnostics knob, as the upstream series has it: `M2V_DUMP_SPIRV` names a directory the
++    // modules of a pipeline the driver refuses are written to, and holds no translation branch.
++    (
++        "metal2vulkan-runtime/src/render.rs",
++        "let kept = std::env::var_os(\"M2V_DUMP_SPIRV\").is_some();",
++    ),
++    (
++        "metal2vulkan-runtime/src/render.rs",
++        "if let Some(dir) = std::env::var_os(\"M2V_DUMP_SPIRV\") {",
++    ),
+     // The stage cache's key: a stage kept on disk is read back only on the device and driver that
+     // made it, as a Vulkan pipeline cache's header keeps its data to them.
+     (
