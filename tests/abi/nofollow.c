@@ -33,8 +33,9 @@ int main(void) {
   char dir[PATH_MAX];
   if (!realpath(raw_dir, dir)) return 1;
 
-  char reg[PATH_MAX], sub[PATH_MAX], subfile[PATH_MAX], lnk[PATH_MAX], lnkdir[PATH_MAX];
+  char reg[PATH_MAX], ro[PATH_MAX], sub[PATH_MAX], subfile[PATH_MAX], lnk[PATH_MAX], lnkdir[PATH_MAX];
   snprintf(reg, sizeof reg, "%s/reg", dir);
+  snprintf(ro, sizeof ro, "%s/ro", dir);
   snprintf(sub, sizeof sub, "%s/sub", dir);
   snprintf(subfile, sizeof subfile, "%s/sub/inner", dir);
   snprintf(lnk, sizeof lnk, "%s/lnk", dir);
@@ -43,18 +44,29 @@ int main(void) {
   int fd = open(reg, O_CREAT | O_RDWR, 0644);
   if (fd < 0) return 1;
   close(fd);
+  if (chflags(reg, UF_HIDDEN) != 0) return 1;
+  fd = open(ro, O_CREAT | O_RDWR, 0644);
+  if (fd < 0) return 1;
+  close(fd);
+  if (chmod(ro, 0444) != 0) return 1;
   if (mkdir(sub, 0755) != 0) return 1;
   fd = open(subfile, O_CREAT | O_RDWR, 0644);
   if (fd < 0) return 1;
   close(fd);
-  if (symlink(reg, lnk) != 0 || symlink(sub, lnkdir) != 0) return 1;
+  // Relative symlinks so host lgetxattr vs getxattr resolves the target when following.
+  if (symlink("reg", lnk) != 0 || symlink("sub", lnkdir) != 0) return 1;
 
-  char nf_reg[PATH_MAX], nf_sub[PATH_MAX], nf_lnk[PATH_MAX], nf_mid[PATH_MAX], mid[PATH_MAX];
+  char nf_reg[PATH_MAX], nf_ro[PATH_MAX], nf_sub[PATH_MAX], nf_lnk[PATH_MAX], nf_mid[PATH_MAX], mid[PATH_MAX];
+  char nf_lnkdir_slash[PATH_MAX], lnkdir_slash[PATH_MAX], reg_slash[PATH_MAX];
   snprintf(nf_reg, sizeof nf_reg, "/.nofollow%s", reg);
+  snprintf(nf_ro, sizeof nf_ro, "/.nofollow%s", ro);
   snprintf(nf_sub, sizeof nf_sub, "/.nofollow%s", sub);
   snprintf(nf_lnk, sizeof nf_lnk, "/.nofollow%s", lnk);
   snprintf(nf_mid, sizeof nf_mid, "/.nofollow%s/inner", lnkdir);
   snprintf(mid, sizeof mid, "%s/inner", lnkdir);
+  snprintf(nf_lnkdir_slash, sizeof nf_lnkdir_slash, "/.nofollow%s/", lnkdir);
+  snprintf(lnkdir_slash, sizeof lnkdir_slash, "%s/", lnkdir);
+  snprintf(reg_slash, sizeof reg_slash, "%s/", reg);
 
   struct stat st;
   errno = 0;
@@ -98,6 +110,16 @@ int main(void) {
   errno = 0;
   rec_err("access reg X_OK", access(nf_reg, X_OK));
   errno = 0;
+  rec_err("access ro R_OK", access(ro, R_OK));
+  errno = 0;
+  rec_err("access ro W_OK", access(ro, W_OK));
+  errno = 0;
+  rec_err("access prefix ro R_OK", access(nf_ro, R_OK));
+  errno = 0;
+  rec_err("access prefix ro W_OK", access(nf_ro, W_OK));
+  errno = 0;
+  rec_err("faccessat prefix ro W_OK AT_EACCESS", faccessat(AT_FDCWD, nf_ro, W_OK, AT_EACCESS));
+  errno = 0;
   rec_err("access final link F_OK", access(nf_lnk, F_OK));
 
   errno = 0;
@@ -115,27 +137,49 @@ int main(void) {
   errno = 0;
   rec_err("getxattr final link", (int)getxattr(nf_lnk, "com.example.none", xbuf, sizeof xbuf, 0, 0));
 
-  struct attrlist al = {.bitmapcount = ATTR_BIT_MAP_COUNT, .commonattr = ATTR_CMN_OBJTYPE};
+  struct attrlist al = {.bitmapcount = ATTR_BIT_MAP_COUNT, .commonattr = ATTR_CMN_OBJTYPE | ATTR_CMN_FLAGS};
   struct {
     uint32_t len;
     fsobj_type_t type;
+    uint32_t flags;
   } abuf;
   errno = 0;
   rec_err("getattrlist prefix final link", getattrlist(nf_lnk, &al, &abuf, sizeof abuf, 0));
   errno = 0;
+  r = getattrlist(lnk, &al, &abuf, sizeof abuf, 0);
+  REC("getattrlist link follow", "r=%d errno=%d type=%u flags=%#x", r, r ? errno : 0,
+      r == 0 ? (unsigned)abuf.type : 0u, r == 0 ? abuf.flags : 0u);
+  errno = 0;
   r = getattrlist(nf_lnk, &al, &abuf, sizeof abuf, FSOPT_NOFOLLOW);
-  REC("getattrlist prefix final link NOFOLLOW", "r=%d errno=%d type=%u", r, r ? errno : 0,
-      r == 0 ? (unsigned)abuf.type : 0u);
+  REC("getattrlist prefix final link NOFOLLOW", "r=%d errno=%d type=%u flags=%#x", r, r ? errno : 0,
+      r == 0 ? (unsigned)abuf.type : 0u, r == 0 ? abuf.flags : 0u);
   errno = 0;
   r = getattrlist(reg, &al, &abuf, sizeof abuf, FSOPT_NOFOLLOW_ANY);
-  REC("getattrlist reg NOFOLLOW_ANY", "r=%d errno=%d type=%u", r, r ? errno : 0,
-      r == 0 ? (unsigned)abuf.type : 0u);
+  REC("getattrlist reg NOFOLLOW_ANY", "r=%d errno=%d type=%u flags=%#x", r, r ? errno : 0,
+      r == 0 ? (unsigned)abuf.type : 0u, r == 0 ? abuf.flags : 0u);
   errno = 0;
   r = getattrlist(lnk, &al, &abuf, sizeof abuf, FSOPT_NOFOLLOW_ANY);
-  REC("getattrlist final link NOFOLLOW_ANY", "r=%d errno=%d type=%u", r, r ? errno : 0,
-      r == 0 ? (unsigned)abuf.type : 0u);
+  REC("getattrlist final link NOFOLLOW_ANY", "r=%d errno=%d type=%u flags=%#x", r, r ? errno : 0,
+      r == 0 ? (unsigned)abuf.type : 0u, r == 0 ? abuf.flags : 0u);
   errno = 0;
   rec_err("getattrlist intermediate link NOFOLLOW_ANY", getattrlist(mid, &al, &abuf, sizeof abuf, FSOPT_NOFOLLOW_ANY));
+  errno = 0;
+  rec_err("getattrlist prefix dir link slash", getattrlist(nf_lnkdir_slash, &al, &abuf, sizeof abuf, 0));
+  errno = 0;
+  rec_err("getattrlist prefix dir link slash NOFOLLOW",
+          getattrlist(nf_lnkdir_slash, &al, &abuf, sizeof abuf, FSOPT_NOFOLLOW));
+  errno = 0;
+  rec_err("getattrlist prefix dir link slash NOFOLLOW_ANY",
+          getattrlist(nf_lnkdir_slash, &al, &abuf, sizeof abuf, FSOPT_NOFOLLOW_ANY));
+  errno = 0;
+  r = getattrlist(lnkdir_slash, &al, &abuf, sizeof abuf, FSOPT_NOFOLLOW);
+  REC("getattrlist dir link slash NOFOLLOW", "r=%d errno=%d type=%u", r, r ? errno : 0,
+      r == 0 ? (unsigned)abuf.type : 0u);
+  errno = 0;
+  rec_err("getattrlist dir link slash NOFOLLOW_ANY",
+          getattrlist(lnkdir_slash, &al, &abuf, sizeof abuf, FSOPT_NOFOLLOW_ANY));
+  errno = 0;
+  rec_err("getattrlist reg slash", getattrlist(reg_slash, &al, &abuf, sizeof abuf, 0));
 
   struct attrlist empty = {.bitmapcount = ATTR_BIT_MAP_COUNT};
   errno = 0;
@@ -143,9 +187,12 @@ int main(void) {
   errno = 0;
   rec_err("setattrlist prefix final link NOFOLLOW", setattrlist(nf_lnk, &empty, NULL, 0, FSOPT_NOFOLLOW));
 
+  chflags(reg, 0);
+  chmod(ro, 0644);
   unlink(lnk);
   unlink(lnkdir);
   unlink(subfile);
+  unlink(ro);
   unlink(reg);
   rmdir(sub);
   rmdir(dir);

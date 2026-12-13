@@ -217,10 +217,15 @@ Sys open_haptic(int flags) {
 }
 
 Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
+  const char* gpth = gstr(p);
+  if (!gpth) return Sys::fail(d::EFAULT_);
   char host_path[path::kMax];
   bool follow = !(dflags & (d::O_NOFOLLOW_ | d::O_SYMLINK_));
   if (int e = at_path(dirfd, p, follow, host_path)) return Sys::fail(e);
   int lflags = d::open_flags_to_linux(dflags, host_path);
+  // Keep O_NOFOLLOW on host open(2) for "/.nofollow/" paths so a concurrent swap of the
+  // final component to a symlink after path::resolve() cannot open or truncate its target.
+  if (path::has_nofollow_prefix(gpth)) lflags |= O_NOFOLLOW;
   if (((lflags & O_ACCMODE) != O_RDONLY || (lflags & (O_CREAT | O_TRUNC | O_APPEND))) &&
       d::is_macos_sealed_host_path(host_path)) {
     return Sys::fail(d::EROFS_);
@@ -292,6 +297,32 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   if (fd >= 0 && creating) d::set_owner(host_path, fd, proc::cred().euid, proc::cred().egid, true, true);
   ILOG(kPath, "open %s -> %d", host_path, fd);
   return host(fd);
+}
+
+// Checks access against the guest's virtualized owner and mode (set_guest_mode widens host
+// owner bits while keeping the narrower guest mode in an xattr). Returns 0 or a Darwin errno.
+int access_guest(const char* host_path, int mode, bool use_effective) {
+  struct stat st;
+  if (stat(host_path, &st) != 0) return d::err(errno);
+  if (mode == F_OK) return 0;
+  if (access(host_path, mode) != 0) {
+    int e = d::err(errno);
+    if (e != d::EACCES_) return e;
+  }
+  d::apply_guest_mode(st, host_path, -1, true);
+  const proc::Cred& cr = proc::cred();
+  const uint32_t uid = use_effective ? cr.euid : cr.ruid;
+  const uint32_t gid = use_effective ? cr.egid : cr.rgid;
+  if (uid == 0) {
+    if ((mode & X_OK) && !S_ISDIR(st.st_mode) && !(st.st_mode & 0111)) return d::EACCES_;
+    return 0;
+  }
+  const int shift = st.st_uid == uid ? 6 : st.st_gid == gid ? 3 : 0;
+  const uint32_t bits = (static_cast<uint32_t>(st.st_mode) >> shift) & 7;
+  if ((mode & R_OK) && !(bits & 4)) return d::EACCES_;
+  if ((mode & W_OK) && !(bits & 2)) return d::EACCES_;
+  if ((mode & X_OK) && !(bits & 1)) return d::EACCES_;
+  return 0;
 }
 
 Sys do_stat(const char* host_path, bool follow, uint64_t out) {
@@ -1382,7 +1413,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         return (amode & X_OK) ? Sys::fail(d::EACCES_) : Sys::ok();
       }
       if ((amode & W_OK) && d::is_macos_sealed_host_path(hp)) return Sys::fail(d::EROFS_);
-      return host(access(hp, amode));
+      const bool use_eff = n == B_faccessat && (a[3] & d::AT_EACCESS_);
+      int r = access_guest(hp, amode, use_eff);
+      return r ? Sys::fail(r) : Sys::ok();
     }
     case B_access_extended: {
       // (accessx_descriptor* entries, size, int* results, uid): descriptors {name offset,
@@ -1408,7 +1441,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           if (flags & ((1 << 11) | 1)) mode |= X_OK;
           if (flags & (0x1ff400 | 2) & ~(1 << 11)) mode |= W_OK;
           if ((mode & W_OK) && d::is_macos_sealed_host_path(hp)) res = d::EROFS_;
-          else res = access(hp, mode) == 0 ? 0 : d::err(errno);
+          else res = access_guest(hp, mode, true);
         }
         if (a[2]) memcpy(gp<uint8_t>(a[2]) + i * 4, &res, 4);
       }

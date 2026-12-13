@@ -332,16 +332,17 @@ constexpr uint64_t kFsoptNoFollow = 0x1, kFsoptUtimesNull = 0x400, kFsoptNoFollo
                    kFsoptResolveBeneath = 0x1000;
 
 Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist, uint64_t buf,
-                   uint64_t size, uint64_t options, int fd = -1) {
+                   uint64_t size, uint64_t options, int fd = -1, bool dir_only = false) {
   uint32_t al[6];  // bitmapcount|reserved, common, vol, dir, file, fork
   memcpy(al, gp<uint8_t>(alist), 24);
   uint32_t common = al[1], vol = al[2], dir = al[3], file = al[4];
   ILOG(kTrap, "  getattrlist %s common %#x vol %#x dir %#x file %#x fork %#x opts %#llx size %llu", guest_path, common,
        vol, dir, file, al[5], (unsigned long long)options, (unsigned long long)size);
-  const bool nofollow = (options & (kFsoptNoFollow | kFsoptNoFollowAny)) != 0;
+  const bool nofollow = !dir_only && (options & (kFsoptNoFollow | kFsoptNoFollowAny)) != 0;
   struct stat st;
   int r = fd >= 0 ? fstat(fd, &st) : nofollow ? lstat(host_path, &st) : stat(host_path, &st);
   if (r != 0) return Sys::fail(d::err(errno));
+  if (dir_only && !S_ISDIR(st.st_mode)) return Sys::fail(d::ENOTDIR_);
   bool need_owner = (common & (0x8000u | 0x10000u)) != 0;
   bool need_mode = (common & 0x20000u) != 0;
   d::apply_guest_mode(st, host_path, fd, !nofollow, need_owner, need_mode);
@@ -441,7 +442,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
       case 0x8000: o.put32(st.st_uid); break;   // owner
       case 0x10000: o.put32(st.st_gid); break;  // group
       case 0x20000: o.put32(st.st_mode & 0177777); break;  // ACCESSMASK: va_mode, type bits included
-      case 0x40000: o.put32(d::get_guest_flags(fd >= 0 ? nullptr : host_path, fd, !(options & 1))); break;
+      case 0x40000: o.put32(d::get_guest_flags(fd >= 0 ? nullptr : host_path, fd, !nofollow)); break;
       case 0x80000: case 0x100000: o.put32(0); break;
       case 0x200000: o.put32(7); break;  // user access: R|W|X
       case 0x400000: o.ref("", 0); break;
@@ -1146,11 +1147,17 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       }
       bool isat = n == B_getattrlistat;
       uint64_t opts = isat ? a[5] : a[4];
-      const bool follow = !(opts & (kFsoptNoFollow | kFsoptNoFollowAny));
+      const char* gpth = gstr(a[isat ? 1 : 0]);
+      if (!gpth) { *out = Sys::fail(d::EFAULT_); return true; }
+      size_t len = strlen(gpth);
+      // A path that ends in a slash names a directory: a link there must be followed (and
+      // fails with ELOOP under "/.nofollow/" or FSOPT_NOFOLLOW_ANY).
+      const bool dir_only = len > 0 && gpth[len - 1] == '/';
+      const bool follow = dir_only || !(opts & (kFsoptNoFollow | kFsoptNoFollowAny));
       const bool no_links = (opts & kFsoptNoFollowAny) != 0;
-      if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], follow, hp,
-                  gpath, no_links))) { *out = Sys::fail(e); return true; }
-      *out = do_getattrlist(hp, gpath, a[isat ? 2 : 1], a[isat ? 3 : 2], a[isat ? 4 : 3], opts);
+      if ((e = at_path(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, gpth, follow, hp,
+                       gpath, no_links))) { *out = Sys::fail(e); return true; }
+      *out = do_getattrlist(hp, gpath, a[isat ? 2 : 1], a[isat ? 3 : 2], a[isat ? 4 : 3], opts, -1, dir_only);
       return true;
     }
     case B_setattrlist: case B_setattrlistat: case B_fsetattrlist: {

@@ -10,6 +10,11 @@ open final link O_NOFOLLOW: ok=0 errno=62
 open final link O_SYMLINK: ok=1 errno=0 islnk=1
 access reg R_OK: r=0 errno=0
 access reg X_OK: r=-1 errno=13
+access ro R_OK: r=0 errno=0
+access ro W_OK: r=-1 errno=13
+access prefix ro R_OK: r=0 errno=0
+access prefix ro W_OK: r=-1 errno=13
+faccessat prefix ro W_OK AT_EACCESS: r=-1 errno=13
 access final link F_OK: r=-1 errno=62
 chmod final link: r=-1 errno=62
 utimes final link: r=-1 errno=62
@@ -18,10 +23,17 @@ truncate dir: r=-1 errno=21
 truncate final link: r=-1 errno=62
 getxattr final link: r=-1 errno=62
 getattrlist prefix final link: r=-1 errno=62
-getattrlist prefix final link NOFOLLOW: r=0 errno=0 type=5
-getattrlist reg NOFOLLOW_ANY: r=0 errno=0 type=1
-getattrlist final link NOFOLLOW_ANY: r=0 errno=0 type=5
+getattrlist link follow: r=0 errno=0 type=1 flags=0x8000
+getattrlist prefix final link NOFOLLOW: r=0 errno=0 type=5 flags=0
+getattrlist reg NOFOLLOW_ANY: r=0 errno=0 type=1 flags=0x8000
+getattrlist final link NOFOLLOW_ANY: r=0 errno=0 type=5 flags=0
 getattrlist intermediate link NOFOLLOW_ANY: r=-1 errno=62
+getattrlist prefix dir link slash: r=-1 errno=62
+getattrlist prefix dir link slash NOFOLLOW: r=-1 errno=62
+getattrlist prefix dir link slash NOFOLLOW_ANY: r=-1 errno=62
+getattrlist dir link slash NOFOLLOW: r=0 errno=0 type=2
+getattrlist dir link slash NOFOLLOW_ANY: r=-1 errno=62
+getattrlist reg slash: r=-1 errno=20
 setattrlist prefix final link: r=-1 errno=62
 setattrlist prefix final link NOFOLLOW: r=0 errno=0
 end: reached

@@ -876,9 +876,11 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
           memcpy(&oflag, act + 8, 4);
           memcpy(&mode, act + 12, 2);
           char hp[path::kMax];
-          if (path::resolve(reinterpret_cast<const char*>(act + 14),
-                            !(oflag & (d::O_NOFOLLOW_ | d::O_SYMLINK_)), hp) == 0) {
-            int nfd = open(hp, d::open_flags_to_linux(oflag, hp), mode);
+          const char* gpth = reinterpret_cast<const char*>(act + 14);
+          if (path::resolve(gpth, !(oflag & (d::O_NOFOLLOW_ | d::O_SYMLINK_)), hp) == 0) {
+            int lflags = d::open_flags_to_linux(oflag, hp);
+            if (path::has_nofollow_prefix(gpth)) lflags |= O_NOFOLLOW;
+            int nfd = open(hp, lflags, mode);
             if (nfd >= 0 && nfd != fd) {
               if (dup2(nfd, fd) >= 0) {
                 if (setexec) kevent::socket_gone(fd);

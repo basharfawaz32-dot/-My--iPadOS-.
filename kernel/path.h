@@ -5,10 +5,16 @@
 // root (the firmware has many: /var -> private/var, /System/Cryptexes/OS -> ...).
 #pragma once
 #include <cstddef>
+#include <cstring>
 
 namespace idroid::path {
 
 inline constexpr size_t kMax = 4096;
+
+// True when a guest path carries Darwin's "/.nofollow/" prefix (XNU CN_NOFOLLOW_ANY).
+inline bool has_nofollow_prefix(const char* guest) {
+  return guest && strncmp(guest, "/.nofollow/", 11) == 0;
+}
 
 void set_root(const char* host_root);
 const char* root();
