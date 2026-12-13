@@ -62,7 +62,7 @@ if [ -x "$CXX" ]; then
 elif [ "$1" = build ] || [ "$TARGET" != local ]; then
   echo "test-host.sh: no NDK ($NDK)" >&2
   exit 1
-elif [ ! -f build/host/locktest ] || [ ! -f build/host/pathtest ] || [ ! -f build/host/waittest ] || [ ! -f build/host/stattest ] || [ ! -f build/host/torchtest ] || [ ! -f build/host/iokittest ]; then
+elif [ ! -f build/host/locktest ] || [ ! -f build/host/pathtest ] || [ ! -f build/host/waittest ] || [ ! -f build/host/stattest ] || [ ! -f build/host/torchtest ] || [ ! -f build/host/iokittest ] || [ ! -f build/host/iosurfacetest ]; then
   echo "test-host.sh: no NDK ($NDK) and no build/host binaries from another machine" >&2
   exit 1
 fi
@@ -170,3 +170,4 @@ adb shell /data/local/tmp/idroid/iosurfacetest
 adb shell /data/local/tmp/idroid/plainformtest
 adb shell /data/local/tmp/idroid/regiontest
 adb shell /data/local/tmp/idroid/locktest
+adb shell /data/local/tmp/idroid/iosurfacetest
