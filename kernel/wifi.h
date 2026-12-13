@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+// The synthetic IO80211 interface, the Apple80211 layouts and parts of WifiLink are
+// adapted from LemonFan-maker's bridge (#235, commit 5b1c594), GPL-3.0-or-later.
 // Host Wi-Fi bridge for iOS's en0 control plane (IO80211 / Apple80211 ioctls, BSD
 // interface queries, and PF_SYSTEM kernel events). Android's live Wi-Fi state arrives
 // over the wifi link (hostlink.h) into shared memory so every guest process (wifid,
@@ -24,7 +26,8 @@ struct Report {
   uint32_t ssid_len;    // 0..32
   uint8_t ssid[32];     // UTF-8 SSID bytes (not NUL-terminated)
   uint8_t bssid[6];     // AP MAC address
-  uint8_t reserved[10];
+  uint8_t has_default;  // 1 when the host network has a default route
+  uint8_t reserved[9];
 };
 static_assert(sizeof(Report) == 84);
 
@@ -53,6 +56,13 @@ bool enabled();
 // Whether the guest may reach the host's network now: the bridge is active, the host has
 // an Internet connection, and iOS's Wi-Fi is on. Used to gate outbound sockets.
 bool internet_allowed();
+
+// Interface and functional classifications shared by the routing, MIB, ioctl and NECP
+// answers, so every client sees one kind of en0.
+inline constexpr uint8_t kIfTypeEther = 6;       // IFT_ETHER
+inline constexpr uint8_t kIfTypeIeee80211 = 0x47;  // IFT_IEEE80211
+inline constexpr uint32_t kFunctionalTypeLoopback = 1;
+inline constexpr uint32_t kFunctionalTypeWifi = 3;
 
 // MAC address exposed on en0 (both IOKit IOMACAddress and NET_RT_IFLIST).
 inline constexpr uint8_t kEn0Mac[6] = {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x01};

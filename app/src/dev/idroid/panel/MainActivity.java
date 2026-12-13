@@ -81,7 +81,9 @@ public final class MainActivity extends Activity {
             return;
         }
         BatteryLink.start(this);  // the phone's battery, for the iOS running here
-        WifiLink.start(this);     // the phone's connection, for iOS's en0 bridge
+        if (Device.current(this).ios() &&
+                !new java.io.File(Kernel.home(this), "wifi.disabled").exists())
+            WifiLink.start(this);  // the phone's connection, for iOS's en0 bridge
         TorchLink.start(this);    // the phone's camera LED, for the iOS running here
         // Power Off in iOS: the system is off, and so is this window (the next start boots it).
         // Restart: it boots again, and the activity is made again for the new system's links.

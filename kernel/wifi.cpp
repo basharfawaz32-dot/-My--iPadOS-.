@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+// The synthetic IO80211 interface, the Apple80211 layouts and parts of WifiLink are
+// adapted from LemonFan-maker's bridge (#235, commit 5b1c594), GPL-3.0-or-later.
 // Clean-room host Wi-Fi bridge for en0:
 // - Stores Android's live Wi-Fi snapshot in the shared memory arena.
 // - Answers BSD interface ioctls and Apple80211 (SIOCGA80211 / SIOCSA80211) ioctls.
@@ -60,6 +62,9 @@ constexpr uint32_t kEvtBssidChanged = 3;
 constexpr uint32_t kEvtLinkChanged = 4;
 constexpr uint32_t kEvtAssocDone = 9;
 constexpr uint32_t kEvtScanDone = 10;
+
+// The asynchronous ASSOCIATE_DONE event observed on iOS 27.2.1 is 0x21c bytes long.
+constexpr size_t kMaxEventData = 0x21c;
 
 // Apple80211 channel flags.
 constexpr uint32_t kChanFlag20MHz = 0x0002;
@@ -123,7 +128,7 @@ struct SharedEvent {
   uint32_t kev_subclass;
   uint32_t event_code;
   uint32_t data_len;
-  uint8_t data[64];
+  uint8_t data[kMaxEventData];
 };
 
 constexpr size_t kEventRingSize = 32;
@@ -235,7 +240,7 @@ void push_shared_event_locked(uint32_t kev_class, uint32_t kev_subclass, uint32_
 }
 
 void push_80211_event_locked(uint32_t code, const void* extra = nullptr, uint32_t extra_len = 0) {
-  uint8_t buf[64] = {};
+  uint8_t buf[kMaxEventData] = {};
   memcpy(buf, "en0", 4);
   uint32_t n = 16;
   if (extra && extra_len) {
@@ -246,10 +251,16 @@ void push_80211_event_locked(uint32_t code, const void* extra = nullptr, uint32_
   push_shared_event_locked(kKevClassIeee80211, kKevSubclass80211, code, buf, n);
 }
 
-// ASSOC_DONE carries a 4-byte status after the interface name (0 = success). SSID_CHANGED
-// carries {status, reason}. IO80211 drops either event when the payload is short.
-void push_assoc_done_locked(uint32_t status = 0) {
-  push_80211_event_locked(kEvtAssocDone, &status, sizeof status);
+// ASSOCIATE_DONE carries the 0x21c-byte async result observed on iOS 27.2.1: the
+// result (1 = success) at 0x214 and the "given" flag at 0x218, after the 16-byte
+// interface name. SSID_CHANGED carries {status, reason}. IO80211 drops either event
+// when the payload is short.
+void push_assoc_done_locked(uint32_t result = 1) {
+  uint8_t data[kMaxEventData - 16] = {};
+  memcpy(data + (0x214 - 16), &result, sizeof result);
+  const uint32_t given = 1;
+  memcpy(data + (0x218 - 16), &given, sizeof given);
+  push_80211_event_locked(kEvtAssocDone, data, sizeof data);
 }
 
 void push_ssid_changed_locked(uint32_t status = 0, uint32_t reason = 0) {
@@ -270,7 +281,7 @@ void push_dl_event_locked(uint32_t code) {
   NetEventData d{};
   d.if_family = 2;  // IFNET_FAMILY_ETHERNET
   d.if_unit = 0;
-  memcpy(d.if_name, "en0", 4);
+  memcpy(d.if_name, "en", 3);
   push_shared_event_locked(kKevClassNetwork, kKevSubclassDl, code, &d, sizeof d);
 }
 
@@ -292,6 +303,7 @@ void set_guest_power(uint32_t on) {
   if (changed) {
     shm::futex_wake_all(&g_shared->event_seq);
     shm::futex_wake_all(&g_shared->generation);
+    trap::net_route_changed();
   }
 }
 
@@ -323,6 +335,7 @@ void set_guest_assoc(uint32_t on, const Report& r) {
   }
   shm::futex_wake_all(&g_shared->event_seq);
   shm::futex_wake_all(&g_shared->generation);
+  trap::net_route_changed();
 }
 
 void deliver_event_to_local_sockets(const SharedEvent& ev) {
@@ -527,8 +540,8 @@ Sys handle_get_a80211(uint64_t arg, A80211Req& req) {
       if (!give_guest(req, &ans, sizeof ans)) return Sys::fail(d::EFAULT_);
       return Sys::ok();
     }
-    case 21:  // ASSOC_RESULT (0 = success)
-      req.req_val = 0;
+    case 21:  // ASSOCIATE_RESULT: 0 pending, 1 success
+      req.req_val = assoc ? 1 : 0;
       memcpy(gp<void>(arg), &req, sizeof req);
       return Sys::ok();
     case 28:  // LOCALE (1 = FCC/US)
@@ -851,6 +864,7 @@ void report(const Report& r) {
          in.powered ? "on" : "off", in.associated ? "associated" : "idle",
          static_cast<int>(slen), reinterpret_cast<const char*>(in.ssid),
          in.rssi, in.frequency, in.link_speed, ip_str);
+    trap::net_route_changed();
   }
 }
 
@@ -1097,13 +1111,6 @@ bool handle_ioctl(int /*fd*/, uint32_t cmd, uint64_t arg, Sys* out) {
       *out = Sys::ok();
       return true;
     }
-    case 0xc020698au: {  // SIOCGIFEFLAGS (uint64_t ifr_eflags)
-      if (!arg || !vm::range_in_guest(arg, 32)) { *out = Sys::fail(d::EFAULT_); return true; }
-      uint64_t ef = 0;
-      memcpy(gp<uint8_t>(arg) + 16, &ef, sizeof ef);
-      *out = Sys::ok();
-      return true;
-    }
     case 0xc02069a0u: {  // SIOCGIFEXPENSIVE (uint32_t ifr_expensive = 0)
       if (!arg || !vm::range_in_guest(arg, 32)) { *out = Sys::fail(d::EFAULT_); return true; }
       uint32_t exp = 0;
@@ -1117,9 +1124,9 @@ bool handle_ioctl(int /*fd*/, uint32_t cmd, uint64_t arg, Sys* out) {
       memcpy(ifn, gp<void>(arg), 16);
       uint32_t t[3] = {};
       if (!strcmp(ifn, "en0")) {
-        t[0] = 6u;  // IFT_ETHER
-        t[1] = 2u;  // IFRTYPE_FAMILY_ETHERNET
-        t[2] = 3u;  // IFRTYPE_SUBFAMILY_WIFI
+        t[0] = kIfTypeIeee80211;
+        t[1] = 2u;     // IFRTYPE_FAMILY_ETHERNET
+        t[2] = 3u;     // IFRTYPE_SUBFAMILY_WIFI
       } else if (!strcmp(ifn, "lo0")) {
         t[0] = 24u;  // IFT_LOOP
         t[1] = 1u;   // IFRTYPE_FAMILY_LOOPBACK
@@ -1129,15 +1136,6 @@ bool handle_ioctl(int /*fd*/, uint32_t cmd, uint64_t arg, Sys* out) {
         return true;
       }
       memcpy(gp<uint8_t>(arg) + 16, t, sizeof t);
-      *out = Sys::ok();
-      return true;
-    }
-    case 0xc02069adu: {  // SIOCGIFFUNCTIONALTYPE
-      if (!arg || !vm::range_in_guest(arg, 32)) { *out = Sys::fail(d::EFAULT_); return true; }
-      char ifn[17] = {};
-      memcpy(ifn, gp<void>(arg), 16);
-      uint32_t ft = !strcmp(ifn, "en0") ? 2u : !strcmp(ifn, "lo0") ? 1u : 0u;
-      memcpy(gp<uint8_t>(arg) + 16, &ft, sizeof ft);
       *out = Sys::ok();
       return true;
     }

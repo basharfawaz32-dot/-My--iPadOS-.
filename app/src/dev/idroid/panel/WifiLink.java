@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+// The synthetic IO80211 interface, the Apple80211 layouts and parts of WifiLink are
+// adapted from LemonFan-maker's bridge (#235, commit 5b1c594), GPL-3.0-or-later.
 package dev.idroid.panel;
 
 import android.content.BroadcastReceiver;
@@ -47,6 +49,7 @@ final class WifiLink {
     private LocalSocket socket;
     private boolean started;
 
+    private volatile boolean wifiEnabled;
     private volatile Network activeWifiNetwork;
     private volatile NetworkCapabilities activeCaps;
     private volatile LinkProperties activeProps;
@@ -68,9 +71,17 @@ final class WifiLink {
         if (started) return;
         started = true;
 
+        WifiManager wm = app.getSystemService(WifiManager.class);
+        try {
+            wifiEnabled = wm != null && wm.isWifiEnabled();
+        } catch (SecurityException ignored) {
+            wifiEnabled = false;
+        }
+
         ConnectivityManager cm = app.getSystemService(ConnectivityManager.class);
         if (cm != null) {
             NetworkRequest req = new NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
                     .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                     .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
                     .build();
@@ -80,14 +91,18 @@ final class WifiLink {
                         ConnectivityManager.NetworkCallback.FLAG_INCLUDE_LOCATION_INFO) {
                     @Override
                     public void onAvailable(Network network) {
+                        NetworkCapabilities caps = cm.getNetworkCapabilities(network);
+                        if (!isWifi(caps)) return;
                         activeWifiNetwork = network;
-                        activeCaps = cm.getNetworkCapabilities(network);
+                        activeCaps = caps;
                         activeProps = cm.getLinkProperties(network);
                         publish();
                     }
 
                     @Override
                     public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+                        if (!isWifi(caps) ||
+                                (activeWifiNetwork != null && !activeWifiNetwork.equals(network))) return;
                         activeWifiNetwork = network;
                         activeCaps = caps;
                         publish();
@@ -95,7 +110,7 @@ final class WifiLink {
 
                     @Override
                     public void onLinkPropertiesChanged(Network network, LinkProperties props) {
-                        activeWifiNetwork = network;
+                        if (activeWifiNetwork == null || !activeWifiNetwork.equals(network)) return;
                         activeProps = props;
                         publish();
                     }
@@ -114,14 +129,18 @@ final class WifiLink {
                 cb = new ConnectivityManager.NetworkCallback() {
                     @Override
                     public void onAvailable(Network network) {
+                        NetworkCapabilities caps = cm.getNetworkCapabilities(network);
+                        if (!isWifi(caps)) return;
                         activeWifiNetwork = network;
-                        activeCaps = cm.getNetworkCapabilities(network);
+                        activeCaps = caps;
                         activeProps = cm.getLinkProperties(network);
                         publish();
                     }
 
                     @Override
                     public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+                        if (!isWifi(caps) ||
+                                (activeWifiNetwork != null && !activeWifiNetwork.equals(network))) return;
                         activeWifiNetwork = network;
                         activeCaps = caps;
                         publish();
@@ -129,7 +148,7 @@ final class WifiLink {
 
                     @Override
                     public void onLinkPropertiesChanged(Network network, LinkProperties props) {
-                        activeWifiNetwork = network;
+                        if (activeWifiNetwork == null || !activeWifiNetwork.equals(network)) return;
                         activeProps = props;
                         publish();
                     }
@@ -150,13 +169,13 @@ final class WifiLink {
             } catch (SecurityException ignored) {
             }
 
-            // Seed initial snapshot from the current active network if it has Internet.
+            // Seed the initial snapshot only from a Wi-Fi default network; cellular and
+            // Ethernet must never be presented as the bridge's en0.
             try {
                 Network cur = cm.getActiveNetwork();
                 if (cur != null) {
                     NetworkCapabilities caps = cm.getNetworkCapabilities(cur);
-                    if (caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) {
+                    if (hasInternet(caps)) {
                         activeWifiNetwork = cur;
                         activeCaps = caps;
                         activeProps = cm.getLinkProperties(cur);
@@ -169,6 +188,18 @@ final class WifiLink {
         BroadcastReceiver receiver = new BroadcastReceiver() {
             @Override
             public void onReceive(Context context, Intent intent) {
+                if (WifiManager.WIFI_STATE_CHANGED_ACTION.equals(intent.getAction())) {
+                    int state = intent.getIntExtra(WifiManager.EXTRA_WIFI_STATE,
+                            WifiManager.WIFI_STATE_UNKNOWN);
+                    if (state == WifiManager.WIFI_STATE_ENABLED) wifiEnabled = true;
+                    else if (state == WifiManager.WIFI_STATE_DISABLED) wifiEnabled = false;
+                } else {
+                    WifiManager w = app.getSystemService(WifiManager.class);
+                    try {
+                        if (w != null) wifiEnabled = w.isWifiEnabled();
+                    } catch (SecurityException ignored) {
+                    }
+                }
                 publish();
             }
         };
@@ -183,6 +214,16 @@ final class WifiLink {
 
         publish();
         new Thread(this::run, "wifi-link").start();
+    }
+
+    private static boolean isWifi(NetworkCapabilities caps) {
+        return caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);
+    }
+
+    private static boolean hasInternet(NetworkCapabilities caps) {
+        return isWifi(caps) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN);
     }
 
     @SuppressWarnings("deprecation")
@@ -205,11 +246,11 @@ final class WifiLink {
     private void publish() {
         NetworkCapabilities caps = activeCaps;
         LinkProperties props = activeProps;
-        boolean online = activeWifiNetwork != null && caps != null &&
-                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN);
-        boolean powered = online;
-        boolean associated = online;
+        boolean connected = activeWifiNetwork != null && hasInternet(caps);
+        // Radio power is the Wi-Fi switch; association is the selected Wi-Fi network.
+        // A connected network implies the radio is on even before the broadcast arrives.
+        boolean powered = wifiEnabled || connected;
+        boolean associated = connected;
 
         int rssi = -52;
         int freq = 5180;
@@ -234,6 +275,7 @@ final class WifiLink {
         byte[] ip4 = new byte[4];
         byte[] mask4 = new byte[4];
         byte[] gw4 = new byte[4];
+        boolean hasDefault = false;
         if (associated && props != null) {
             for (LinkAddress la : props.getLinkAddresses()) {
                 InetAddress addr = la.getAddress();
@@ -249,8 +291,10 @@ final class WifiLink {
                 }
             }
             for (RouteInfo ri : props.getRoutes()) {
+                if (!ri.isDefaultRoute()) continue;
+                hasDefault = true;
                 InetAddress gw = ri.getGateway();
-                if (ri.isDefaultRoute() && gw instanceof Inet4Address) {
+                if (gw instanceof Inet4Address) {
                     gw4 = gw.getAddress();
                     break;
                 }
@@ -274,7 +318,8 @@ final class WifiLink {
         if (slen > 0) System.arraycopy(ssidBytes, 0, ssidField, 0, slen);
         b.put(ssidField);
         b.put(bssidBytes, 0, 6);
-        b.put(new byte[10]);  // reserved
+        b.put((byte) (hasDefault ? 1 : 0));
+        b.put(new byte[9]);  // reserved
 
         synchronized (lock) {
             last = b.array();

@@ -92,20 +92,34 @@ uint32_t ipv4_source(uint32_t destination) {
 
 NetIfInfo net_if_info() {
   NetIfInfo info;
-  if (wifi::enabled()) {
-    wifi::Report wr{};
+  const bool wifi = wifi::enabled();
+  wifi::Report wr{};
+  if (wifi) {
     wifi::current(&wr);
-    if (wr.powered && wr.associated) {
+    if (!wr.powered || !wr.associated) return info;
+  }
+
+  const uint32_t dest = htonl(0xc0000201);
+  uint32_t src = ipv4_source(dest);
+  // The reported Wi-Fi address is authoritative only while it is the source the host
+  // actually routes from. A VPN or a stacked CLAT link can give sockets another source.
+  if (wifi && wr.ipv4_addr && (!src || src == wr.ipv4_addr)) {
+    info.addr = wr.ipv4_addr;
+    info.mask = wr.ipv4_mask ? wr.ipv4_mask : htonl(0xffffff00u);
+    info.gateway = wr.ipv4_gw;
+    info.has_default = wr.has_default != 0;
+    return info;
+  }
+  if (!src) {
+    if (wifi && wr.ipv4_addr) {
       info.addr = wr.ipv4_addr;
       info.mask = wr.ipv4_mask ? wr.ipv4_mask : htonl(0xffffff00u);
       info.gateway = wr.ipv4_gw;
-      info.has_default = true;
+      info.has_default = wr.has_default != 0;
     }
     return info;
   }
-  const uint32_t dest = htonl(0xc0000201);
-  info.addr = ipv4_source(dest);
-  if (!info.addr) return info;
+  info.addr = src;
 
   // The Android app receives LinkProperties for its default network. Match the
   // source, even during handover, before taking its prefix or next hop.
@@ -139,7 +153,14 @@ NetIfInfo net_if_info() {
     freeifaddrs(list);
   }
   if (!found) return {};
-  info.gateway = gateway_to(dest, info.addr, info.has_default);
+  if (wifi && wr.ipv4_addr == info.addr) {
+    // The host's own default-route flag is the truth for the Wi-Fi source; a gateway
+    // may be absent on a direct route.
+    info.has_default = wr.has_default != 0;
+    if (wr.ipv4_gw) info.gateway = wr.ipv4_gw;
+  } else {
+    info.gateway = gateway_to(dest, info.addr, info.has_default);
+  }
   return info;
 }
 
@@ -257,7 +278,7 @@ Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlen
 
   append_if(1, "lo0", 0x18 /* IFT_LOOP */, 0x8049, 16384, nullptr, 0, true,
             htonl(0x7f000001u), htonl(0xff000000u), false);
-  append_if(4, "en0", wifi::enabled() ? 0x47 /* IFT_IEEE80211 */ : 0x06 /* IFT_ETHER */,
+  append_if(4, "en0", wifi::enabled() ? wifi::kIfTypeIeee80211 : wifi::kIfTypeEther,
             info.flags(), 1500, kEn0Mac, 6, info.addr != 0, info.addr, info.mask,
             info.mask != UINT32_MAX);
 
@@ -302,7 +323,7 @@ Sys net_rt_dump(int af, int op, int flags_arg, uint64_t oldp, uint64_t oldlenp) 
       gw[0] = static_cast<uint8_t>(gwlen);
       gw[1] = 18;  // AF_LINK
       memcpy(gw + 2, &idx, 2);
-      gw[4] = 6;   // IFT_ETHER
+      gw[4] = wifi::enabled() ? wifi::kIfTypeIeee80211 : wifi::kIfTypeEther;
     }
     put_sin(gw + gwlen, 0);              // NETMASK: 0.0.0.0
   }
@@ -331,7 +352,7 @@ Sys net_if_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp) {
     uint32_t flags = (idx == 1) ? 0x8049u : static_cast<uint32_t>(info.flags());
     memcpy(p + 20, &flags, 4);
     uint8_t* d = p + 52;
-    d[0] = (idx == 1) ? 0x18 : 0x06;  // ifi_type (IFT_LOOP / IFT_ETHER)
+    d[0] = (idx == 1) ? 0x18 : (wifi::enabled() ? wifi::kIfTypeIeee80211 : wifi::kIfTypeEther);
     d[3] = (idx == 1) ? 0 : 6;        // ifi_addrlen
     d[4] = (idx == 1) ? 0 : 14;       // ifi_hdrlen
     uint32_t mtu = (idx == 1) ? 16384u : 1500u;
@@ -355,7 +376,13 @@ Sys net_if_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp) {
 
 }  // namespace
 
-bool net_ipv4_route() { return ipv4_source(htonl(0xc0000201)) != 0; }
+bool net_ipv4_route() {
+  if (wifi::enabled()) {
+    const NetIfInfo info = net_if_info();
+    return info.addr != 0 && info.has_default;
+  }
+  return ipv4_source(htonl(0xc0000201)) != 0;
+}
 
 Sys net_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp) {
   if (n == 6 && name[1] == 17 && name[2] == 0) {  // PF_ROUTE
@@ -539,7 +566,7 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
     }
     // The functional classification is the one Network.framework already gets
     // from NECP COPY_INTERFACE. It is independent of the Ethernet medium.
-    case 0xc02069adu: return answer(lo ? 1u : 3u);  // SIOCGIFFUNCTIONALTYPE
+    case 0xc02069adu: return answer(lo ? wifi::kFunctionalTypeLoopback : wifi::kFunctionalTypeWifi);  // SIOCGIFFUNCTIONALTYPE
     case 0xc02c6938u:  // SIOCGIFMEDIA
     case 0xc02c6948u: {  // SIOCGIFXMEDIA
       if (lo) { *out = Sys::fail(d::ENXIO_); return true; }
