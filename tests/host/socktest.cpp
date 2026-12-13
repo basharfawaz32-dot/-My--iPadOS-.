@@ -15,6 +15,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <cstdarg>
@@ -191,6 +192,22 @@ static void necp_monitor() {
   check("NECP same route stays quiet", publish_route(true) && !readable(first) && !readable(second));
   int alias = dup(first);
   if (alias >= 0) trap::necp_duplicated(first, alias);
+  // No rename: the panel has stopped with an old network-v4 file in place.
+  route_up = false;
+  trap::necp_route_tick();
+  check("NECP stale panel file", readable(first) && readable(second) && consume(second, false));
+  trap::necp_before_fork();
+  pid_t child = fork();
+  trap::necp_after_fork();
+  if (child == 0) {
+    trap::necp_reset(trap::NecpReset::Fork);
+    _exit(consume(alias, false) && consume(alias, false) && !readable(alias) ? 0 : 1);
+  }
+  int status = 0;
+  check("NECP child drains inherited alias", child > 0 && waitpid(child, &status, 0) == child &&
+        WIFEXITED(status) && WEXITSTATUS(status) == 0 && !readable(first) && !consume(first, false));
+  check("NECP parent wakes after child read", publish_route(true) && readable(first) &&
+        consume(first, true) && consume(first, true) && consume(second, true));
   trap::net_fd_closed(first);
   close(first);
   int replacement = eventfd(0, EFD_NONBLOCK);

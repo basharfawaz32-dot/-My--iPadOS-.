@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <spawn.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/syscall.h>
@@ -76,7 +77,17 @@ static void copy(const char* key, int fd, int action, uint8_t* id, const uint8_t
       readable(fd));
 }
 
-int main(void) {
+extern char** environ;
+static int child_exit(pid_t child) {
+  int st;
+  return child > 0 && waitpid(child, &st, 0) == child && WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
+int main(int argc, char** argv) {
+  if (argc > 1 && !strcmp(argv[1], "inherited")) {
+    uint8_t wild[16] = {0}, buf[2048];
+    return necp_action(42, copy_updated, wild, 16, buf, sizeof buf) > 0;
+  }
   int fd = necp_open(0);
   REC("open", "%s", fd >= 0 ? "a descriptor" : "failed");
   REC("readable with no client", "%d", readable(fd));
@@ -131,6 +142,35 @@ int main(void) {
 
   int alias = dup(fd);
   REC("descriptor flags", "opened=%d duplicated=%d", fcntl(fd, F_GETFD), fcntl(alias, F_GETFD));
+  // The duplicate keeps the client alive in the child. The original number
+  // must be free even when the child starts watching the route on its own.
+  necp_action(fd, add, third, sizeof third, params, sizeof params);
+  pid_t child = fork();
+  if (child == 0) {
+    int closed = fcntl(fd, F_GETFD) < 0 && errno == EBADF;
+    int kept = fcntl(alias, F_GETFD) == 0;
+    uint8_t buf[2048];
+    int copied = necp_action(alias, copy_updated, third, 16, buf, sizeof buf) > 0;
+    _exit(closed | (kept << 1) | (copied << 2));
+  }
+  int flags = child_exit(child);
+  REC("after fork", "original closed=%d duplicate kept=%d copied=%d readable=%d",
+      flags & 1, (flags >> 1) & 1, flags >> 2, readable(fd));
+  copy("updated after child copy", fd, copy_updated, third, third);
+  necp_action(fd, remove_, third, sizeof third, NULL, 0);
+  // A spawn file action can duplicate a close-on-exec descriptor before exec.
+  necp_action(fd, add, third, sizeof third, params, sizeof params);
+  int source = fcntl(fd, F_DUPFD_CLOEXEC, 43);
+  posix_spawn_file_actions_t fa;
+  posix_spawn_file_actions_init(&fa);
+  posix_spawn_file_actions_adddup2(&fa, source, 42);
+  char* args[] = {argv[0], "inherited", NULL};
+  int err = posix_spawn(&child, argv[0], &fa, NULL, args, environ);
+  posix_spawn_file_actions_destroy(&fa);
+  int copied = err ? -1 : child_exit(child);
+  REC("spawn with CLOEXEC source", "err=%d copied=%d readable=%d", err, copied, readable(fd));
+  close(source);
+  necp_action(fd, remove_, third, sizeof third, NULL, 0);
   close(fd);
   copy("duplicate after original close", alias, copy_result, client, client);
   close(alias);

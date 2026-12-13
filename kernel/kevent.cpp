@@ -536,6 +536,7 @@ void wl_watchdog() {
 
 void* timer_main(void*) {
   uint64_t watchdog_at = 0;
+  uint64_t network_at = 0;
   while (true) {
     uint32_t seq = g_timer_seq.load();
     uint64_t next = UINT64_MAX;
@@ -562,6 +563,10 @@ void* timer_main(void*) {
     // The watchdog runs once a second (this loop also turns whenever a timer is set).
     {
       uint64_t now = commpage::absolute_time(), sec = ns_to_abs(1000000000ull);
+      if (now >= network_at) {
+        trap::necp_route_tick();
+        network_at = now + 3 * sec;
+      }
       if (now >= watchdog_at) {
         wl_watchdog();
         watchdog_at = commpage::absolute_time() + sec;
@@ -1571,6 +1576,7 @@ void reset_after_fork() {
 bool watch_network(int fd) {
   KevHold h;
   start_threads();
+  if (fd < 0) return true;  // periodic checks only
   epoll_event ev{};
   ev.events = EPOLLIN;
   ev.data.u64 = kNetworkEvent;

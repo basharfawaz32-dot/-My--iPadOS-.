@@ -50,13 +50,14 @@ void reset_sync_after_fork();
 // NECP result readiness and lifetime (bsd_net.cpp).
 bool net_ipv4_route();
 void necp_route_event();
+void necp_route_tick();
 void necp_duplicated(int from, int to, bool clofork = false);
 int necp_clofork(int fd, int flags = -1);
 void net_fd_closed(int fd);
 void necp_before_fork();
-void necp_after_fork(bool child);
-void necp_on_exec();
-void necp_resume();
+void necp_after_fork();
+enum class NecpReset { Fork, Spawn, Exec };
+void necp_reset(NecpReset how);
 
 // The value of an entitlement in a program's code signature (codesign.cpp): false when it
 // is absent or false; otherwise out gets its first string, or "true".

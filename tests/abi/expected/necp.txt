@@ -18,5 +18,8 @@ readable with an unread third: 1
 readable once it is removed: r=0 readable=0
 result, an 8-byte id: r=-1 errno=34
 descriptor flags: opened=3 duplicated=0
+after fork: original closed=1 duplicate kept=1 copied=1 readable=0
+updated after child copy: r=0 errno=0 readable=0
+spawn with CLOEXEC source: err=0 copied=1 readable=0
 duplicate after original close: well-formed=1 first=7 names the client=1 policy=1 interface index iff satisfied=1 interface iff satisfied=1 interface is the routed one=1 readable=0
 end: reached
