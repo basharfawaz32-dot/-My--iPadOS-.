@@ -474,6 +474,28 @@ void on_exit(int status) {
   self().task_gone = true;
 }
 
+// launchd's exit status after reboot(): the app (Kernel.watchEnd) tells a shut down from a
+// restart by it when ikernel.reboot is missing.
+constexpr int kRebootHaltStatus = 'H', kRebootRestartStatus = 'R';
+
+void end_system(bool halt) {
+  // Said twice: in the file, and in launchd's exit status ('H' or 'R'), which the app
+  // reads when the file could not be written whole.
+  char marker[path::kMax + 32];
+  snprintf(marker, sizeof marker, "%s/../ikernel.reboot", path::root());
+  const char* word = halt ? "halt\n" : "restart\n";
+  FILE* f = fopen(marker, "w");
+  bool written = f && fputs(word, f) >= 0;
+  if (f && fclose(f) != 0) written = false;
+  if (!written) {
+    logf("ikernel: %s: %s", marker, strerror(errno));
+    unlink(marker);  // a partial file is no answer; the status still is
+  }
+  const int status = halt ? kRebootHaltStatus : kRebootRestartStatus;
+  on_exit(status << 8);
+  _exit(status);
+}
+
 // Host memory pressure as the guest's memorystatus level (kern.memorystatus_level,
 // memorystatus_get_level): XNU exposes available memory as a percentage of total memory
 // (0..100, falling as pressure rises; the base answered a constant 80). iOS sheds processes
