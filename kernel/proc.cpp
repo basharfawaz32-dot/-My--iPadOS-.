@@ -876,14 +876,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
           memcpy(&oflag, act + 8, 4);
           memcpy(&mode, act + 12, 2);
           char hp[path::kMax];
-          bool nofollow = false;
-          if (path::resolve(reinterpret_cast<const char*>(act + 14), !(oflag & d::O_NOFOLLOW_), hp, nullptr,
-                            nullptr, &nofollow) == 0) {
-            int lflags = d::open_flags_to_linux(oflag);
-            // A file opened by a spawn's action carries the guest's "/.nofollow/" prefix the
-            // same way open(2) does: the link itself is meant, so the host must not follow it.
-            if (nofollow) lflags |= O_NOFOLLOW;
-            int nfd = open(hp, lflags, mode);
+          if (path::resolve(reinterpret_cast<const char*>(act + 14),
+                            !(oflag & (d::O_NOFOLLOW_ | d::O_SYMLINK_)), hp) == 0) {
+            int nfd = open(hp, d::open_flags_to_linux(oflag, hp), mode);
             if (nfd >= 0 && nfd != fd) {
               if (dup2(nfd, fd) >= 0) {
                 if (setexec) kevent::socket_gone(fd);

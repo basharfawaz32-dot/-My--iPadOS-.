@@ -1,0 +1,27 @@
+stat bare prefix: r=0 errno=0
+stat reg: r=0 errno=0
+stat final link: r=-1 errno=62
+lstat final link: r=0 errno=0 islnk=1
+stat intermediate link: r=-1 errno=62
+lstat intermediate link: r=-1 errno=62
+open reg: ok=1 errno=0
+open final link: ok=0 errno=62
+open final link O_NOFOLLOW: ok=0 errno=62
+open final link O_SYMLINK: ok=1 errno=0 islnk=1
+access reg R_OK: r=0 errno=0
+access reg X_OK: r=-1 errno=13
+access final link F_OK: r=-1 errno=62
+chmod final link: r=-1 errno=62
+utimes final link: r=-1 errno=62
+truncate reg: r=0 errno=0
+truncate dir: r=-1 errno=21
+truncate final link: r=-1 errno=62
+getxattr final link: r=-1 errno=62
+getattrlist prefix final link: r=-1 errno=62
+getattrlist prefix final link NOFOLLOW: r=0 errno=0 type=5
+getattrlist reg NOFOLLOW_ANY: r=0 errno=0 type=1
+getattrlist final link NOFOLLOW_ANY: r=0 errno=0 type=5
+getattrlist intermediate link NOFOLLOW_ANY: r=-1 errno=62
+setattrlist prefix final link: r=-1 errno=62
+setattrlist prefix final link NOFOLLOW: r=0 errno=0
+end: reached
