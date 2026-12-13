@@ -32,8 +32,10 @@ final class GuestFiles {
     static void install(Context c, File root) {
         Device device = Device.current(c);
         if (device == Device.MAC) {
+            copy(c, "assets/audio-mac/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
+            copy(c, "assets/daemons-mac/", new File(root, "usr/libexec"));
             daemonJobs(c, root);
-            timeZone(root);
+            timeZone(root, device);
             registry(c, root);
             return;
         }
@@ -48,7 +50,7 @@ final class GuestFiles {
         copy(c, "assets/daemons/", new File(root, "usr/libexec"));
         daemonJobs(c, root);
         shallowFramebuffer(root);
-        timeZone(root);
+        timeZone(root, device);
         registry(c, root);
         camera(c, root);
     }
@@ -57,6 +59,7 @@ final class GuestFiles {
         File staging = new File(c.getFilesDir(), "camera-provider");
         if (copy(c, "assets/camera/", staging) == 0) return;
         try {
+            // With a "Back Ultra Wide Camera": the back camera at its widest zoom (0.6x on a Galaxy S24 Ultra).
             org.json.JSONObject lenses = CameraLink.capabilities(c);
             File inventory = new File(c.getFilesDir(), "camera-capabilities.json");
             android.util.AtomicFile file = new android.util.AtomicFile(inventory);
@@ -86,22 +89,28 @@ final class GuestFiles {
     }
 
     /**
-     * iOS's time zone, Android's: /var/db/timezone/localtime names the zone, as the firmware's
+     * Follow Android's time zone. /var/db/timezone/localtime names the zone, as the firmware's
      * own Settings writes it (a link into /var/db/timezone/zoneinfo, which tzinit points at the
      * system's zone data). `fwprep data` makes a Data volume with UTC there; without this the
      * status bar's clock is the phone's less its offset from UTC. Set at every boot, so that a
-     * zone Android changed to while iOS was off holds at the next. A zone the firmware's data
+     * zone Android changed to while the guest was off holds at the next. A zone the firmware's data
      * does not have leaves the link as it is.
      */
-    private static void timeZone(File root) {
+    private static void timeZone(File root, Device device) {
         String zone = java.util.TimeZone.getDefault().getID();
         if (!zone.matches("[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*")) return;
         if (!new File(root, "usr/share/zoneinfo.default/" + zone).isFile()) {
-            Log.w(TAG, "iOS's zone data has no " + zone + ": its time zone stays as it is");
+            Log.w(TAG, "Guest zone data has no " + zone + ": its time zone stays as it is");
             return;
         }
-        File link = new File(root, "private/var/db/timezone/localtime");
         String target = "/var/db/timezone/zoneinfo/" + zone;
+        setTimeZoneLink(new File(root, "private/var/db/timezone/localtime"), target);
+        // macOS seeds /etc/localtime as a separate link directly to US/Pacific.
+        // The menu bar and date read that link even when the one above is current.
+        if (device == Device.MAC) setTimeZoneLink(new File(root, "private/etc/localtime"), target);
+    }
+
+    private static void setTimeZoneLink(File link, String target) {
         try {
             if (target.equals(android.system.Os.readlink(link.getPath()))) return;
         } catch (android.system.ErrnoException e) {
@@ -114,7 +123,7 @@ final class GuestFiles {
             android.system.Os.symlink(target, fresh.getPath());
             android.system.Os.rename(fresh.getPath(), link.getPath());
         } catch (android.system.ErrnoException e) {
-            Log.w(TAG, "cannot set iOS's time zone", e);
+            Log.w(TAG, "cannot set guest time zone at " + link, e);
         }
     }
 
@@ -179,7 +188,8 @@ final class GuestFiles {
      * present) and changes nothing where it is current, so it runs before every boot.
      */
     private static void daemonJobs(Context c, File root) {
-        if (!new File(root, "System/Library/xpc/launchd.plist").exists()) return;
+        if (!new File(root, "System/Library/xpc/launchd.plist").exists()
+                && !new File(root, "System/Library/xpc/launchd.plist.orig").exists()) return;
         try {
             File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
             if (!fwprep.exists()) {
