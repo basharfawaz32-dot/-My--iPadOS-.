@@ -96,6 +96,7 @@
 
 #include "display_out.hpp"
 #include "frame_hint.hpp"
+#include "refusal_cache.hpp"
 
 // SIGUSR2: every thread's frames (module + offset), for a call that never comes back from the
 // library or the driver. Each thread writes its own, one at a time.
@@ -1157,7 +1158,7 @@ class Host {
     if (load32(ring0_submit() + kConsumerIdle) == 1) write_reg(RGFX_REG_DOORBELL, RGFX_CONTROL_RING_ID);
   }
 
-  // A pipeline create's identity, for refused_pipelines_: its type, the libraries its
+  // A pipeline create's identity, for refused_: its type, the libraries its
   // functions come from (the client's own obj_ids for them, stable across its retries), and
   // everything from the first name offset on - the descriptor proper and the message tail
   // (names, constants, layouts). Excluded: the header and the new pipeline's obj_id, which
@@ -1718,20 +1719,18 @@ class Host {
         }
         // A pipeline create the device has refused: answer from the cache with a
         // fresh seqno and the current pipeline's obj_id, without posting it for
-        // translation again. Refusals are structural (status 1 on this device), so
-        // an entry is kept for the host's life; only a transient refusal would
-        // want a retry, and none was observed. See refused_pipelines_ below.
+        // translation again. The entry expires (refusal_cache.hpp): a refusal
+        // carries no mark that separates a permanent one from one a busy device
+        // returns today and accepts tomorrow (live states holding every sampler
+        // index, given back on their release), so every refusal is retried --
+        // 30 s after the first, then with a doubling wait to five minutes.
         uint64_t refusal_key = 0;
         if (rgfxSubmitIsPipelineCreate(type) &&
             pipeline_refusal_key(type, struct_in, size, &refusal_key)) {
           std::vector<uint8_t> cached;
           {
             std::lock_guard<std::mutex> hold(lock_);
-            auto it = refused_pipelines_.find(refusal_key);
-            if (it != refused_pipelines_.end()) {
-              cached = it->second.reply;
-              if (g_verbose) c.refusal_cache_hits++;
-            }
+            if (refused_.lookup(refusal_key, record_now_ns(), &cached) && g_verbose) c.refusal_cache_hits++;
           }
           if (cached.size() >= sizeof(RgfxPipelineReflection)) {
             uint64_t seqno;
@@ -1806,10 +1805,12 @@ class Host {
               pipeline_refused(c.name, type, struct_in, size, reflection.status);
               if (refusal_key) {
                 std::lock_guard<std::mutex> hold(lock_);
-                const auto now = std::chrono::steady_clock::now();
-                if (refused_pipelines_.size() >= 4096) refused_pipelines_.clear();
-                refused_pipelines_[refusal_key] = {reply, now};
+                refused_.store(refusal_key, reply, record_now_ns());
               }
+            } else if (refusal_key) {
+              // Made at last: its refusal, and the wait it had earned, are gone.
+              std::lock_guard<std::mutex> hold(lock_);
+              refused_.erase(refusal_key);
             }
           }
         }
@@ -3257,15 +3258,12 @@ class Host {
   std::condition_variable events_changed_;   // events_ (display_wait)
   std::map<uint64_t, Waiter> waiters_;
   // Pipeline creates the device refused, by pipeline_refusal_key below: the reflection reply
-  // bytes plus insertion time, replayed with a fresh seqno and current obj_id for the
-  // host's life. A refusal is structural here (no device feature makes it succeed), so it is
-  // kept until the host ends: re-posting it every 30 s was a full translation on the
-  // caller's thread, in the middle of the frame that first used the function.
-  struct RefusedPipeline {
-    std::vector<uint8_t> reply;
-    std::chrono::steady_clock::time_point at;
-  };
-  std::unordered_map<uint64_t, RefusedPipeline> refused_pipelines_;
+  // bytes, replayed with a fresh seqno and current obj_id until the retry is due
+  // (30 s after the first refusal, then doubled to five minutes; refusal_cache.hpp).
+  // A refusal's status names no cause, so a permanent one and a capacity one -- live
+  // states holding every sampler index, given back when they are released -- read
+  // alike here: the entry expires either way, and a create that succeeds forgets it.
+  RefusalCache refused_;
   std::map<uint64_t, std::unique_ptr<Client>> clients_;
   uint64_t client_ids_ = 0;
   RgfxContextSlots slots_ = kRgfxContextSlotsEmpty;
