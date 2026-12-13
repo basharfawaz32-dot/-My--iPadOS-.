@@ -50,6 +50,9 @@ final class MacControls extends FrameLayout {
     private static final int HID_LGUI = 0xE3;
     private static final int HID_RALT = 0xE6;
     private static final int HID_RGUI = 0xE7;
+    private static final int ALT_GUI_MASK =
+            (1 << (HID_LALT - HID_LCTRL)) | (1 << (HID_LGUI - HID_LCTRL))
+            | (1 << (HID_RALT - HID_LCTRL)) | (1 << (HID_RGUI - HID_LCTRL));
     private static final String PREFS = "mac-controls", PREF_SWAP_ALT_CMD = "swap-alt-cmd";
 
     private final Supplier<PanelLink> linkSupplier;
@@ -250,7 +253,8 @@ final class MacControls extends FrameLayout {
     }
 
     private void toggleSwapAltCmd() {
-        releaseAllModifiers();
+        releaseLatchedModifiers();
+        pressedModifiers &= ~ALT_GUI_MASK;
         sendHid(HID_LALT, false);
         sendHid(HID_LGUI, false);
         sendHid(HID_RALT, false);

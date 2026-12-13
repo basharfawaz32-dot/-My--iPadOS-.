@@ -68,7 +68,8 @@ public final class MainActivity extends Activity {
                 (available, active, label) -> {
                     if (macControls != null) macControls.setExternalDisplay(available, active, label);
                 },
-                event -> macControls != null && macControls.handleKeyEvent(event));
+                event -> macControls != null && macControls.handleKeyEvent(event),
+                this::scheduleModifierRelease);
         macControls.setOnExternalToggle(macExternal::toggle);
         all.addView(macControls);
         return all;
@@ -87,12 +88,30 @@ public final class MainActivity extends Activity {
     private void rebuildMacControls() {
         boolean wasOpen = macControls.isKeyboardOpen();
         if (wasOpen) macControls.setKeyboardOpen(false);
+        macControls.releaseAllModifiers();
         macRoot.removeView(macControls);
         macControls = new MacControls(this, () -> link);
         if (macExternal != null) macControls.setOnExternalToggle(macExternal::toggle);
         macRoot.addView(macControls);
         if (wasOpen) macControls.setKeyboardOpen(true);
         if (macExternal != null) macExternal.refreshState();
+    }
+
+    private final Runnable releaseModifiersIfUnfocused = () -> {
+        if (macControls == null) return;
+        if (!hasWindowFocus() && (macExternal == null || !macExternal.hasWindowFocus())) {
+            macControls.releaseAllModifiers();
+        }
+    };
+
+    private void scheduleModifierRelease() {
+        View decor = getWindow().peekDecorView();
+        if (decor != null) {
+            decor.removeCallbacks(releaseModifiersIfUnfocused);
+            decor.post(releaseModifiersIfUnfocused);
+        } else {
+            releaseModifiersIfUnfocused.run();
+        }
     }
 
     private final Runnable reapplyImmersive = () -> {
@@ -572,8 +591,10 @@ public final class MainActivity extends Activity {
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        View decor = getWindow().peekDecorView();
         if (hasFocus) GuestClipboard.onPanelFocus(this);
         if (hasFocus) {
+            if (decor != null) decor.removeCallbacks(releaseModifiersIfUnfocused);
             WindowBrightness.apply(this);
             if (pendingQuickActions) {
                 pendingQuickActions = false;
@@ -581,8 +602,7 @@ public final class MainActivity extends Activity {
             }
             applyImmersiveMode();
         } else {
-            if (macControls != null) macControls.releaseAllModifiers();
-            View decor = getWindow().peekDecorView();
+            if (macControls != null) scheduleModifierRelease();
             if (decor != null) decor.removeCallbacks(reapplyImmersive);
         }
     }
@@ -740,6 +760,9 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onStop() {
+        View decor = getWindow().peekDecorView();
+        if (decor != null) decor.removeCallbacks(releaseModifiersIfUnfocused);
+        if (macControls != null) macControls.releaseAllModifiers();
         if (camera != null) { camera.close(); camera = null; }
         if (haptics != null) { haptics.close(); haptics = null; }
         volumeHandler.removeCallbacks(volumePoll);
@@ -751,7 +774,6 @@ public final class MainActivity extends Activity {
         link.stop();
         if (homeReady != null) homeReady.stop();
         if (macExternal != null) macExternal.stop();
-        if (macControls != null) macControls.releaseAllModifiers();
         link = new PanelLink(panel, this);
         volUpHeld = volDownHeld = chord = iosVolUp = iosVolDown = false;  // the new link's server has none down
         panel.setLink(link);

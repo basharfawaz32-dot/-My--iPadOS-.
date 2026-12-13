@@ -1322,7 +1322,6 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     static boolean isMouseEvent(MotionEvent e) {
         if (e.isFromSource(InputDevice.SOURCE_MOUSE)
-                || e.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)
                 || e.isFromSource(InputDevice.SOURCE_TOUCHPAD)) return true;
         return e.getPointerCount() > 0 && e.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE;
     }
@@ -1387,18 +1386,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             }
             return true;
         }
-        int buttons = mouseButtonMask(e);
-        if (e.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)) {
-            float dx = e.getAxisValue(MotionEvent.AXIS_RELATIVE_X);
-            float dy = e.getAxisValue(MotionEvent.AXIS_RELATIVE_Y);
-            mouseHasLast = false;
-            if (dx != 0f || dy != 0f || buttons != mouseButtons) {
-                mouseButtons = buttons;
-                link.pointer(timeOf(e), buttons, 0, dx, dy);
-            }
-            return true;
-        }
         float x = e.getX(), y = e.getY();
+        int buttons = mouseButtonMask(e);
         float nx, ny;
         synchronized (lock) {
             if (!screen.isEmpty() && screen.width() > 0 && screen.height() > 0) {
@@ -1431,8 +1420,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 || action == MotionEvent.ACTION_HOVER_MOVE
                 || action == MotionEvent.ACTION_HOVER_EXIT
                 || action == MotionEvent.ACTION_BUTTON_PRESS
-                || action == MotionEvent.ACTION_BUTTON_RELEASE
-                || (action == MotionEvent.ACTION_MOVE && e.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE))) {
+                || action == MotionEvent.ACTION_BUTTON_RELEASE) {
             if (handleMouseEvent(e, getWidth(), getHeight())) return true;
         }
         return super.onGenericMotionEvent(e);
