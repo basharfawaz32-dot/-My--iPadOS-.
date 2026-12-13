@@ -49,6 +49,27 @@ final class MacExternalDisplay implements DisplayManager.DisplayListener {
     private boolean enabled = true;
     private ExternalPresentation presentation;
     private int activeDisplayId = Display.INVALID_DISPLAY;
+    private static volatile int launchDisplayId = Display.DEFAULT_DISPLAY;
+
+    /** Records the display MainActivity is running on for macOS boot geometry lookup. */
+    static void setLaunchDisplayId(int displayId) {
+        launchDisplayId = displayId;
+    }
+
+    /**
+     * Returns the display macOS should size its framebuffer for: MainActivity's own non-default
+     * display (e.g. scrcpy --new-display or desktop window) if active, else a connected
+     * presentation display, or null to fall back to DEFAULT_DISPLAY.
+     */
+    static Display pickBootDisplay(Context c) {
+        DisplayManager dm = c.getSystemService(DisplayManager.class);
+        int id = launchDisplayId;
+        if (dm != null && id != Display.DEFAULT_DISPLAY) {
+            Display d = dm.getDisplay(id);
+            if (d != null && d.getState() != Display.STATE_OFF) return d;
+        }
+        return pickDisplay(c);
+    }
 
     MacExternalDisplay(Activity activity, PanelView panel, Listener listener,
                        Predicate<KeyEvent> keyHandler) {
@@ -113,7 +134,7 @@ final class MacExternalDisplay implements DisplayManager.DisplayListener {
     }
 
     @SuppressWarnings("deprecation")
-    private static int activityDisplayId(Activity a) {
+    static int activityDisplayId(Activity a) {
         Display d = Build.VERSION.SDK_INT >= 30 ? a.getDisplay() : a.getWindowManager().getDefaultDisplay();
         return d != null ? d.getDisplayId() : Display.DEFAULT_DISPLAY;
     }
