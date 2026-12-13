@@ -1,0 +1,218 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid <idroid@localhost>
+Date: Sun, 13 Dec 2026 01:41:41 +0000
+Subject: [PATCH] A Mali's caches write at an eighth's growth, a quarter's
+ everywhere else
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+An Android host is killed rather than quiesced, so a share of what a run
+compiled lives only in its last written blob. A Mali device writes at an
+eighth of the cache's size instead of a quarter: every write kept is a write
+its next boot need not wait for, and the writes still grow geometrically,
+which is what kept them few. Everything else is as it was — the bound, the
+quiet period, the last write at the quiesce and the teardown's.
+---
+ crates/metal2vulkan-runtime/src/cache.rs      | 45 +++++++++++++------
+ crates/metal2vulkan-runtime/src/device.rs     | 31 ++++++++-----
+ .../metal2vulkan-runtime/src/tests/cache.rs   |  2 +-
+ .../src/tests/one_path.rs                     | 12 +++--
+ 4 files changed, 62 insertions(+), 28 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
+index 784988530109433f64f2b74df188c825c6b91c6e..ee9dacbba7e372c6f52e86b612aba51f030496ea 100644
+--- a/crates/metal2vulkan-runtime/src/cache.rs
++++ b/crates/metal2vulkan-runtime/src/cache.rs
+@@ -22,7 +22,8 @@
+ //! The reaper writes the cache's data over the blob, a temporary file renamed over it and never
+ //! appended to, once creation is quiet (no creation running and none for [`QUIET_NANOS`]) after a
+ //! creation: at most once a quiet period, and only where the size the driver gives grew by at
+-//! least a quarter ([`WRITE_GROWTH_QUARTERS`]) since the last write, so a run that makes nothing
++//! least a quarter ([`growth_eighths`]: an eighth on a Mali device) since the last write, so a
++//! run that makes nothing
+ //! new writes nothing. The reaper's end,
+ //! at a quiesce or at the device's teardown, writes it once more where the size changed at all,
+ //! so a process that ends after a quiesce, with no drop, keeps what it made: where a creation
+@@ -172,12 +173,19 @@ pub(crate) const PIPELINE_CACHE_BOUND: u64 = 256 << 20;
+ /// How long pipeline creation stays quiet, no creation running and none ending, before the
+ /// reaper looks at the cache: 20 ms, in nanoseconds of [`host_time`].
+ const QUIET_NANOS: u64 = 20_000_000;
+-/// How much the pipeline cache's size grows, in quarters of its size at the last write, before a
+-/// look writes it again: 1, a quarter. Doubling (4) kept writes fewest, but a host that is killed
+-/// rather than quiesced then lost up to half of what it compiled, every boot, which on a driver
+-/// whose creates are slow (PowerVR's, tens of milliseconds each) is seconds of stalls again.
+-const WRITE_GROWTH_QUARTERS: u64 = 1;
+-/// The age past which a blob's temporary file ([`write_whole`]) is a write's that ended before its
++/// How much the pipeline cache's size grows, in eighths of its size at the last write, before a
++/// look writes it again: 1, an eighth, where the device's driver is a Mali one
++/// ([`Core::mali`], whose Android host is killed rather than quiesced, so every write kept is a
++/// write its next boot need not wait for); 2, a quarter, on every other device. Doubling (8)
++/// kept writes fewest, but a host that is killed rather than quiesced then lost up to half of
++/// what it compiled, every boot, which on a driver whose creates are slow (PowerVR's, tens of
++/// milliseconds each) is seconds of stalls again.
++fn growth_eighths(mali: bool) -> u64 {
++    match mali {
++        true => 1,
++        false => 2,
++    }
++}/// The age past which a blob's temporary file ([`write_whole`]) is a write's that ended before its
+ /// rename, its process killed or crashed, and the seed's prune removes it ([`prune_blobs`]): a
+ /// write's file lives only for that write. A younger one, of a write another process may still
+ /// rename, stays; where the prune removes one a write still holds, that write fails, a miss.
+@@ -1075,6 +1083,10 @@ pub(crate) struct Caches {
+     grown: AtomicBool,
+     /// [`PIPELINE_CACHE_BOUND`], lower in a test.
+     bound: AtomicU64,
++    /// How much the cache's growth, in eighths of its size at the last write, makes a look write
++    /// it again ([`growth_eighths`]): an eighth on a Mali device, whose Android host is killed
++    /// rather than quiesced, a quarter on every other.
++    eighths: u64,
+     /// The lowerings, refusals and records waiting for the reaper to write them.
+     pending: Mutex<Pending>,
+     /// Whether the reaper's writes wait, for a test.
+@@ -1374,9 +1386,15 @@ unsafe fn data_size(device: &ash::Device, cache: vk::PipelineCache) -> u64 {
+ }
+ 
+ impl Caches {
+-    /// A device's caches, in `dir` where there is one, the lowerings at most `cap` bytes; its
+-    /// removal thread counts in `counters`' thread gauge.
+-    pub(crate) fn new(dir: Option<&Path>, cap: u64, counters: &Counters) -> Caches {
++    /// A device's caches, in `dir` where there is one, the lowerings at most `cap` bytes; a look
++    /// writes the pipeline cache where it grew by `mali`'s share ([`growth_eighths`]) of its size
++    /// at the last write; its removal thread counts in `counters`' thread gauge.
++    pub(crate) fn new(
++        dir: Option<&Path>,
++        cap: u64,
++        mali: bool,
++        counters: &Counters,
++    ) -> Caches {
+         Caches {
+             store: dir
+                 .map(|dir| Store::open(dir.to_owned(), cap, counters.clone(), Versions::BUILT)),
+@@ -1396,6 +1414,7 @@ impl Caches {
+             created: AtomicU64::new(0),
+             grown: AtomicBool::new(false),
+             bound: AtomicU64::new(PIPELINE_CACHE_BOUND),
++            eighths: growth_eighths(mali),
+             pending: Mutex::new(Pending::new(PENDING_BYTES)),
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+             writes_stalled: AtomicBool::new(false),
+@@ -1773,7 +1792,8 @@ impl Caches {
+ 
+     /// On the reaper, creation quiet: where no creation began since, holds [`Caches::creations`]
+     /// exclusive while it reads the cache's size, and past the bound starts a fresh cache, else
+-    /// reads its data where it grew by [`WRITE_GROWTH_QUARTERS`] since the last write; then lets
++    /// reads its data where it grew by its eighths ([`growth_eighths`]) since the last write;
++    /// then lets
+     /// creations go on, writes the blob, and destroys each replaced cache no creation holds. Where
+     /// a creation began since creation was quiet, the look is skipped and counted
+     /// (`Metrics::pipeline_cache_looks_skipped`), and the reaper looks again once creation is quiet
+@@ -1843,8 +1863,7 @@ impl Caches {
+         let path = self
+             .blob_to_write()
+             .filter(|_| {
+-                size > written
+-                    && size >= written.saturating_add(written / 4 * WRITE_GROWTH_QUARTERS)
++                size > written && size >= written.saturating_add(written / 8 * self.eighths)
+             })?;
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         counters.read_cache_data();
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index dd16ab8cec8a0b416cdc14e19fa50c0a8f4d8584..49d84ac823bc05b80ad65f08d40fdc490b12fd8b 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -611,6 +611,18 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+ }
+ 
++/// Whether the device's driver is a Mali one, ARM's (`VK_DRIVER_ID_ARM_PROPRIETARY`) or Mesa's
++/// PanVK (`VK_DRIVER_ID_MESA_PANVK`): a tile-based deferred renderer, whose tiles a store action
++/// alone carries to memory ([`Core::mali`]), whose own-input passes load in a subpass of their own
++/// (`crate::render_pass`), and whose Android host is killed rather than quiesced, so its caches
++/// write their blob at an eighth's growth (`cache::growth_eighths`).
++fn mali(driver: vk::DriverId) -> bool {
++    matches!(
++        driver,
++        vk::DriverId::ARM_PROPRIETARY | vk::DriverId::MESA_PANVK
++    )
++}
++
+ impl Device {
+     /// `MTLCreateSystemDefaultDevice`, for the physical device the consumer chose.
+     ///
+@@ -845,11 +857,6 @@ impl Device {
+         let atom = properties.properties.limits.non_coherent_atom_size;
+         let render_passes = crate::render_pass::RenderPasses::new();
+         let counters = Counters::new();
+-        let caches = Caches::new(
+-            options.pipeline_cache_dir.as_deref(),
+-            (options.pipeline_cache_cap).unwrap_or(cache::DEFAULT_CAP),
+-            &counters,
+-        );
+         // The translator's window: the device's `maxPushConstantsSize` up to 256 bytes.
+         let window = translator.profile().push_window();
+         // Whether a kernel reaches its buffer arguments through set 0's storage buffers, and
+@@ -987,11 +994,15 @@ impl Device {
+         // Qualcomm's driver, every version: the one measured is the only one known, and a fill
+         // recorded the other way writes the same bytes on a driver without the fault.
+         let fill_skips = vulkan12.driver_id == vk::DriverId::QUALCOMM_PROPRIETARY;
+-        // A Mali driver: ARM's or Mesa's PanVK, either way a tile-based deferred renderer whose
+-        // tile memory the store actions alone carry to memory.
+-        let mali = matches!(
+-            vulkan12.driver_id,
+-            vk::DriverId::ARM_PROPRIETARY | vk::DriverId::MESA_PANVK
++        let mali = mali(vulkan12.driver_id);
++        // A Mali's caches write their blob at an eighth's growth, not a quarter's
++        // (`cache::growth_eighths`): its Android host is killed rather than quiesced, so every
++        // write kept is a write its next boot need not wait for.
++        let caches = Caches::new(
++            options.pipeline_cache_dir.as_deref(),
++            (options.pipeline_cache_cap).unwrap_or(cache::DEFAULT_CAP),
++            mali,
++            &counters,
+         );
+         // On aarch64 Android with ARM's proprietary Mali driver, data caches are architecturally
+         // PIPT (ARMv8-A/v9-A DDI 0487, D4.4) so cache maintenance to Point of Coherency covers
+diff --git a/crates/metal2vulkan-runtime/src/tests/cache.rs b/crates/metal2vulkan-runtime/src/tests/cache.rs
+index 340101bb06909d2c886f5811441377519192ddb3..027396549072750999608747fae8d7e33add359b 100644
+--- a/crates/metal2vulkan-runtime/src/tests/cache.rs
++++ b/crates/metal2vulkan-runtime/src/tests/cache.rs
+@@ -765,7 +765,7 @@ fn a_torn_file_is_a_miss_and_is_removed() {
+ #[test]
+ fn a_variant_refusal_is_read_back_in_one_lookup_of_its_file() {
+     let scratch = Scratch::new("store-refused");
+-    let caches = Caches::new(Some(&scratch.0), 1000, &Counters::new());
++    let caches = Caches::new(Some(&scratch.0), 1000, false, &Counters::new());
+     let writer = Store::open(scratch.0.clone(), 1000, Counters::new(), Versions::BUILT);
+     let store = caches.store_for_test().expect("a store");
+     let opens = || store.file_opens.load(Relaxed);
+diff --git a/crates/metal2vulkan-runtime/src/tests/one_path.rs b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+index ba43cd347fecfe3b1317ebc56d3430f98ad35bbb..c82ce065fd68fc959e00c34b54b67c5272fd12e9 100755
+--- a/crates/metal2vulkan-runtime/src/tests/one_path.rs
++++ b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+@@ -101,16 +101,20 @@ const ALLOWED: &[(&str, &str)] = &[
+         "metal2vulkan-runtime/src/device.rs",
+         "&& vulkan12.driver_id == vk::DriverId::ARM_PROPRIETARY;",
+     ),
+-    // The driver's own name of an architecture, as the PunkVI change has it: a Mali driver,
++    // The driver's own name of an architecture, as the PunkVI changes have it: a Mali driver,
+     // ARM's or Mesa's PanVK, a tile-based deferred renderer whose tiles a store action alone
+-    // carries to memory and whose own-input passes load in a subpass of their own.
++    // carries to memory, whose own-input passes load in a subpass of their own, and whose caches
++    // write at an eighth's growth.
+     (
+         "metal2vulkan-runtime/src/device.rs",
+-        "vulkan12.driver_id,",
++        "vk::DriverId::ARM_PROPRIETARY | vk::DriverId::MESA_PANVK",
+     ),
++    // The same name, as the PunkVI change's cache share has it: the answer of the two above,
++    // read once where the caches are made and where the device is.
++    ("metal2vulkan-runtime/src/device.rs", "fn mali(driver: vk::DriverId) -> bool {"),
+     (
+         "metal2vulkan-runtime/src/device.rs",
+-        "vk::DriverId::ARM_PROPRIETARY | vk::DriverId::MESA_PANVK",
++        "let mali = mali(vulkan12.driver_id);",
+     ),
+     // A diagnostics knob, as the upstream series has it: `M2V_DUMP_SPIRV` names a directory the
+     // modules of a pipeline the driver refuses are written to, and holds no translation branch.

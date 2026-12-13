@@ -147,7 +147,7 @@ final class Gpu {
                 }
                 Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so", SOCKET);
                 long from = log.length();
-                Process p = launch(cmd, dir, log, small);
+                Process p = launch(cmd, dir, log, small, keep(c));
                 // It listens once it has its device: a moment where there is one.
                 if (listens(p, log, from, SOCKET)) {
                     Log.i(TAG, "the GPU's host is up (" + drv.label
@@ -201,7 +201,7 @@ final class Gpu {
                 cmd.addAll(driver(c, drv));
                 Collections.addAll(cmd, "-v", SOCKET + "-probe");
                 long from = log.length();
-                Process p = launch(cmd, dir, log, small);
+                Process p = launch(cmd, dir, log, small, keep(c));
                 boolean up = listens(p, log, from, SOCKET + "-probe");
                 boolean ended = end(p);
                 if (up) {
@@ -316,8 +316,23 @@ final class Gpu {
         return p.waitFor(3, java.util.concurrent.TimeUnit.SECONDS);
     }
 
+    /**
+     * Where the pipeline cache lives across a clear of the app's data: the app's external files,
+     * which `pm clear` leaves alone; its own files where it has none (no external storage, or
+     * none mounted). The host's environment names it (`M2V_PIPELINE_CACHE_DIR`), and the device's
+     * caches live in it — a boot after a wipe compiles from what the last one left.
+     */
+    private static File keep(Context c) {
+        File external = c.getExternalFilesDir(null);
+        if (external == null) external = c.getFilesDir();
+        File dir = new File(external, "m2v-cache");
+        dir.mkdirs();
+        return dir;
+    }
+
     /** The host started in `dir`, its output added to `log`, its caches (compiled pipelines) under HOME. */
-    private static Process launch(List<String> cmd, File dir, File log, boolean small) throws IOException {
+    private static Process launch(List<String> cmd, File dir, File log, boolean small, File keep)
+            throws IOException {
         File mesaCache = new File(dir, ".cache/mesa");
         mesaCache.mkdirs();
         ProcessBuilder b = new ProcessBuilder(cmd)
@@ -330,6 +345,8 @@ final class Gpu {
         b.environment().put("MESA_SHADER_CACHE_MAX_SIZE", "512M");
         b.environment().put("MESA_DISK_CACHE_SINGLE_FILE", "1");
         if (small) b.environment().put("M2V_SMALL_FLOOR", "1");
+        // The PunkVI change: a cache that outlives the app's own data.
+        b.environment().put("M2V_PIPELINE_CACHE_DIR", keep.getPath());
         b.environment().put("TMPDIR", new File(dir, "tmp").getPath());
         return b.start();
     }

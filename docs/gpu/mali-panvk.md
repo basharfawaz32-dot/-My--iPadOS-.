@@ -26,6 +26,22 @@ is below `metal2vulkan-runtime`'s Vulkan 1.3 floor (e.g. Vulkan 1.1.177).
    - Keeps refresh rate at 60 Hz only when running under `M2V_SMALL_FLOOR=1` (e.g. 2-core
      Mali-G57); GPUs that pass the standard floor keep native high refresh rates (e.g. 120 Hz).
    - Enables Mesa's single-file disk shader cache (`MESA_SHADER_CACHE_DIR`, 512 MiB).
+5. **PunkVI (`gpu/patches/metal2vulkan/0039-0042`, `gpu/patches/reims-vgpu/0021`):**
+   - `0039` lists in the one-path check's `ALLOWED` the identity lines the earlier series added.
+   - `0040` maps a `DontCare` store to Vulkan's `DONT_CARE` on a Mali driver
+     (`VK_DRIVER_ID_ARM_PROPRIETARY` or `VK_DRIVER_ID_MESA_PANVK`): a tile-based deferred
+     renderer's tiles reach memory only where a store action says they do, so the discard
+     flushes nothing, and Metal leaves the stored-out texels undefined either way.
+   - `0041` takes the two-subpass own-inputs form (loads in an empty subpass 0, draws and
+     in-place reads in subpass 1) on a Mali driver too, as the Adreno 840's workaround does,
+     keeping the on-chip tile path across loads and `subpassLoad`.
+   - `0042` writes the pipeline cache's blob at an eighth's growth on a Mali (a quarter's
+     elsewhere): an Android host is killed rather than quiesced, so every write kept is a
+     write its next boot need not wait for.
+   - `reims 0021` reads `M2V_PIPELINE_CACHE_DIR` on Android alone, and `Gpu.java` sets it to the
+     app's external files (`keep`), which a clear of the app's data leaves alone: a boot after
+     a wipe compiles from what the last one left, and the lowerings and driver records live
+     past the wipe as well.
 
 ## Building
 
