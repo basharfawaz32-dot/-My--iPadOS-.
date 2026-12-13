@@ -13,17 +13,17 @@ waiting after completion. Leave unsampled command streams unchanged.
 Upstream-Status: Pending
 Signed-off-by: weishu <twsxtd@gmail.com>
 ---
- crates/metal2vulkan-runtime/src/command.rs    |  20 +-
- crates/metal2vulkan-runtime/src/encoder.rs    |  13 ++
+ crates/metal2vulkan-runtime/src/command.rs    |  30 ++-
+ crates/metal2vulkan-runtime/src/encoder.rs    |  13 +
  crates/metal2vulkan-runtime/src/lib.rs        |   1 +
- crates/metal2vulkan-runtime/src/pass_trace.rs | 181 ++++++++++++++++++
+ crates/metal2vulkan-runtime/src/pass_trace.rs | 237 ++++++++++++++++++
  .../src/render_encoder.rs                     |   9 +
  .../src/tests/one_path.rs                     |   5 +
- 6 files changed, 228 insertions(+), 1 deletion(-)
+ 6 files changed, 289 insertions(+), 6 deletions(-)
  create mode 100644 crates/metal2vulkan-runtime/src/pass_trace.rs
 
 diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
-index 2264105428cc67bdf82334234e35f8d3346d1af3..ac52348e97c275932f0823bb31dd4770d3b9f828 100644
+index 2264105428cc67bdf82334234e35f8d3346d1af3..c6beddd9a30fe4169c42261a89bd6de697d86373 100644
 --- a/crates/metal2vulkan-runtime/src/command.rs
 +++ b/crates/metal2vulkan-runtime/src/command.rs
 @@ -348,6 +348,7 @@ impl Pushed {
@@ -79,8 +79,32 @@ index 2264105428cc67bdf82334234e35f8d3346d1af3..ac52348e97c275932f0823bb31dd4770
              self.stamps = core.stamps.take(&core.device, &core.counters);
              match self.stamps {
                  Some(pair) => times::write_start(&core.device, command, pair.pool, pair.first),
-@@ -2256,6 +2266,7 @@ pub(crate) fn retire(
-         (state.stamps.take(), stages)
+@@ -2226,7 +2236,7 @@ pub(crate) fn retire(
+     }
+     // What was released while it was in flight may go (`crate::memory::Wait`).
+     core.pool.ended();
+-    let (stamps, stages) = {
++    let (stamps, scheduled, gpu_times) = {
+         let mut state = lock(&inner.state);
+         // One with nothing for the GPU, as Metal reports it: its start and end equal, at its
+         // queue's previous command buffer's end or its own kernel end, whichever is later.
+@@ -2244,8 +2254,8 @@ pub(crate) fn retire(
+         // One whose submission was a copy-in it took counts no stages: the copy's GPU run is the
+         // runtime's own (`Metrics::runtime_command_buffer_gpu_nanos`), and its handlers wait for
+         // that run, not for a GPU end of its own.
+-        let stages = (gpu_times.filter(|_| error.is_none() && !gpu.copy_in_only))
+-            .map(|(start, end)| (state.times.kernel_end, start, end));
++        // A successful command can still have relative pass timings without calibration.
++        let scheduled = (error.is_none() && !gpu.copy_in_only).then_some(state.times.kernel_end);
+         state.status = match error {
+             Some(_) => CommandBufferStatus::Error,
+             None => CommandBufferStatus::Completed,
+@@ -2253,9 +2263,10 @@ pub(crate) fn retire(
+         state.error = error;
+         inner.queue.recent.retired(state.recent);
+         inner.changed.notify_all();
+-        (state.stamps.take(), stages)
++        (state.stamps.take(), scheduled, gpu_times)
      };
      let Gpu {
 +        trace,
@@ -92,11 +116,20 @@ index 2264105428cc67bdf82334234e35f8d3346d1af3..ac52348e97c275932f0823bb31dd4770
          core.recorders.give_back(core, recorder);
      }
 +    if let Some(trace) = trace {
-+        trace.retire(core, stages, retiring);
++        trace.retire(core, scheduled, gpu_times, retiring);
 +    }
      ring.give_back(core);
      drop((segments, blocks, images, fences, executed, render_passes));
      queries.give_back(core);
+@@ -2289,7 +2303,7 @@ pub(crate) fn retire(
+     // Its stages from its scheduling on, by the times it already holds and the host time its
+     // handlers begin (`Metrics::scheduled_to_gpu_start` and the two after it): the part of the
+     // first under the spans retired before it, and the steps of the last.
+-    if let Some((scheduled, start, end)) = stages {
++    if let (Some(scheduled), Some((start, end))) = (scheduled, gpu_times) {
+         let counters = &core.counters;
+         counters.stage(Stage::ScheduledToGpuStart, start.saturating_sub(scheduled));
+         counters.scheduled_behind(spans.covered(scheduled, start));
 @@ -2341,6 +2355,7 @@ impl Drop for CbInner {
              }
              let core = device.core();
@@ -110,7 +143,7 @@ index 2264105428cc67bdf82334234e35f8d3346d1af3..ac52348e97c275932f0823bb31dd4770
                  core.recorders.give_back(core, recorder);
              }
 +            if let Some(trace) = trace {
-+                trace.retire(core, None, 0);
++                trace.retire(core, None, None, 0);
 +            }
              ring.give_back(core);
              if let Some(pair) = stamps {
@@ -160,10 +193,10 @@ index cc2e03c2d1bd84b81f4189fa952cc326f228bd33..f36a5a7660b3101671b92062733d15fe
  mod places;
 diff --git a/crates/metal2vulkan-runtime/src/pass_trace.rs b/crates/metal2vulkan-runtime/src/pass_trace.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..7d9c0aa67836feab7d5a55ce506a3e641fd256fa
+index 0000000000000000000000000000000000000000..c50f8745124230957a4ab64649f0a399f6ef797e
 --- /dev/null
 +++ b/crates/metal2vulkan-runtime/src/pass_trace.rs
-@@ -0,0 +1,181 @@
+@@ -0,0 +1,237 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
 +//! Opt-in pass timing. One sampled Metal command buffer owns its queries until retirement.
 +//! Bottom-to-bottom intervals include stalls on earlier work. A render interval includes every
@@ -174,8 +207,8 @@ index 0000000000000000000000000000000000000000..7d9c0aa67836feab7d5a55ce506a3e64
 +use ash::vk;
 +use std::fmt::Write;
 +use std::io::Write as _;
-+use std::sync::atomic::{AtomicUsize, Ordering};
 +use std::sync::OnceLock;
++use std::sync::atomic::{AtomicUsize, Ordering};
 +
 +const MAX_SPANS: u32 = 256;
 +
@@ -317,33 +350,89 @@ index 0000000000000000000000000000000000000000..7d9c0aa67836feab7d5a55ce506a3e64
 +        }
 +    }
 +
-+    /// Read a completed sample only. The host clock locates it in the command-buffer trace.
-+    pub(crate) fn retire(self, core: &Core, completed: Option<(u64, u64, u64)>, retiring: u64) {
-+        if let Some((scheduled, start, end)) =
-+            completed.filter(|_| !self.spans.is_empty() && !self.open)
-+        {
-+            let mut line = format!(
-+                "m2v-passes start={start} ns={} truncated={} recording={} commit={} scheduled={scheduled} retiring={retiring}",
-+                end.saturating_sub(start),
-+                self.truncated,
-+                self.recording,
-+                self.committed
-+            );
-+            for (i, s) in self.spans.iter().enumerate() {
-+                // SAFETY: both queries belong to this sample, now complete. The read never waits.
-+                let pair = unsafe { readback::timestamps(&core.device, self.pool, i as u32 * 2) };
-+                let _ = write!(line, " {}@{}=", s.label, s.interrupts);
-+                if let Some((a, b)) = pair {
-+                    let _ = write!(line, "{}", core.ticks.span(a, b));
-+                } else {
-+                    line.push('?');
-+                }
++    /// A pass's raw ticks give its duration even without a calibrated command-buffer span.
++    fn line(
++        &self,
++        scheduled: Option<u64>,
++        gpu_times: Option<(u64, u64)>,
++        retiring: u64,
++        duration: impl Fn(u32) -> Option<u64>,
++    ) -> Option<String> {
++        let scheduled = scheduled.filter(|_| !self.spans.is_empty() && !self.open)?;
++        let mut line = match gpu_times {
++            Some((start, end)) => {
++                format!("m2v-passes start={start} ns={}", end.saturating_sub(start))
 +            }
++            None => String::from("m2v-passes start=? ns=?"),
++        };
++        let _ = write!(
++            line,
++            " truncated={} recording={} commit={} scheduled={scheduled} retiring={retiring}",
++            self.truncated, self.recording, self.committed
++        );
++        for (i, s) in self.spans.iter().enumerate() {
++            let _ = write!(line, " {}@{}=", s.label, s.interrupts);
++            if let Some(ns) = duration(i as u32 * 2) {
++                let _ = write!(line, "{ns}");
++            } else {
++                line.push('?');
++            }
++        }
++        Some(line)
++    }
++
++    /// Only successful completions pass a scheduling time. Never read failed or dropped work.
++    pub(crate) fn retire(
++        self,
++        core: &Core,
++        scheduled: Option<u64>,
++        gpu_times: Option<(u64, u64)>,
++        retiring: u64,
++    ) {
++        if let Some(line) = self.line(scheduled, gpu_times, retiring, |first| {
++            // SAFETY: both queries belong to this sample, now complete. The read never waits.
++            let pair = unsafe { readback::timestamps(&core.device, self.pool, first) };
++            pair.map(|(a, b)| core.ticks.span(a, b))
++        }) {
 +            let _ = writeln!(std::io::stderr().lock(), "{line}");
 +        }
 +        // SAFETY: only this recording used the pool. It has retired, or was never submitted.
 +        unsafe { core.device.destroy_query_pool(self.pool, None) };
 +    }
++}
++
++#[test]
++fn completed_passes_do_not_need_calibration() {
++    let trace = Trace {
++        pool: vk::QueryPool::null(),
++        recording: 1,
++        committed: 2,
++        spans: vec![
++            Span {
++                label: "R".into(),
++                interrupts: 1,
++            },
++            Span {
++                label: "C".into(),
++                interrupts: 0,
++            },
++        ],
++        open: false,
++        truncated: false,
++    };
++    let duration = |first| match first {
++        0 => Some(42),
++        2 => None,
++        _ => unreachable!(),
++    };
++    let line = trace.line(Some(3), None, 100, duration).unwrap();
++    assert_eq!(
++        line,
++        "m2v-passes start=? ns=? truncated=false recording=1 commit=2 scheduled=3 retiring=100 R@1=42 C@0=?"
++    );
++    let line = trace.line(Some(3), Some((4, 95)), 100, duration).unwrap();
++    assert!(line.starts_with("m2v-passes start=4 ns=91 "));
++    assert!(trace.line(None, None, 0, |_| unreachable!()).is_none());
 +}
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
 index e7ec603d1aa9b71027da2f5350fdd9d0b69d29af..1f3f86dc7dccb2941ff629715218b55f6c07ed54 100644

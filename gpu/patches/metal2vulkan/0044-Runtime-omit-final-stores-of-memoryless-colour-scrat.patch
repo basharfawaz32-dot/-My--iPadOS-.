@@ -93,7 +93,7 @@ index 8961543bb5890251476abd3aa48a7495840a2c0a..22bba3c89a07900d0417c2f1ef62f59e
    usage) is moved to the attachment layout and back by every pass that renders into it. A pass
    that reads it through a texture moves the whole image to the feedback layout at its first
 diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
-index ac52348e97c275932f0823bb31dd4770d3b9f828..fcb0fd2026b5fb934c37d030f1971d2ba717f565 100644
+index c6beddd9a30fe4169c42261a89bd6de697d86373..efed333915904edb19c91e3dd50bf3b9b8b34df8 100644
 --- a/crates/metal2vulkan-runtime/src/command.rs
 +++ b/crates/metal2vulkan-runtime/src/command.rs
 @@ -248,6 +248,8 @@ pub(crate) struct Building {
@@ -236,7 +236,7 @@ index bad60d2729b171c5399e99f4d9e5ec8c77be5770..1c0be377f8e97a5934a5e252d4157252
  /// ([`StoreAction::Unknown`]) and the two that resolve, whose resolve is the attachment's
  /// ([`Target::info`]).
 diff --git a/crates/metal2vulkan-runtime/src/pass_trace.rs b/crates/metal2vulkan-runtime/src/pass_trace.rs
-index 7d9c0aa67836feab7d5a55ce506a3e641fd256fa..fdd2db84174a8b3a44d822bfbfa34b919f4e41f2 100644
+index c50f8745124230957a4ab64649f0a399f6ef797e..cffd2b78ef97304cb3dba4487ebd500a31b6162a 100644
 --- a/crates/metal2vulkan-runtime/src/pass_trace.rs
 +++ b/crates/metal2vulkan-runtime/src/pass_trace.rs
 @@ -133,6 +133,13 @@ impl Trace {

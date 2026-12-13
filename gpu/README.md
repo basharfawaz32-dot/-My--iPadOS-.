@@ -239,7 +239,9 @@ long: compare the two on a phone whose governor holds its CPUs slow.
 `gpu-host --env M2V_TRACE_PASSES=16` samples one in 16 Metal command buffers. The
 `m2v-passes` line on retirement gives CPU recording, commit, scheduling and retirement
 times, GPU start and duration, then render encoders (`R`) and compute dispatches (`C`).
-Times are in nanoseconds. Each colour lists its slot, texture index, format, storage,
+Times are in nanoseconds. Without calibrated command-buffer timestamps, `start=? ns=?`
+leaves the per-pass durations available from their own query pairs. A missing pair
+shows `?` for that interval. Each colour lists its slot, texture index, format, storage,
 Metal load and store, then initial Vulkan load and store numbers. For example
 `DontCare+DontCare>1+0~6@0` means clear and initially store, final discard mask 0x6
 (slots 1 and 2), no interruptions. The mask and interruption count apply to the whole
