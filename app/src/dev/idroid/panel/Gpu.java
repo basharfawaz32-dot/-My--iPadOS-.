@@ -476,7 +476,14 @@ final class Gpu {
      * limit where it is under what the screen allows, otherwise 0, nothing to pass.
      */
     static int limitedRate(Context c) {
-        int limit = RefreshMode.current(c).hz;
+        RefreshMode mode = RefreshMode.current(c);
+        // 120 Hz is the screen's own mode near it (a 118 Hz mode, not 120), so the CPU boot
+        // names that rate too, as options() does for a GPU boot.
+        if (mode == RefreshMode.HZ120) {
+            float fast = rate120(c);
+            return fast > 0 ? Math.round(fast) : 0;
+        }
+        int limit = mode.hz;
         return limit > 0 && allowedRate(c, false) > limit ? limit : 0;
     }
 

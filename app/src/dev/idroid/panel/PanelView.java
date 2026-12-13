@@ -980,22 +980,15 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     /**
-     * The rate to ask for now: `requestedHz`, or the screen's rate near 120 Hz where Settings
-     * pins it (119.88 Hz panels run that, not 120; the panel is the screen's own rate, whatever
-     * the guest says it draws), capped at the saver rate (60 Hz) under saver.
+     * The rate to ask for now: `requestedHz`, capped at the saver rate (60 Hz) under saver.
+     * The boot's rate is fixed for the session, so the 120 Hz pin is not re-applied here:
+     * choosing it while iOS runs takes effect at the next boot (Settings says so), and
+     * re-reading the screen's rate on every report would lower a running session whose
+     * guest still beats faster (a 118 Hz mode under a 144 Hz peak, for instance).
      */
     private int effectiveHz(boolean saver) {
         int hz = requestedHz;
-        if (!saver) {
-            if (Gpu.RefreshMode.current(getContext()) == Gpu.RefreshMode.HZ120) {
-                // The screen's own mode near 120 Hz, whatever the guest says it draws: the same
-                // rate the boot gave it, so the window's mode search picks that mode and not a
-                // faster one (a 118 Hz mode is below 120, and 144 Hz would be asked for).
-                float fast = Gpu.rate120(getContext());
-                if (fast > 0) hz = Math.round(fast);
-            }
-            return hz;
-        }
+        if (!saver) return hz;
         int cap = Math.round(Gpu.allowedRate(getContext(), true));
         if (cap < 10) cap = 60;
         return hz > 0 ? Math.min(cap, hz) : cap;
