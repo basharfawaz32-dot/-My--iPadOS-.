@@ -306,20 +306,19 @@ int32_t lookup(uint32_t id, std::vector<uint8_t>& out) {
 
 namespace {
 
-// layout() with the strides and plane offsets it derives aligned to `row_align`.
-bool layout_at(Props& p, uint64_t row_align) {
-  // Apple's lossless-compression formats (the '&' ones) are served as their linear
-  // equivalents: nothing here compresses or decompresses, so a surface asked for in a
-  // compressed format is backed linearly and reported as the linear format — which every
-  // reader and writer (the guest's Metal, the GPU host) then agrees on. All four
-  // compressed formats arrive from the guest with 16x16 compressed-tile plane geometry
-  // (element_width=16, element_height=16, bytes_per_element=1024/2048/256) and a
-  // compressed alloc_size estimate: strip that tile geometry so layout_at() derives true
-  // linear strides and plane offsets, otherwise reims-vgpu sees a tile-row bytes_per_row
-  // (e.g. 98304 for 1536px) and refuses BufferTextureLayout. Only the four asked for
-  // today are mapped (&BGA is Lossless_32BGRA, &RhA Lossless_64RGBAHalf, &w3r the AGX
-  // form of w30r, &b38 the two-plane form of b3a8); any other '&' format is refused at
-  // create, for a retry as linear to find (#949, #1045).
+// Apple's lossless-compression formats (the '&' ones) are served as their linear
+// equivalents: nothing here compresses or decompresses, so a surface asked for in a
+// compressed format is backed linearly and reported as the linear format — which every
+// reader and writer (the guest's Metal, the GPU host) then agrees on. All four
+// compressed formats arrive from the guest with 16x16 compressed-tile plane geometry
+// (element_width=16, element_height=16, bytes_per_element=1024/2048/256) and a
+// compressed alloc_size estimate: strip that tile geometry so layout_at() derives true
+// linear strides and plane offsets, otherwise reims-vgpu sees a tile-row bytes_per_row
+// (e.g. 98304 for 1536px) and refuses BufferTextureLayout. Only the four asked for
+// today are mapped (&BGA is Lossless_32BGRA, &RhA Lossless_64RGBAHalf, &w3r the AGX
+// form of w30r, &b38 the two-plane form of b3a8); any other '&' format is left as-is
+// for the caller in method() to refuse with Unsupported before layout (#949, #1045).
+void compress_normalize(Props& p) {
   auto clear_compressed_single = [&](uint32_t linear_fmt, uint16_t bpe) {
     if (p.plane_count) {
       if (!p.width) p.width = p.planes[0].width;
@@ -366,6 +365,11 @@ bool layout_at(Props& p, uint64_t row_align) {
     }
     default: break;
   }
+}
+
+// layout() with the strides and plane offsets it derives aligned to `row_align`.
+bool layout_at(Props& p, uint64_t row_align) {
+  compress_normalize(p);
   if (!p.pixel_format && !p.bytes_per_element && !p.plane_count && !p.alloc_size) p.pixel_format = 0x42475241;  // BGRA
   if (!p.element_width) p.element_width = 1;
   if (!p.element_height) p.element_height = 1;
@@ -510,17 +514,21 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
     case 0: {  // create(parent id; serialized properties) -> lock result
       if (!props) return kIOReturnBadArgument;
       Props p = *props;
-      if (!layout(p)) {
-        create_failed("no layout", p, kIOReturnBadArgument);
-        return kIOReturnBadArgument;
-      }
-      // A compressed format with no linear equivalent mapped in layout(): a caller that
-      // cannot get one retries with a linear surface (WebKit does, through
-      // CVPixelBufferCreate's fallback), and an allocation that succeeded would leave its
-      // tiles blank, since nothing here compresses or decompresses them.
+      // Normalize recognized compressed formats first, then refuse any remaining '&'
+      // format with Unsupported *before* layout validation: a caller that cannot get
+      // a compressed surface retries with a linear one (WebKit does, through
+      // CVPixelBufferCreate's fallback), and an unmapped compressed size that cannot
+      // satisfy the generic layout must not turn that retry signal into BadArgument.
+      // An allocation that succeeded would leave its tiles blank, since nothing here
+      // compresses or decompresses them.
+      compress_normalize(p);
       if ((p.pixel_format >> 24) == '&') {
         create_failed("compressed format, retried linear", *props, kIOReturnUnsupported, true);
         return kIOReturnUnsupported;
+      }
+      if (!layout(p)) {
+        create_failed("no layout", p, kIOReturnBadArgument);
+        return kIOReturnBadArgument;
       }
       uint32_t id = 0;
       // In the surface RAM where the GPU's host has one with room; a file of its own otherwise.
