@@ -15,16 +15,44 @@ public final class MacDesktopTest {
 
     public static void main(String[] args) {
         // Default mode per Android API level
-        check(MacDesktop.Mode.defaultModeForApi(28) == MacDesktop.Mode.VIRTUAL_SDK, "API 28");
+        check(MacDesktop.Mode.defaultModeForApi(26) == MacDesktop.Mode.MIRROR_SDK, "API 26");
+        check(MacDesktop.Mode.defaultModeForApi(28) == MacDesktop.Mode.MIRROR_SDK, "API 28");
+        check(MacDesktop.Mode.defaultModeForApi(29) == MacDesktop.Mode.VIRTUAL_SDK, "API 29");
         check(MacDesktop.Mode.defaultModeForApi(30) == MacDesktop.Mode.MIRROR_UHID, "API 30");
         check(MacDesktop.Mode.defaultModeForApi(34) == MacDesktop.Mode.MIRROR_UHID, "API 34");
         check(MacDesktop.Mode.defaultModeForApi(35) == MacDesktop.Mode.VIRTUAL_UHID, "API 35");
         check(MacDesktop.Mode.defaultModeForApi(36) == MacDesktop.Mode.VIRTUAL_UHID, "API 36");
 
-        // Default preset is AUTO
+        // API capability & supported mode boundaries
+        check(!MacDesktop.Mode.supportsVirtualDisplay(28), "no virtual display on API 28");
+        check(MacDesktop.Mode.supportsVirtualDisplay(29), "virtual display on API 29");
+        check(!MacDesktop.Mode.supportsUhid(29), "no UHID on API 29");
+        check(MacDesktop.Mode.supportsUhid(30), "UHID on API 30");
+        check(!MacDesktop.Mode.supportsAudioForward(29), "no audio forward on API 29");
+        check(MacDesktop.Mode.supportsAudioForward(30), "audio forward on API 30");
+        checkEq(MacDesktop.Mode.supportedModesForApi(28).length, 2, "API 28 supported modes (MIRROR_SDK, EXTERNAL_DISPLAY)");
+        checkEq(MacDesktop.Mode.supportedModesForApi(29).length, 3, "API 29 supported modes (+VIRTUAL_SDK)");
+        checkEq(MacDesktop.Mode.supportedModesForApi(30).length, 4, "API 30 supported modes (+MIRROR_UHID)");
+        checkEq(MacDesktop.Mode.supportedModesForApi(35).length, 5, "API 35 supported modes (+VIRTUAL_UHID)");
+        check(MacDesktop.Mode.fromName("VIRTUAL_UHID", 28) == MacDesktop.Mode.MIRROR_SDK, "unsupported saved mode fallback API 28");
+        check(MacDesktop.Mode.fromName("VIRTUAL_UHID", 29) == MacDesktop.Mode.VIRTUAL_SDK, "unsupported saved mode fallback API 29");
+
+        // Default preset is AUTO and desktop input gating respects enabled flag
         MacDesktop.Config cfg = new MacDesktop.Config();
         check(cfg.preset == MacDesktop.Preset.AUTO, "default preset AUTO");
         check(!cfg.enabled, "disabled by default");
+        check(!MacDesktop.effectiveHideOverlay(cfg), "hideOverlay gated off by default");
+        check(!MacDesktop.effectiveNaturalScroll(cfg), "naturalScroll gated off by default");
+        cfg.naturalScroll = true;
+        check(!MacDesktop.effectiveHideOverlay(cfg), "hideOverlay gated off while disabled");
+        check(!MacDesktop.effectiveNaturalScroll(cfg), "naturalScroll gated off while disabled");
+        cfg.enabled = true;
+        check(MacDesktop.effectiveHideOverlay(cfg), "hideOverlay active when enabled");
+        check(MacDesktop.effectiveNaturalScroll(cfg), "naturalScroll active when enabled");
+        cfg.enabled = false;
+        check(!MacDesktop.effectiveHideOverlay(cfg), "hideOverlay disabled again");
+        check(!MacDesktop.effectiveNaturalScroll(cfg), "naturalScroll disabled again");
+
         checkEq(MacDesktop.Preset.fromName(null), MacDesktop.Preset.AUTO, "fromName(null)");
         checkEq(MacDesktop.Preset.fromName("UNKNOWN"), MacDesktop.Preset.AUTO, "fromName(unknown)");
 
@@ -58,23 +86,24 @@ public final class MacDesktopTest {
         check(customClamped[0] == MacDesktop.MAX_WIDTH && customClamped[1] == MacDesktop.MIN_HEIGHT,
                 "custom landscape clamping");
 
-        // Install commands per host OS
-        checkEq(MacDesktop.HostOs.MACOS.installCommand(), "brew install scrcpy", "macOS install");
+        // Install commands per host OS (macOS includes adb prerequisite)
+        checkEq(MacDesktop.HostOs.MACOS.installCommand(),
+                "brew install scrcpy && brew install --cask android-platform-tools", "macOS install");
         checkEq(MacDesktop.HostOs.WINDOWS.installCommand(), "winget install Genymobile.scrcpy", "Windows install");
         checkEq(MacDesktop.HostOs.LINUX.installCommand(), "sudo apt install scrcpy", "Linux install");
 
-        // Command generation across OSes and modes
+        // Command generation across OSes, modes, and API levels
         cfg.preset = MacDesktop.Preset.FHD_16_9;
         cfg.mode = MacDesktop.Mode.VIRTUAL_UHID;
         cfg.hostOs = MacDesktop.HostOs.MACOS;
         cfg.forwardAudio = true;
-        checkEq(MacDesktop.buildCommand(cfg, 1080, 2400, 420),
+        checkEq(MacDesktop.buildCommand(cfg, 1080, 2400, 420, 35),
                 "scrcpy --new-display=1920x1080/160 --start-app=dev.idroid.panel --no-vd-system-decorations --fullscreen --keyboard=uhid --mouse=uhid --shortcut-mod=ralt --stay-awake",
                 "macOS VIRTUAL_UHID");
 
         cfg.hostOs = MacDesktop.HostOs.WINDOWS;
         cfg.forwardAudio = false;
-        checkEq(MacDesktop.buildCommand(cfg, 1080, 2400, 420),
+        checkEq(MacDesktop.buildCommand(cfg, 1080, 2400, 420, 35),
                 "scrcpy.exe --new-display=1920x1080/160 --start-app=dev.idroid.panel --no-vd-system-decorations --fullscreen --keyboard=uhid --mouse=uhid --shortcut-mod=rctrl --stay-awake --no-audio",
                 "Windows VIRTUAL_UHID no-audio");
 
@@ -82,21 +111,29 @@ public final class MacDesktopTest {
         cfg.mode = MacDesktop.Mode.MIRROR_UHID;
         cfg.turnScreenOff = true;
         cfg.forwardAudio = true;
-        checkEq(MacDesktop.buildCommand(cfg, 1080, 2400, 420),
+        checkEq(MacDesktop.buildCommand(cfg, 1080, 2400, 420, 30),
                 "scrcpy --fullscreen --keyboard=uhid --mouse=uhid --turn-screen-off --shortcut-mod=rctrl --stay-awake",
                 "Linux MIRROR_UHID");
 
         cfg.turnScreenOff = false;
-        checkEq(MacDesktop.buildCommand(cfg, 1080, 2400, 420),
+        checkEq(MacDesktop.buildCommand(cfg, 1080, 2400, 420, 30),
                 "scrcpy --fullscreen --keyboard=uhid --mouse=uhid --shortcut-mod=rctrl --stay-awake",
                 "Linux MIRROR_UHID screen-on");
 
         cfg.mode = MacDesktop.Mode.VIRTUAL_SDK;
-        checkEq(MacDesktop.buildCommand(cfg, 1080, 2400, 420),
+        cfg.forwardAudio = false;
+        checkEq(MacDesktop.buildCommand(cfg, 1080, 2400, 420, 29),
                 "scrcpy --new-display=1920x1080/160 --start-app=dev.idroid.panel --no-vd-system-decorations --fullscreen --shortcut-mod=rctrl --stay-awake",
-                "Linux VIRTUAL_SDK");
+                "Linux VIRTUAL_SDK API 29 omits --no-audio");
+
+        cfg.mode = MacDesktop.Mode.MIRROR_SDK;
+        cfg.turnScreenOff = true;
+        cfg.forwardAudio = false;
+        checkEq(MacDesktop.buildCommand(cfg, 1080, 2400, 420, 28),
+                "scrcpy --fullscreen --turn-screen-off --shortcut-mod=rctrl --stay-awake",
+                "Linux MIRROR_SDK API 28 omits --no-audio");
 
         cfg.mode = MacDesktop.Mode.EXTERNAL_DISPLAY;
-        checkEq(MacDesktop.buildCommand(cfg, 1080, 2400, 420), "", "EXTERNAL_DISPLAY empty command");
+        checkEq(MacDesktop.buildCommand(cfg, 1080, 2400, 420, 35), "", "EXTERNAL_DISPLAY empty command");
     }
 }

@@ -1,4 +1,3 @@
-<?xml version="1.0" encoding="utf-8"?>
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
     <string name="mac_desktop_title">Desktop on a computer</string>
@@ -10,7 +9,8 @@
     <string name="mac_desktop_check_android">Android &amp; UHID input</string>
     <string name="mac_desktop_check_android_uhid">Android %1$s (API %2$d): virtual display + UHID mouse &amp; keyboard supported</string>
     <string name="mac_desktop_check_android_mirror">Android %1$s (API %2$d): Mirror + UHID or External Display recommended (Android 15+ needed for virtual-display UHID mouse)</string>
-    <string name="mac_desktop_check_android_sdk">Android %1$s (API %2$d): SDK virtual display or External Display mode</string>
+    <string name="mac_desktop_check_android_sdk">Android %1$s (API %2$d): SDK virtual display or External Display mode (Android 11+ needed for UHID &amp; audio)</string>
+    <string name="mac_desktop_check_android_mirror_sdk">Android %1$s (API %2$d): Mirror (SDK) or External Display mode (Android 10+ needed for virtual display, Android 11+ for UHID &amp; audio)</string>
     <string name="mac_desktop_check_dev">Developer options</string>
     <string name="mac_desktop_check_dev_on">Enabled</string>
     <string name="mac_desktop_check_dev_off">Off: enable in About phone (tap Build number 7 times) to use ADB and scrcpy</string>
@@ -22,7 +22,7 @@
     <string name="mac_desktop_check_display_none">None connected yet — plug in USB-C HDMI/DP or run scrcpy on your computer</string>
 
     <string name="mac_desktop_setup_heading">Computer setup (scrcpy)</string>
-    <string name="mac_desktop_setup_body">Install scrcpy (v3.3 or newer recommended) on your computer and connect your phone over USB or wireless ADB. Choose your computer OS at the top-right of the command box:</string>
+    <string name="mac_desktop_setup_body">Install scrcpy (v3.3 or newer recommended) and ADB on your computer, then connect your phone over USB or wireless ADB. Enable Desktop on a computer or tap Start before running a custom-resolution command. Choose your computer OS at the top-right of the command box:</string>
     <string name="mac_desktop_setup_install_label">Install scrcpy</string>
     <string name="mac_desktop_setup_linux_note">If your Linux distribution ships an older scrcpy (&lt; 3.3), download the latest release from GitHub.</string>
     <string name="mac_desktop_setup_releases">Open scrcpy Releases</string>
@@ -60,7 +60,9 @@
     <string name="mac_desktop_mode_mirror_uhid">Mirror + UHID</string>
     <string name="mac_desktop_mode_mirror_uhid_desc">Full UHID keyboard &amp; mouse on Android 11–14 (turns phone screen off)</string>
     <string name="mac_desktop_mode_virtual_sdk">Virtual Display (SDK)</string>
-    <string name="mac_desktop_mode_virtual_sdk_desc">Virtual computer window with SDK mouse &amp; keyboard (fallback for Android 10–14)</string>
+    <string name="mac_desktop_mode_virtual_sdk_desc">Virtual computer window with SDK mouse &amp; keyboard (Android 10–14)</string>
+    <string name="mac_desktop_mode_mirror_sdk">Mirror (SDK)</string>
+    <string name="mac_desktop_mode_mirror_sdk_desc">Compatible screen mirroring with SDK input for Android 8.0–9</string>
     <string name="mac_desktop_mode_external">External Display / DeX</string>
     <string name="mac_desktop_mode_external_desc">Direct USB-C HDMI/DP, DeX, or developer desktop display without scrcpy</string>
 
@@ -83,6 +85,7 @@
 
     <string name="mac_desktop_restart_title">Restart macOS at %1$s?</string>
     <string name="mac_desktop_restart_body">macOS is currently running at %1$s. Restart it now so the new resolution and aspect ratio take effect?</string>
+    <string name="mac_desktop_restart_body_unknown">macOS is already running from an earlier session. Restart it now so %1$s takes effect?</string>
     <string name="mac_desktop_restart_now">Restart &amp; Start</string>
     <string name="mac_desktop_open_without_restart">Open current session</string>
 </resources>

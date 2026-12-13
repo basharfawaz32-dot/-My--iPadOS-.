@@ -2,6 +2,9 @@
 
 package dev.idroid.panel;
 
+import java.util.ArrayList;
+import java.util.List;
+
 /**
  * Pure configuration, geometry resolution, and scrcpy command builder for macOS "Desktop on a
  * computer" mode. Kept free of Android framework imports so host-side unit tests run directly.
@@ -16,7 +19,7 @@ final class MacDesktop {
     private MacDesktop() { }
 
     enum HostOs {
-        MACOS("macOS", "scrcpy", "brew install scrcpy", "ralt"),
+        MACOS("macOS", "scrcpy", "brew install scrcpy && brew install --cask android-platform-tools", "ralt"),
         WINDOWS("Windows", "scrcpy.exe", "winget install Genymobile.scrcpy", "rctrl"),
         LINUX("Linux", "scrcpy", "sudo apt install scrcpy", "rctrl");
 
@@ -48,20 +51,47 @@ final class MacDesktop {
         VIRTUAL_UHID,
         MIRROR_UHID,
         VIRTUAL_SDK,
+        MIRROR_SDK,
         EXTERNAL_DISPLAY;
 
         boolean usesScrcpy() { return this != EXTERNAL_DISPLAY; }
         boolean usesVirtualDisplay() { return this == VIRTUAL_UHID || this == VIRTUAL_SDK; }
+        boolean usesMirror() { return this == MIRROR_UHID || this == MIRROR_SDK; }
+
+        static boolean supportsVirtualDisplay(int sdkInt) { return sdkInt >= 29; }
+        static boolean supportsUhid(int sdkInt) { return sdkInt >= 30; }
+        static boolean supportsAudioForward(int sdkInt) { return sdkInt >= 30; }
+
+        boolean isSupportedOn(int sdkInt) {
+            switch (this) {
+                case VIRTUAL_UHID: return sdkInt >= 35;
+                case MIRROR_UHID: return sdkInt >= 30;
+                case VIRTUAL_SDK: return sdkInt >= 29;
+                case MIRROR_SDK:
+                case EXTERNAL_DISPLAY:
+                default:
+                    return true;
+            }
+        }
+
+        static Mode[] supportedModesForApi(int sdkInt) {
+            List<Mode> out = new ArrayList<>();
+            for (Mode m : values()) if (m.isSupportedOn(sdkInt)) out.add(m);
+            return out.toArray(new Mode[0]);
+        }
 
         static Mode defaultModeForApi(int sdkInt) {
             if (sdkInt >= 35) return VIRTUAL_UHID;
             if (sdkInt >= 30) return MIRROR_UHID;
-            return VIRTUAL_SDK;
+            if (sdkInt >= 29) return VIRTUAL_SDK;
+            return MIRROR_SDK;
         }
 
         static Mode fromName(String name, int sdkInt) {
             if (name != null) {
-                for (Mode m : values()) if (m.name().equals(name)) return m;
+                for (Mode m : values()) {
+                    if (m.name().equals(name) && m.isSupportedOn(sdkInt)) return m;
+                }
             }
             return defaultModeForApi(sdkInt);
         }
@@ -107,6 +137,14 @@ final class MacDesktop {
         Preset preset = Preset.AUTO;
         int customWidth = DEFAULT_WIDTH;
         int customHeight = DEFAULT_HEIGHT;
+    }
+
+    static boolean effectiveHideOverlay(Config cfg) {
+        return cfg != null && cfg.enabled && cfg.hideOverlay;
+    }
+
+    static boolean effectiveNaturalScroll(Config cfg) {
+        return cfg != null && cfg.enabled && cfg.naturalScroll;
     }
 
     static int clampWidth(int w) {
@@ -170,8 +208,12 @@ final class MacDesktop {
         return g[0] + "\u00d7" + g[1];
     }
 
-    /** Builds the one-line scrcpy command for the selected host OS, mode, and geometry. */
     static String buildCommand(Config cfg, int displayW, int displayH, int displayDpi) {
+        return buildCommand(cfg, displayW, displayH, displayDpi, 35);
+    }
+
+    /** Builds the one-line scrcpy command for the selected host OS, mode, geometry, and API level. */
+    static String buildCommand(Config cfg, int displayW, int displayH, int displayDpi, int sdkInt) {
         if (cfg == null || cfg.mode == null || !cfg.mode.usesScrcpy()) return "";
         HostOs os = cfg.hostOs != null ? cfg.hostOs : HostOs.MACOS;
         int[] g = resolveGeometry(cfg, displayW, displayH, displayDpi);
@@ -191,10 +233,13 @@ final class MacDesktop {
             sb.append(" --start-app=").append(PACKAGE_ID);
             sb.append(" --no-vd-system-decorations");
             sb.append(" --fullscreen");
+        } else if (cfg.mode == Mode.MIRROR_SDK) {
+            sb.append(" --fullscreen");
+            if (cfg.turnScreenOff) sb.append(" --turn-screen-off");
         }
         sb.append(" --shortcut-mod=").append(os.shortcutMod());
         sb.append(" --stay-awake");
-        if (!cfg.forwardAudio) sb.append(" --no-audio");
+        if (!cfg.forwardAudio && Mode.supportsAudioForward(sdkInt)) sb.append(" --no-audio");
         return sb.toString();
     }
 }

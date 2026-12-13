@@ -219,7 +219,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         mac = device == Device.MAC;
         if (mac) {
             setPointerIcon(PointerIcon.getSystemIcon(context, PointerIcon.TYPE_NULL));
-            naturalScroll = MacDesktopPrefs.load(context).naturalScroll;
+            naturalScroll = MacDesktop.effectiveNaturalScroll(MacDesktopPrefs.load(context));
             int[] geom = Device.macPanelGeometry(context);
             defaultAspect = (float) geom[0] / geom[1];
         } else {
@@ -1306,7 +1306,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     void reloadMacPrefs() {
-        if (mac) naturalScroll = MacDesktopPrefs.load(getContext()).naturalScroll;
+        if (mac) naturalScroll = MacDesktop.effectiveNaturalScroll(MacDesktopPrefs.load(getContext()));
     }
 
     static boolean isMouseEvent(MotionEvent e) {

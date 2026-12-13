@@ -69,7 +69,7 @@ final class MacControls extends FrameLayout {
         this.linkSupplier = linkSupplier;
         this.swapAltCmd = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .getBoolean(PREF_SWAP_ALT_CMD, false);
-        this.hideOverlay = MacDesktopPrefs.load(context).hideOverlay;
+        this.hideOverlay = MacDesktop.effectiveHideOverlay(MacDesktopPrefs.load(context));
 
         inputSink = new InputSink(context);
         addView(inputSink, new LayoutParams(1, 1, Gravity.TOP | Gravity.START));
@@ -186,7 +186,7 @@ final class MacControls extends FrameLayout {
     void reloadPrefs() {
         swapAltCmd = getContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .getBoolean(PREF_SWAP_ALT_CMD, false);
-        hideOverlay = MacDesktopPrefs.load(getContext()).hideOverlay;
+        hideOverlay = MacDesktop.effectiveHideOverlay(MacDesktopPrefs.load(getContext()));
         styleChip(swapAltCmdBtn, swapAltCmd);
         updateToggleVisibility();
     }
