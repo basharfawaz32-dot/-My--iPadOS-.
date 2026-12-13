@@ -89,10 +89,15 @@ final class HapticLink implements Closeable {
                     }
                     // As it starts, iOS takes the charger it finds for one plugged in just now, and
                     // vibrates for it, up to a second after the Home Screen is there: none of that.
-                    // (The driver connects again for as long as the actuator runs.)
+                    // (The driver connects again for as long as the actuator runs.) The gate is
+                    // evaluated per connection, however, so a connection audiomxd opens before the
+                    // 3 s mark would never play: defer the third guard by waiting for the Home
+                    // Screen inside play() instead, keeping this connection.
                     if (peer.getPeerCredentials().getUid() == android.os.Process.myUid()
                             && HomeReady.isSince(app, STARTED_MS))
                         play(peer.getFileDescriptor());
+                    else if (peer.getPeerCredentials().getUid() == android.os.Process.myUid())
+                        playWhenReady(peer.getFileDescriptor());
                 } catch (ErrnoException | IOException e) {  // this connection's: the next may do
                     Log.w(TAG, "haptic link", e);
                 } finally {
@@ -105,6 +110,22 @@ final class HapticLink implements Closeable {
             try { listener.close(); } catch (IOException ignored) { }
             try { bound.close(); } catch (IOException ignored) { }
         }
+    }
+
+    /** Waits out HomeReady.isSince(STARTED_MS) while keeping the connection, so audiomxd
+     *  connections opened before Home Screen plus 3 s still deliver keyboard haptics. */
+    private void playWhenReady(FileDescriptor fd) throws ErrnoException {
+        long deadline = System.currentTimeMillis() + 30_000;
+        while (!closed && !HomeReady.isSince(app, STARTED_MS)) {
+            if (System.currentTimeMillis() > deadline) return;
+            try {
+                Thread.sleep(200);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
+        if (!closed) play(fd);
     }
 
     /** One connection's haptics, until it ends. */
