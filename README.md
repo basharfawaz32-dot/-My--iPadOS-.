@@ -117,7 +117,7 @@ docker run --rm -it \
   --security-opt seccomp=unconfined \
   -p 127.0.0.1:8080:8080 \
   -v idroid-data:/data \
-  ghcr.io/tiann/idroid:latest
+  ghcr.io/ducminh1110/idroid:latest
 ```
 
 The image contains no Apple firmware: on first start, it downloads the required iOS
@@ -140,7 +140,7 @@ docker run --rm -it \
   -p 127.0.0.1:8080:8080 \
   -v idroid-data:/data \
   -e IDROID_DEVICE=MacBookAir10,1 \
-  ghcr.io/tiann/idroid:latest
+  ghcr.io/ducminh1110/idroid:latest
 ```
 
 (With Compose: `IDROID_DEVICE=MacBookAir10,1 docker compose up --build`.) The web viewer

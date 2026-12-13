@@ -10,7 +10,7 @@
 #
 # Run (requires arm64 Linux >= 5.13 or Apple Silicon Docker VM, >= 8 GB RAM allocated to Docker, ~40 GB disk):
 #   docker run --rm -it --platform linux/arm64 --security-opt seccomp=unconfined \
-#     -p 127.0.0.1:8080:8080 -v idroid-data:/data ghcr.io/tiann/idroid:latest
+#     -p 127.0.0.1:8080:8080 -v idroid-data:/data ghcr.io/ducminh1110/idroid:latest
 # Then open http://127.0.0.1:8080 (set -p 127.0.0.1:27042:27042 for tools/panel.py).
 #
 # Run macOS 27.2.1 (experimental, MacBook Air M1; ~14 GB download, ~65 GB disk) instead of
