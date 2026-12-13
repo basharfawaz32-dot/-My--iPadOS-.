@@ -65,6 +65,9 @@ int32_t memorystatus_level();
 bool poll_children();
 // The host pids of the guest processes that run (up to cap). Returns how many.
 int host_pids(int32_t* out, int cap);
+inline constexpr int kMaxProcs = 512;
+// Snapshot the live guest PIDs for proc_listpids(PROC_ALL_PIDS).
+int guest_pids(int32_t (&out)[kMaxProcs]);
 
 // This process's credentials (XNU keeps them per process, across fork and exec).
 struct Cred {
@@ -104,6 +107,9 @@ bool sandboxed(int32_t pid);
 // The sandbox data container path of a process (empty if uncontainerized).
 void set_container(int32_t pid, const char* path);
 bool container_of_pid(int32_t pid, char* out, size_t cap);
+// A targeted sandbox container extension takes effect only when the recipient consumes it.
+void issue_container(int32_t pid, const char* path);
+void consume_container(const char* path);
 // Another process's credentials (false: no such process).
 bool cred_of_pid(int32_t pid, Cred* out);
 // What sysctl's KERN_PROC_PID reports of a process, read at once (false: no such process).

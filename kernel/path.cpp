@@ -26,6 +26,9 @@ char g_root[kMax];
 char g_shm[kMax + 32];
 size_t g_root_len;
 char g_cwd[kMax] = "/";
+// A thread's own working directory (__pthread_chdir, __pthread_fchdir), or empty: the
+// process's. Relative paths the thread names are taken from it while it has one.
+thread_local std::string t_cwd;
 
 // Appends component c (length n) to the guest path buffer p (length *len).
 bool append(char* p, size_t* len, const char* c, size_t n) {
@@ -73,31 +76,62 @@ void set_shm_parent(const char* dir) {
 }
 
 const char* shm_dir() { return g_shm; }
-const char* cwd() { return g_cwd; }
+const char* cwd() { return t_cwd.empty() ? g_cwd : t_cwd.c_str(); }
 
-int chdir(const char* guest) {
+int chdir(const char* guest, bool thread) {
   char host[kMax], resolved[kMax];
   if (int e = resolve(guest, true, host, resolved)) return e;
   struct stat st;
   if (stat(host, &st) != 0) return darwin::err(errno);
   if (!S_ISDIR(st.st_mode)) return darwin::ENOTDIR_;
-  strcpy(g_cwd, resolved);
+  if (thread) t_cwd = resolved;
+  else strcpy(g_cwd, resolved);
   return 0;
 }
 
+void thread_cwd_clear() { t_cwd.clear(); }
+
+void fork_child() {
+  // XNU's fdcopy: a child forked by a thread with a directory of its own starts there.
+  if (t_cwd.empty()) return;
+  strcpy(g_cwd, t_cwd.c_str());
+  t_cwd.clear();
+}
+
 int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out,
-            const char* base) {
+            const char* base, bool* nofollow, bool no_link_anywhere) {
   // pending: the rest of the path still to walk; out: the resolved guest prefix.
   char pending[kMax], out[kMax], link[kMax], tmp[kMax];
+  if (nofollow) *nofollow = false;
   size_t plen = strlen(guest);
   if (plen >= kMax) return darwin::ENAMETOOLONG_;
   if (plen == 0) return darwin::ENOENT_;
   memcpy(pending, guest, plen + 1);
+  // "/.nofollow/" is how the guest's own libraries ask for a path to be taken without
+  // passing through a symbolic link at all: the Files app hands the file it deletes to lstat
+  // and rename this way, and ArchiveService opens the folder it compresses this way. It is
+  // not a directory - the guest has none - and the firmware's libc passes the string to the
+  // system call as it stands, so on a device the kernel is what takes it off. Walking it as
+  // a component makes every such path ENOENT, which is just what the deletion and the
+  // compression failed with. XNU's lookup_check_for_resolve_prefix (vfs_lookup.c) reads it
+  // the same way and sets RESOLVE_NOFOLLOW_ANY, so a link anywhere on the path is ELOOP
+  // there and here; the calls that use the prefix do not follow a last component anyway
+  // (lstat, rename, unlink), and open(2) is told, so that it does not follow one either.
+  static constexpr char kNoFollow[] = "/.nofollow/";
+  bool prefixed = false;
+  // The prefix is "/.nofollow/" of itself as well, which XNU takes too (it asks for len
+  // >= sizeof "/.nofollow/" and leaves the path after it, "/", to resolve: the root).
+  if (plen >= sizeof kNoFollow - 1 && !memcmp(pending, kNoFollow, sizeof kNoFollow - 1)) {
+    memmove(pending + 1, pending + sizeof kNoFollow - 1, plen - (sizeof kNoFollow - 1) + 1);
+    pending[0] = '/';
+    prefixed = true;
+    if (nofollow) *nofollow = true;
+  }
   size_t olen;
   if (guest[0] == '/') {
     out[0] = '/'; out[1] = 0; olen = 1;
   } else {
-    const char* b = base ? base : g_cwd;
+    const char* b = base ? base : cwd();
     olen = strlen(b);
     memcpy(out, b, olen + 1);
   }
@@ -130,7 +164,11 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
     if (!to_host(out, tmp)) return darwin::ENAMETOOLONG_;
     struct stat st;
     if (lstat(tmp, &st) != 0 || !S_ISLNK(st.st_mode)) continue;
-    if (++links > 32) return darwin::ELOOP_;
+    // A lookup that may not pass through a link at all stops at the first one it meets in
+    // the middle of the path, the way XNU's namei answers FSOPT_NOFOLLOW_ANY. A path
+    // under "/.nofollow/" (that prefix taken off above) passes through none: that is
+    // XNU's own rule (vfs_lookup.c), and the one main's resolver keeps as well.
+    if (prefixed || no_link_anywhere || ++links > 32) return darwin::ELOOP_;
     ssize_t ln = readlink(tmp, link, sizeof link - 1);
     if (ln <= 0) continue;
     link[ln] = 0;
