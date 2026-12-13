@@ -117,9 +117,9 @@ func TestDNSJob(t *testing.T) {
 
 // `fwprep job` restores previously pruned jobs and extensions without a firmware install.
 // v7 predates eager chronod, v10 still disabled photoanalysisd, v11 siriactionsd and linkd,
-// and v12 intelligentroutingd and generativeexperiencesd.
+// v12 intelligentroutingd and generativeexperiencesd, and v13 kept the iPad's fairplayd.A2.
 func TestJobRepruneOldRoot(t *testing.T) {
-	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", ""} {
+	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", ""} {
 		name := strings.TrimSpace(stamp)
 		if name == "" {
 			name = "unstamped"
@@ -179,6 +179,9 @@ func repruneOldRoot(t *testing.T, stamp string) {
 			"RunAtLoad": true, "KeepAlive": true, "LaunchEvents": map[string]any{}}
 		overrides[label] = true
 	}
+	const fairplay = "com.apple.fairplayd.A2"
+	original[jobKey(fairplay)] = map[string]any{
+		"Label": fairplay, "MachServices": map[string]any{"com.apple.fairplayd.versioned": true}}
 	const poster = "/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex"
 	cache := filepath.Join(xpc, "launchd.plist")
 	if err := writePlist(cache+".orig", map[string]any{
@@ -221,6 +224,9 @@ func repruneOldRoot(t *testing.T, stamp string) {
 	if jobs[installerJobKey] == nil {
 		t.Error("installer job missing")
 	}
+	if jobs[jobKey(fairplay)] != nil {
+		t.Error("fairplayd.A2 still holds its Mach services")
+	}
 	if _, ok := doc["AppExtensions"].(map[string]any)[poster]; !ok {
 		t.Error("poster extension still pruned")
 	}
@@ -236,6 +242,9 @@ func repruneOldRoot(t *testing.T, stamp string) {
 		if _, ok := disabled[label]; ok {
 			t.Errorf("%s still in disabled.plist", label)
 		}
+	}
+	if disabled[fairplay] != true {
+		t.Error("fairplayd.A2 not in disabled.plist")
 	}
 	if disabled["com.example.kept"] != true {
 		t.Error("unrelated disabled override was lost")
