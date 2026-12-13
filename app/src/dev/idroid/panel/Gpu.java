@@ -487,14 +487,26 @@ final class Gpu {
                 File f = new File(to, e.getName().substring(from.length()));
                 if (!f.getCanonicalPath().startsWith(to.getCanonicalPath() + File.separator)) continue;
                 f.getParentFile().mkdirs();
+                // The guest sees root-owned system files. Android creates these directories
+                // as 0700 and files as 0600, so access(2) fails for mobile even on upgrades
+                // where the bundle bytes have not changed.
+                for (File dir = f.getParentFile(); ; dir = dir.getParentFile()) {
+                    if (!dir.setReadable(true, false) || !dir.setExecutable(true, false))
+                        throw new IOException("cannot make bundle directory accessible: " + dir);
+                    if (dir.equals(to)) break;
+                }
                 try (InputStream in = apk.getInputStream(e)) {
                     byte[] bytes = readAll(in);
-                    if (f.exists() && f.length() == bytes.length && java.util.Arrays.equals(bytes, readAll(f))) continue;
+                    if (f.exists() && f.length() == bytes.length && java.util.Arrays.equals(bytes, readAll(f))) {
+                        if (!f.setReadable(true, false)) throw new IOException("cannot make readable: " + f);
+                        continue;
+                    }
                     // A new file, not the old one written over: a process that has it mapped keeps its own.
                     File fresh = new File(f.getPath() + ".new");
                     try (OutputStream out = new FileOutputStream(fresh)) {
                         out.write(bytes);
                     }
+                    if (!fresh.setReadable(true, false)) throw new IOException("cannot make readable: " + fresh);
                     if (!fresh.renameTo(f)) throw new IOException("cannot put " + f + " in place");
                 }
             }
