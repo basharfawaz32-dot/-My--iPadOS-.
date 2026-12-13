@@ -53,8 +53,6 @@ final class Gpu {
     static final String TURNIP = "libvulkan_freedreno.so";
     static final String PANVK = "libvulkan_panfrost.so";
     private static final String SHIM = "libidroid_vulkan.so";
-    /** What the shim logs when it loaded the driver `--driver` names, not the system's. */
-    private static final String TURNIP_LOADED = "libidroid_vulkan: the driver ";
     /** Beside the root: the driver the last host that took a device had ("system", "turnip", "panvk"). */
     private static final String DRIVER = "gpu-driver";
 
@@ -103,7 +101,8 @@ final class Gpu {
      * tried once more under the small floor (floor.rs, `small`: ARM's Mali-G78 and Adreno 640
      * are over that one). A watch's then draws for the apps alone, the window server compositing
      * on the CPU (`--gpu-not backboardd`; the translator refuses the two-plane blends it
-     * composites with); a phone's or a pad's on Turnip draws the system itself. On a phone with
+     * composites with); a phone's or a pad's on Turnip draws the system itself (and a package
+     * whose Turnip does not load never takes the system driver there). On a phone with
      * the system driver (e.g. Mali-G78), allow the wallpaper providers and, with the Camera2
      * provider installed, the capture service while the display stays on the CPU.
      */
@@ -161,13 +160,6 @@ final class Gpu {
                 Process p = launch(cmd, dir, log, small);
                 // It listens once it has its device: a moment where there is one.
                 if (listens(p, log, from, SOCKET)) {
-                    // A phone's or a pad's reduced floor with Turnip must not accept the system
-                    // driver if --driver's shim fell back to it: the log says which loaded.
-                    if (small && device.ios() && drv == Driver.TURNIP && !says(log, from, TURNIP_LOADED)) {
-                        Log.w(TAG, "the GPU's host took the system driver in Turnip's place");
-                        end(p);
-                        continue;
-                    }
                     Log.i(TAG, "the GPU's host is up (" + drv.label
                             + (restricted ? ", for selected services"
                                     : small ? (watch ? ", for the apps alone" : ", under the small floor")
@@ -261,10 +253,6 @@ final class Gpu {
                 boolean up = listens(p, log, from, SOCKET + "-probe");
                 boolean ended = end(p);
                 if (up) {
-                    if (small && device.ios() && drv == Driver.TURNIP && !says(log, from, TURNIP_LOADED)) {
-                        Log.w(TAG, "the GPU's host took the system driver in Turnip's place");
-                        continue;
-                    }
                     remember(c, home, drv);
                     if (small && watch) return Probe.APPS;
                     if (small && device == Device.PHONE && drv == Driver.SYSTEM) return Probe.SERVICES;
@@ -284,6 +272,8 @@ final class Gpu {
      * watch's with any driver, PanVK on any device, a phone's with the system driver (for
      * selected services) or the package's Turnip (full system on Adreno 6xx), a pad's with the
      * package's Turnip (full system on Adreno 6xx), and never system or Turnip on macOS.
+     * `--driver`'s shim takes no device but the driver it names (gpu/host/vulkan_shim.c), so a
+     * Turnip or PanVK pass that listens there took that driver or drew nothing.
      */
     private static boolean smallPass(Device device, Driver drv) {
         if (device == Device.WATCH || drv == Driver.PANVK) return true;
