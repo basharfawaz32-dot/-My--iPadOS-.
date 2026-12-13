@@ -218,6 +218,16 @@ command buffer completes, so it takes about a second of every second at any fram
 (`gpu/host/frame_hint.hpp`), which keeps the CPUs of the host's threads fast while frames run
 long: compare the two on a phone whose governor holds its CPUs slow.
 
+`gpu-host --env M2V_TRACE_PASSES=16` samples one in 16 Metal command buffers. The
+`m2v-passes` line on retirement gives CPU recording, commit, scheduling and retirement
+times, GPU start and duration, then render encoders (`R`) and compute dispatches (`C`).
+Times are in nanoseconds. Each colour lists its slot, texture index, format, storage,
+Metal load and store, then initial Vulkan load and store numbers. For example
+`DontCare+DontCare>1+0~6@0` means clear and initially store, final discard mask 0x6
+(slots 1 and 2), no interruptions. The mask and interruption count apply to the whole
+render encoder. Each interval includes preceding GPU stalls. A sample fits 256 intervals
+and reports truncation. Leave the variable unset for frame-rate comparisons.
+
 `--trace-draws` is `--trace` with each render pass opened up: the fragment function of
 every pipeline the pass sets, with `*N` for the draws made with it, the scissors, the
 fragment textures and every colour attachment. A pass reads
