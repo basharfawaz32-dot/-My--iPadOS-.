@@ -181,7 +181,9 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   iOS's ring/silent switch (silent or vibrate is silent), and with no lock screen the side
   button does not lock (tapping wakes the panel if iOS turns it off). Edge swipes forward
   directly to iOS (Home, Control Center); Android briefly overlays system bars when a swipe
-  starts at an edge.
+  starts at an edge. On Android 10 and newer, an iPhone Home swipe can start just
+  above Android's bottom gesture region. Swipe up and release to go Home, or pause
+  before releasing to open the app switcher.
   Android's back is iOS's where iOS has a use for it: a back gesture from the left edge is
   iOS's own back swipe (followed as the finger moves from Android 14, which tells the app of
   the gesture; before that only the middle of the edge, kept from Android, is iOS's), and one
