@@ -15,10 +15,13 @@ app and links are structured, and where everything lives in the repository.
   processes (ports, messages, the process table, IOSurfaces, memory entries) lives in a
   single shared memory arena.
 - **Mach fileports** keep the original open file description, including its access
-  mode and offset. On hosts with `pidfd_getfd` the receiver duplicates the sender's
-  descriptor directly. Android 10/11 and kernels without that facility use a Unix
-  socket inherited across forks. A single thread in the first process holds and
-  transfers the descriptors with `SCM_RIGHTS` until the last send right is released.
+  mode and offset. Regular files stay queued as `SCM_RIGHTS` until the last send
+  right goes away. Each `fileport_makefd` peeks a new descriptor. Discarding the
+  message leaves the guest's POSIX record locks intact. The first eight queues
+  are inherited across forks. Additional queues and other descriptors such as
+  sockets use `pidfd_getfd` where available, or a Unix socket relay on older hosts.
+  When another task drops the last right, the owner's IPC watcher releases its
+  private descriptor even if the owner never uses a kqueue.
 - **One-time shared cache preparation (`fwprep cache`).** Ahead of boots, the dyld shared
   cache is rebased at slide 0 with thread-pointer reads rewritten. `arm64e` code runs with
   pointer-authentication keys switched off, so signed pointers behave as plain pointers.

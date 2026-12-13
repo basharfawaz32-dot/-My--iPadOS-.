@@ -172,6 +172,7 @@ struct Task {
   uint32_t ring[kRing];         // ports whose watcher must be told (by port id), each once
   uint32_t ring_head, ring_tail;
   bool ring_overflow;           // one did not fit: the watcher looks at every port it watches
+  bool fileports_pending;       // another task released a fileport we hold
   uint32_t owned;               // ports with owner_task == this task
   uint32_t owned_head;          // head of intrusive doubly-linked list of owned ports
   bool ever_used;               // slot has been allocated at least once
@@ -479,6 +480,14 @@ void free_name_in(int t, uint32_t name) {
 }
 void free_name(uint32_t name) { free_name_in(g_task, name); }
 
+void wake_watch(Task& t) {
+  t.events.fetch_add(1, std::memory_order_release);
+  if (t.waiters.load(std::memory_order_relaxed) > 0) {
+    if (g_wakes) g_wakes->push(&t.events);
+    else shm::futex_wake_all(&t.events);
+  }
+}
+
 void post_hook(Port& p, uint32_t id) {
   if (p.hook_task < 0) return;
   Task& t = g->tasks[p.hook_task];
@@ -495,11 +504,7 @@ void post_hook(Port& p, uint32_t id) {
       t.ring_overflow = true;
     }
   }
-  t.events.fetch_add(1, std::memory_order_release);
-  if (t.waiters.load(std::memory_order_relaxed) > 0) {
-    if (g_wakes) g_wakes->push(&t.events);
-    else shm::futex_wake_all(&t.events);
-  }
+  wake_watch(t);
 }
 
 void wake(uint32_t id, bool all = true) {
@@ -1445,7 +1450,7 @@ bool timer_look(uint32_t id, uint64_t now, uint64_t* next) {
   }
   return true;
 }
-bool g_watch_started = false;
+std::atomic<bool> g_watch_started{false};
 ReadyHook g_hook = nullptr;
 
 void* timer_main(void*) {
@@ -1486,7 +1491,8 @@ void kick_timer() {
   futex_private_wake(&g_timer_seq);
 }
 
-// Delivers this task's port notifications to kevent (in this process).
+// Delivers this task's port notifications, including remote fileport releases
+// for a process which may never use a kqueue.
 void* watch_main(void*) {
   Task& t = g->tasks[g_task];
   while (true) {
@@ -1495,8 +1501,11 @@ void* watch_main(void*) {
     std::vector<uint64_t> overflow;
     uint32_t seq = 0;
     bool sleep_now = false;
+    bool collect = false;
     {
       IpcHold h;
+      collect = t.fileports_pending;
+      t.fileports_pending = false;
       if (t.ring_overflow) {
         t.ring_overflow = false;
         for (uint32_t id = 1; id < g->port_hi; ++id) {
@@ -1519,6 +1528,7 @@ void* watch_main(void*) {
         sleep_now = true;
       }
     }
+    if (collect) fileport::collect();
     for (uint64_t c : overflow)
       if (g_hook) g_hook(c);
     for (int i = 0; i < nbatch; ++i)
@@ -1531,11 +1541,15 @@ void* watch_main(void*) {
   return nullptr;
 }
 
-void start_watch() {
-  if (g_watch_started) return;
-  g_watch_started = true;
+bool start_watch() {
+  if (g_watch_started) return true;
+  IpcHold h;
+  if (g_watch_started) return true;
   pthread_t th;
-  create_host_thread(&th, nullptr, watch_main, nullptr);
+  if (create_host_thread(&th, nullptr, watch_main, nullptr)) return false;
+  pthread_detach(th);
+  g_watch_started = true;
+  return true;
 }
 
 int new_task(int32_t pid) {
@@ -1597,6 +1611,16 @@ void init(int32_t pid) {
 }
 
 int current_task() { return g_task; }
+
+int watch_fileports() { return start_watch() ? g_task : -1; }
+
+void notify_fileport_drop(int task) {
+  IpcHold h;
+  Task& t = g->tasks[task];
+  if (!t.used || t.fileports_pending) return;
+  t.fileports_pending = true;
+  wake_watch(t);
+}
 
 int task_create_for_spawn(int32_t pid, int parent) {
   IpcHold h;

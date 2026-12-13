@@ -55,10 +55,28 @@ static void pass(int fd, int peer) {
   assert(fileport_makefd(port) < 0);
 }
 
+static void record_lock(int fd) {
+  struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+  assert(!fcntl(fd, F_SETLK, &lock));
+  fileport_t port;
+  assert(!fileport_makeport(fd, &port));
+  assert(!mach_port_deallocate(mach_task_self(), port));
+  pid_t child = fork();
+  assert(child >= 0);
+  if (!child) {
+    assert(!fcntl(fd, F_GETLK, &lock));
+    assert(lock.l_type == F_WRLCK && lock.l_pid == getppid());
+    _exit(0);
+  }
+  int status;
+  assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+}
+
 int main(void) {
   char path[] = "/tmp/idroid-fileport-XXXXXX";
   int tmp = mkstemp(path);
   assert(tmp >= 0);
+  record_lock(tmp);
   close(tmp);
   int file = open(path, O_RDONLY);
   assert(file >= 0 && !unlink(path) && lseek(file, 137, SEEK_SET) == 137);

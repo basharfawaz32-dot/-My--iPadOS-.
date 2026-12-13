@@ -19,7 +19,6 @@
 
 #include "commpage.h"
 #include "darwin.h"
-#include "fileport.h"
 #include "ipc.h"
 #include "lock.h"
 #include "log.h"
@@ -569,7 +568,6 @@ void* timer_main(void*) {
         network_at = now + 3 * sec;
       }
       if (now >= watchdog_at) {
-        fileport::collect();
         wl_watchdog();
         watchdog_at = commpage::absolute_time() + sec;
       }
