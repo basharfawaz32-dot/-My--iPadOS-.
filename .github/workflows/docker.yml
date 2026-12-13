@@ -3,13 +3,13 @@
 # Builds the firmware-free arm64 Linux Docker image (ikernel + fwprep + web panel) natively on
 # ubuntu-24.04-arm and publishes it to GHCR (ghcr.io/<owner>/idroid, i.e. a fork's own image) on
 # main and v* tags. One image runs the iPhone (iOS) or, with IDROID_DEVICE=MacBookAir10,1, macOS.
-# Pull requests build the image without pushing. Run manually (Actions -> Docker -> Run
-# workflow) from any branch to publish it as ghcr.io/<owner>/idroid:<branch>.
+# Pull requests build the image without pushing. A push to a claude/** branch, or a manual run
+# (Actions -> Docker -> Run workflow) from any branch, publishes ghcr.io/<owner>/idroid:<branch>.
 name: Docker
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'claude/**']
     tags: ['v*']
     paths:
       - 'Dockerfile'
@@ -70,7 +70,7 @@ jobs:
             latest=false
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
-            type=ref,event=branch,enable=${{ github.event_name == 'workflow_dispatch' && github.ref_name != github.event.repository.default_branch }}
+            type=ref,event=branch,enable=${{ github.event_name != 'pull_request' && github.ref_type == 'branch' && github.ref_name != github.event.repository.default_branch }}
             type=ref,event=tag
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
