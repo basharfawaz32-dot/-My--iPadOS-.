@@ -1303,6 +1303,9 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* 
   // The GPU's picture, where the host shows those: the surface's pages are not read at all.
   const uint64_t period_ns = hostlink::g_refresh_hz > 0 ? 1000000000ull / hostlink::g_refresh_hz : 0;
   const bool on_host = by_host && gpu::present_surface(surface_id, copied, since_ns, period_ns);
+  // A picture the panel link carries (one the CPU made: the host holds no texture of it) is
+  // shown only where the host's display lets go of the GPU picture it showed before.
+  if (!by_host && g_front_on_host.load()) gpu::present_surface(0);
   g_front_on_host.store(on_host);
   if (!on_host) hostlink::changed();
 }
@@ -1538,7 +1541,9 @@ void* show_swaps(void*) {
       for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
       shown.clear();
     }
-    if (uint32_t shown = g_composer.shown(swap)) present(swap.id, shown, true, &copied, swap.queued_ns);
+    // A composed picture is the CPU's, in a surface of the composer's own the GPU never drew:
+    // the host's display has no texture of it, so it goes by the panel link.
+    if (uint32_t shown = g_composer.shown(swap)) present(swap.id, shown, !composed, &copied, swap.queued_ns);
     if (swap.held) iosurface::unhold(swap.surface);
     copied = copied || composed;
     if (log_on(Log::kFrames)) frames_note(taken_ms, swap.queued_ns / 1000000);
