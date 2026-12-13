@@ -132,6 +132,11 @@ final class HapticLink implements Closeable {
                 }
                 int n = Os.read(fd, record, 0, record.length);
                 if (n <= 0) return;
+                // A record read while the guard was still closed may already postdate
+                // readiness (the poll above spanned it): start detection on it instead
+                // of discarding the first post-guard record.
+                if (detector == null && HomeReady.isSince(app, STARTED_MS))
+                    detector = new HapticDetector(RATE, haptics);
                 if (detector != null) detector.feed(record, n);
             }
         } catch (java.io.InterruptedIOException e) {
