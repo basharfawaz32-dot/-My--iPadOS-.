@@ -25,7 +25,9 @@ import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.Window;
+import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
 
@@ -83,6 +85,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      */
     private final boolean watch;
     private final boolean mac;
+    private final HomeSwipe homeSwipe;
     private static final float WATCH_FILL = 0.70f;
     static final float WATCH_CORNER = 0.2f;
     private volatile float pixelScale;  // this screen's pixels for one of the panel's
@@ -205,6 +208,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         Device device = Device.current(context);
         watch = device == Device.WATCH;
         mac = device == Device.MAC;
+        homeSwipe = device == Device.PHONE && Build.VERSION.SDK_INT >= 29 ? new HomeSwipe(context) : null;
         if (mac) {
             int[] geom = Device.macPanelGeometry(context);
             defaultAspect = (float) geom[0] / geom[1];
@@ -231,6 +235,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     @Override
     protected void onDetachedFromWindow() {
+        if (homeSwipe != null) homeSwipe.clear();
         getContext().getContentResolver().unregisterContentObserver(saverObserver);
         super.onDetachedFromWindow();
     }
@@ -440,6 +445,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     /** Every touch iOS has of this view ends, cancelled where it last was; the side button held by one, too. */
     void cancelTouches() {
+        if (homeSwipe != null) homeSwipe.clear();
         if (link == null) return;
         long now = SystemClock.uptimeMillis() * 1000000L;  // the clock of a touch's own time
         for (int f = 0; f < MAX_FINGERS; f++) {
@@ -968,6 +974,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     private void send(long nanos, int finger, int phase, float px, float py) {
+        if (homeSwipe != null) py = homeSwipe.translateY(finger, phase, py);
         float x, y;
         synchronized (lock) {
             x = (px - screen.left) / screen.width();
@@ -976,6 +983,109 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         fingerX[finger] = Math.max(0f, Math.min(1f, x));
         fingerY[finger] = Math.max(0f, Math.min(1f, y));
         link.touch(nanos, finger, phase, fingerX[finger], fingerY[finger]);
+    }
+
+    /**
+     * Android owns the bottom mandatory gesture inset. Start iOS's Home gesture in a narrow
+     * band just above it. Once a swipe is recognized, preserve its movement and timing relative
+     * to the guest's bottom edge so SpringBoard handles the release or pause itself.
+     */
+    @android.annotation.TargetApi(29)
+    private final class HomeSwipe {
+        private static final float BAND_DP = 22f, HALF_WIDTH_DP = 72f, GAP_DP = 2f;
+        private final int slop;
+        private final Runnable timeout = () -> sendDown(false);
+        private MotionEvent down;
+        private int finger = -1;
+        private float yOffset;
+
+        HomeSwipe(Context context) {
+            slop = ViewConfiguration.get(context).getScaledTouchSlop();
+        }
+
+        private boolean startsInBand(MotionEvent e) {
+            WindowInsets insets = getRootWindowInsets();
+            if (insets == null) return false;
+            int bottom = Build.VERSION.SDK_INT >= 30
+                    ? insets.getInsets(WindowInsets.Type.mandatorySystemGestures()).bottom
+                    : insets.getMandatorySystemGestureInsets().bottom;
+            if (bottom <= 0) return false;
+            float density = getResources().getDisplayMetrics().density;
+            int[] position = new int[2];
+            getLocationInWindow(position);
+            float androidEdge = getRootView().getHeight() - position[1] - bottom;
+            float bandBottom = androidEdge - GAP_DP * density;
+            synchronized (lock) {
+                float halfWidth = Math.min(screen.width() / 4f, HALF_WIDTH_DP * density);
+                return !screen.isEmpty() && screen.bottom > androidEdge
+                        && e.getY() <= bandBottom
+                        && e.getY() >= Math.max(screen.top, bandBottom - BAND_DP * density)
+                        && Math.abs(e.getX() - screen.centerX()) <= halfWidth;
+            }
+        }
+
+        boolean filter(MotionEvent e) {
+            int action = e.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) {
+                clear();
+                if (failed || !showsIos() || !startsInBand(e)) return false;
+                down = MotionEvent.obtainNoHistory(e);
+                postDelayed(timeout, ViewConfiguration.getTapTimeout());
+                return true;
+            }
+            if (down == null) return false;
+            if (action == MotionEvent.ACTION_CANCEL) {
+                clear();
+                return true;
+            }
+            if (action == MotionEvent.ACTION_MOVE) {
+                for (int h = 0; h <= e.getHistorySize(); ++h) {
+                    boolean last = h == e.getHistorySize();
+                    float dx = (last ? e.getX() : e.getHistoricalX(0, h)) - down.getX();
+                    float dy = (last ? e.getY() : e.getHistoricalY(0, h)) - down.getY();
+                    if (Math.max(Math.abs(dx), Math.abs(dy)) <= slop) continue;
+                    sendDown(-dy > Math.abs(dx));
+                    return false;
+                }
+                return true;
+            }
+            // A tap or a second finger gets the original down before the new event.
+            sendDown(false);
+            return false;
+        }
+
+        private void sendDown(boolean fromGuestEdge) {
+            if (down == null) return;
+            if (!failed && showsIos()) {
+                int f = fingerOf(down.getPointerId(0), true);
+                if (f >= 0) {
+                    float y = down.getY();
+                    if (fromGuestEdge) {
+                        finger = f;
+                        synchronized (lock) { yOffset = screen.bottom - y; }
+                    }
+                    send(timeOf(down), f, PanelLink.DOWN, down.getX(), fromGuestEdge ? y : atRim(y));
+                }
+            }
+            disposeDown();
+        }
+
+        float translateY(int f, int phase, float y) {
+            if (f != finger) return y;
+            if (phase == PanelLink.UP || phase == PanelLink.CANCEL) finger = -1;
+            return y + yOffset;
+        }
+
+        void clear() {
+            finger = -1;
+            disposeDown();
+        }
+
+        private void disposeDown() {
+            removeCallbacks(timeout);
+            if (down != null) down.recycle();
+            down = null;
+        }
     }
 
     // ---- Android's back ----
@@ -1154,6 +1264,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             return true;
         }
         if (zoomButton != null && zoomTouch(e)) return true;
+        if (homeSwipe != null && homeSwipe.filter(e)) return true;
         switch (action) {
             case MotionEvent.ACTION_DOWN:
             case MotionEvent.ACTION_POINTER_DOWN: {
