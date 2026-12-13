@@ -377,3 +377,56 @@ func TestJobMigratesStagedSystemApps(t *testing.T) {
 		t.Fatalf("stale watchOS LaunchServices cache was not cleared: %v", err)
 	}
 }
+
+func TestStageSystemAppsRecovery(t *testing.T) {
+	// 1. Interrupted migration: metadata plist exists in a bundle container without the .app
+	// yet. Re-running stageSystemApps must move the app into that container instead of deleting it.
+	root := t.TempDir()
+	bundles := filepath.Join(root, "private/var/containers/Bundle/Application")
+	partialDir := filepath.Join(bundles, "11111111-2222-4333-8444-555555555555")
+	if err := os.MkdirAll(partialDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(filepath.Join(partialDir, mcmMetadataFile), map[string]any{
+		"MCMMetadataIdentifier": "com.apple.Home",
+		"MCMMetadataUUID":       filepath.Base(partialDir),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	writeTestApp(t, filepath.Join(root, "Applications/Home.app"), "com.apple.Home", "1")
+	if err := os.MkdirAll(filepath.Join(root, "System/Library/AppPlaceholders/Home.app"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := stageSystemApps(root); err != nil {
+		t.Fatalf("stageSystemApps recovery: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(partialDir, "Home.app/Info.plist")); err != nil {
+		t.Fatalf("app lost during interrupted-migration recovery: %v", err)
+	}
+
+	// 2. Partial migration failure: if one app migrates and a later one fails, stale
+	// LaunchServices caches must still be cleared so lsd does not keep stale /Applications paths.
+	root2 := t.TempDir()
+	writeTestApp(t, filepath.Join(root2, "Applications/AApp.app"), "com.apple.AApp", "1")
+	if err := os.MkdirAll(filepath.Join(root2, "Applications/BApp.app"), 0o755); err != nil {
+		t.Fatal(err) // intentionally missing Info.plist to trigger error after AApp migrates
+	}
+	for _, n := range []string{"AApp.app", "BApp.app"} {
+		if err := os.MkdirAll(filepath.Join(root2, "System/Library/AppPlaceholders", n), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lsCache := filepath.Join(root2, "private/var/mobile/Containers/Data/InternalDaemon/UUID/Library/Caches/com.apple.LaunchServices-1-v2.csstore")
+	if err := os.MkdirAll(filepath.Dir(lsCache), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(lsCache, []byte("stale"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := stageSystemApps(root2); err == nil {
+		t.Fatalf("expected error for malformed BApp.app, got nil")
+	}
+	if _, err := os.Stat(lsCache); !os.IsNotExist(err) {
+		t.Fatalf("stale LaunchServices cache must be cleared after partial migration")
+	}
+}

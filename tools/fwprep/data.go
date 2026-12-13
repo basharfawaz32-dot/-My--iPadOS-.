@@ -202,6 +202,19 @@ func existingBundleContainers(bundlesDir string) map[string]string {
 	return existing
 }
 
+func hasAppBundle(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".app") && e.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
 func stageIntoBundleContainer(src, bundlesDir string, existing map[string]string, replace bool) error {
 	bundleID, err := appBundleID(src)
 	if err != nil {
@@ -209,7 +222,7 @@ func stageIntoBundleContainer(src, bundlesDir string, existing map[string]string
 	}
 	name := filepath.Base(src)
 	if dir, ok := existing[bundleID]; ok {
-		if !replace {
+		if !replace && hasAppBundle(dir) {
 			return os.RemoveAll(src)
 		}
 		if err := moveReplace(src, filepath.Join(dir, name)); err != nil {
@@ -332,6 +345,11 @@ func stageSystemApps(root string) error {
 	}
 
 	migratedFromApps := false
+	defer func() {
+		if migratedFromApps {
+			clearLaunchServicesCaches(root)
+		}
+	}()
 	if entries, err := os.ReadDir(placeholders); err == nil {
 		for _, e := range entries {
 			name := e.Name()
@@ -349,9 +367,6 @@ func stageSystemApps(root string) error {
 		}
 	} else if !os.IsNotExist(err) {
 		return err
-	}
-	if migratedFromApps {
-		clearLaunchServicesCaches(root)
 	}
 	return nil
 }
