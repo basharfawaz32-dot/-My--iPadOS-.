@@ -30,6 +30,7 @@ public final class MainActivity extends Activity {
 
     private PanelLink link;
     private AudioLink sound;
+    private int panelAudioPort;  // set only after this activity's panel starts
     private CameraLink camera;
     private HapticLink haptics;         // iOS's haptics, for this device's motor
     private VolumeLink volume;          // iOS's volume, for the phone's media volume
@@ -60,8 +61,10 @@ public final class MainActivity extends Activity {
 
     private int session, shown = -1;
     private boolean started, configured, ringerRegistered;
-    private final SharedPreferences.OnSharedPreferenceChangeListener powerChanged = (prefs, key) -> {
-        if (GuestPower.key(this).equals(key) && started) showPowerState();
+    private final SharedPreferences.OnSharedPreferenceChangeListener panelSettingChanged = (prefs, key) -> {
+        if (!started) return;
+        if (GuestPower.key(this).equals(key)) showPowerState();
+        else if (PanelSettings.SOUND.equals(key)) syncGuestAudio();
     };
 
     /** macOS desktop overlay around the panel: floating IME keyboard + Mac modifier bar. */
@@ -141,20 +144,18 @@ public final class MainActivity extends Activity {
 
     private boolean pendingQuickActions;
 
-    /** A completed back not forwarded as a gesture takes iOS Back or Home, or leaves an empty panel. */
+    /** Back from the right edge or the system button goes Home, unless the guest has no Home swipe. */
     private void backWithoutGesture() {
         if (macControls != null && macControls.isKeyboardOpen()) {
             macControls.setKeyboardOpen(false);
             return;
         }
-        boolean home = backGoesHome();
         // A watch has no bottom-edge Home gesture; its Digital Crown is on the case.
-        if (mac || panel == null || !panel.showsIos() || (home && watch)) {
+        if (mac || watch || panel == null || !panel.showsIos()) {
             moveTaskToBack(true);
             return;
         }
-        if (home) panel.home(false);
-        else panel.back();
+        panel.home(false);
     }
 
     /**
@@ -185,7 +186,7 @@ public final class MainActivity extends Activity {
         return id != 0 && getResources().getInteger(id) != 2;
     }
 
-    /** The panel options: Android's back goes to iOS's Home Screen instead of its back. */
+    /** Also route a Back from the left edge to iOS Home when explicitly requested. */
     private boolean backGoesHome() {
         return PanelSettings.prefs(this).getBoolean(PanelSettings.BACK_HOME, false);
     }
@@ -272,6 +273,7 @@ public final class MainActivity extends Activity {
         switch (e.getKeyCode()) {
             case KeyEvent.KEYCODE_VOLUME_UP:
             case KeyEvent.KEYCODE_VOLUME_DOWN:
+                if (link == null) return super.dispatchKeyEvent(e);
                 if (watch) { usage = 0; break; }  // the Digital Crown, below
                 if (e.getRepeatCount() == 0 && (e.getAction() == KeyEvent.ACTION_DOWN || e.getAction() == KeyEvent.ACTION_UP))
                     volumeKey(e.getKeyCode() == KeyEvent.KEYCODE_VOLUME_UP, e.getAction() == KeyEvent.ACTION_DOWN);
@@ -557,7 +559,7 @@ public final class MainActivity extends Activity {
         super.onStart();
         if (!configured) return;
         started = true;
-        PanelSettings.prefs(this).registerOnSharedPreferenceChangeListener(powerChanged);
+        PanelSettings.prefs(this).registerOnSharedPreferenceChangeListener(panelSettingChanged);
         showPowerState();
     }
 
@@ -576,10 +578,18 @@ public final class MainActivity extends Activity {
                     homeReady = new HomeReady(this, panel);
                     FrameLayout root = new FrameLayout(this);
                     boolean pad = Device.current(this) == Device.PAD;
-                    root.addView(pad ? panel.withZoomButton() : panel);
+                    if (!pad && Build.VERSION.SDK_INT >= 30) {
+                        // The popup uses the outer frame's bounds and raw insets; only the
+                        // separate panel container is padded for a persistent navigation bar.
+                        FrameLayout content = new FrameLayout(this);
+                        content.addView(panel);
+                        root.addView(aboveNavigationBar(content));
+                    } else {
+                        root.addView(pad ? panel.withZoomButton() : panel);
+                    }
                     new QuickButton(root, this::showMenu);
                     if (!pad && hasPip(this)) panel.onLayout(this::updatePip);
-                    setContentView(!pad && Build.VERSION.SDK_INT >= 30 ? aboveNavigationBar(root) : root);
+                    setContentView(root);
                 }
             } else {
                 panel = null;
@@ -620,8 +630,6 @@ public final class MainActivity extends Activity {
         // PanelLink's connect handshake never sends its default (ring=true) ahead
         // of the actual Android ringer mode (#1103).
         startLink.ringer(audio.getRingerMode() == android.media.AudioManager.RINGER_MODE_NORMAL);
-        final AudioLink startSound = new AudioLink();
-        sound = startSound;
         BootStats previous = Kernel.stats;
         GuestPower.boot(app, (result, first) -> {
             if (session != current || !started || shown != GuestPower.ON) return;
@@ -630,7 +638,8 @@ public final class MainActivity extends Activity {
             int port = Kernel.panelPort;
             if (result != Kernel.State.FAILED && port > 0) {
                 startLink.start(port);
-                if (PanelSettings.prefs(this).getBoolean(PanelSettings.SOUND, true)) startSound.start(port + 1);
+                panelAudioPort = port + 1;
+                syncGuestAudio();
             }
             if (homeReady != null) homeReady.start();  // after the boot: a new one has removed what the last said
             if (result == Kernel.State.FAILED)
@@ -762,7 +771,8 @@ public final class MainActivity extends Activity {
             volume.stop();
             volume = null;
         }
-        if (sound != null) { sound.stop(); sound = null; }
+        panelAudioPort = 0;
+        syncGuestAudio();
         if (link != null) {
             link.stop();
             link = null;
@@ -774,7 +784,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onStop() {
         started = false;
-        PanelSettings.prefs(this).unregisterOnSharedPreferenceChangeListener(powerChanged);
+        PanelSettings.prefs(this).unregisterOnSharedPreferenceChangeListener(panelSettingChanged);
         disconnectPanel();
         super.onStop();
     }
@@ -783,5 +793,18 @@ public final class MainActivity extends Activity {
     protected void onDestroy() {
         if (Kernel.onEnd == end) Kernel.onEnd = null;
         super.onDestroy();
+    }
+
+    /** PiP keeps the panel started, so changing the preference must also update its audio. */
+    private void syncGuestAudio() {
+        boolean play = started && panelAudioPort > 0
+                && PanelSettings.prefs(this).getBoolean(PanelSettings.SOUND, true);
+        if (play && sound == null) {
+            sound = new AudioLink();
+            sound.start(panelAudioPort);
+        } else if (!play && sound != null) {
+            sound.stop();
+            sound = null;
+        }
     }
 }

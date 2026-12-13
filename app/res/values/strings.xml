@@ -228,7 +228,7 @@
     <string name="render_system">System GPU</string>
     <string name="render_turnip">Bundled Turnip</string>
     <string name="render_cpu">CPU</string>
-    <string name="render_unset">Not yet selected</string>
+    <string name="render_auto">Automatic</string>
     <string name="render_next">Next boot: %1$s</string>
     <string name="render_current">Current: %1$s</string>
     <string name="render_unknown">Not running or unknown</string>
@@ -239,7 +239,7 @@
     <string name="panel_options">Panel controls</string>
     <string name="panel_sound">Play iOS audio</string>
     <string name="panel_keep_on">Keep the screen on</string>
-    <string name="panel_back_home">Android Back goes to the iOS Home Screen</string>
+    <string name="panel_back_home">Also send left-edge Android Back to the iOS Home Screen</string>
     <string name="panel_show_button">Show floating navigation button</string>
 
     <string name="diag_title">Boot and display diagnostics</string>

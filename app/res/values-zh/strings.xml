@@ -225,7 +225,7 @@
     <string name="render_system">系统 GPU</string>
     <string name="render_turnip">内置 Turnip</string>
     <string name="render_cpu">CPU</string>
-    <string name="render_unset">尚未选择</string>
+    <string name="render_auto">自动</string>
     <string name="render_next">下次启动：%1$s</string>
     <string name="render_current">当前使用：%1$s</string>
     <string name="render_unknown">未运行或未知</string>
@@ -236,7 +236,7 @@
     <string name="panel_options">面板选项</string>
     <string name="panel_sound">播放 iOS 声音</string>
     <string name="panel_keep_on">保持屏幕常亮</string>
-    <string name="panel_back_home">Android 返回键直接回到 iOS 主屏幕</string>
+    <string name="panel_back_home">Android 左边缘返回手势也回到 iOS 主屏幕</string>
     <string name="panel_show_button">显示悬浮导航按钮</string>
 
     <string name="diag_title">启动与显示诊断</string>

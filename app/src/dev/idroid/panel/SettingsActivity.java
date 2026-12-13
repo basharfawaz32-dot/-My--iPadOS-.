@@ -327,7 +327,7 @@ public final class SettingsActivity extends Activity {
             case SYSTEM: return R.string.render_system;
             case TURNIP: return R.string.render_turnip;
             case CPU: return R.string.render_cpu;
-            default: return R.string.render_unset;
+            default: return R.string.render_auto;
         }
     }
 
@@ -346,7 +346,7 @@ public final class SettingsActivity extends Activity {
             return;
         }
         RenderMode selected = PanelSettings.renderMode(this, home);
-        RenderMode[] modes = {RenderMode.SYSTEM, RenderMode.TURNIP, RenderMode.CPU};
+        RenderMode[] modes = {RenderMode.AUTO, RenderMode.SYSTEM, RenderMode.TURNIP, RenderMode.CPU};
         String[] names = new String[modes.length];
         int checked = -1;
         for (int i = 0; i < modes.length; i++) {
