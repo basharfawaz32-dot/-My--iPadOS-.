@@ -15,7 +15,6 @@
 
 #include "battery.h"
 #include "darwin.h"
-#include "darwin.h"
 #include "cpu_topo.h"
 #include "fileport.h"
 #include "gpu.h"
