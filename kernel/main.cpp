@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
 
 #include "battery.h"
 #include "darwin.h"
@@ -29,6 +30,7 @@
 #include "threads.h"
 #include "ipc.h"
 #include "iokit.h"
+#include "settings.h"
 #include "shm.h"
 #include "proc.h"
 #include "iokit.h"
@@ -49,8 +51,44 @@ void usage() {
           "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
           "[--phone-display WxH@SCALE] [--panel-port N] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
           "[--scratch DIR] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
-          "/guest/program [args...]\n");
+          "/guest/program [args...]\n"
+          "       ikernel --root DIR --settings PROGRAM\n");
   exit(2);
+}
+
+// The options chosen in iOS's Settings (settings.h), in front of the given ones, so that the
+// given ones win. Only where iOS itself is started. With `--settings PROGRAM` they are another
+// program's: printed, one a line, for whoever starts it before iOS.
+void add_settings(int* argc, char*** argv) {
+  const settings::CommandLine given = settings::command_line(*argc, *argv);
+  if (given.settings) {
+    if (!given.root) usage();
+    if (settings::load(given.root))
+      for (const std::string& o : settings::options(given.settings)) puts(o.c_str());
+    exit(0);
+  }
+  const bool ios = given.program < *argc && !strcmp((*argv)[given.program], "/sbin/launchd");
+  if (!given.root || !ios || !settings::load(given.root)) return;
+  settings::begin();
+  static std::vector<std::string> chosen;
+  static std::vector<char*> all;
+  chosen = settings::options_before(given);
+  all.push_back((*argv)[0]);
+  for (std::string& o : chosen) all.push_back(o.data());
+  all.insert(all.end(), *argv + 1, *argv + *argc);
+  *argc = static_cast<int>(all.size());
+  all.push_back(nullptr);
+  *argv = all.data();
+}
+
+// The process that shows the Home Screen, or 0.
+int home_screen() {
+  static int32_t pids[proc::kMaxProcs];
+  const int n = proc::guest_pids(pids);
+  proc::Info info;
+  for (int i = 0; i < n; ++i)
+    if (proc::info_of_pid(pids[i], &info) && !info.exited && !strcmp(info.comm, "SpringBoard")) return pids[i];
+  return 0;
 }
 
 uint32_t parse_log(const char* s) {
@@ -85,6 +123,7 @@ int main(int argc, char** argv) {
     sa.sa_flags = SA_SIGINFO;
     sigaction(SIGSYS, &sa, nullptr);
   }
+  add_settings(&argc, &argv);
   const char* root = nullptr;
   const char* display = nullptr;
   const char* gpu_record = nullptr;
@@ -99,8 +138,9 @@ int main(int argc, char** argv) {
   envs[nenv++] = "PATH=/usr/bin:/bin:/usr/sbin:/sbin";
   envs[nenv++] = "HOME=/var/root";
   envs[nenv++] = "TMPDIR=/tmp/";
+  const int first = settings::command_line(argc, argv).program;
   int i = 1;
-  for (; i < argc && argv[i][0] == '-'; ++i) {
+  for (; i < first; ++i) {
     if (!strcmp(argv[i], "--root") && i + 1 < argc) root = argv[++i];
     else if (!strcmp(argv[i], "--log") && i + 1 < argc) g_log_mask |= parse_log(argv[++i]);
     else if (!strcmp(argv[i], "-e") && i + 1 < argc && nenv < 62) envs[nenv++] = argv[++i];
@@ -233,8 +273,11 @@ int main(int argc, char** argv) {
   memobj::init();
   iosurface::init();
   iokit::init_input();
+  if (!strcmp(program, "/sbin/launchd")) settings::follow({home_screen, [] { proc::end_system(false); }});
   // A GPU device recorded on a host: the accelerator Metal finds answers for it.
   if (gpu_host ? !gpu::use_host(gpu_host) : gpu_record && !gpu::use_record(gpu_record)) exit(2);
+  // The window server draws the screen; it may be among the programs kept from the GPU.
+  if (gpu_host && !gpu::kept_from("backboardd")) settings::drawn_by_gpu();
   // A boot: CoreVideo's rows at the alignment IOSurface's are, before cfprefsd starts.
   if (first_pid == 1) gpu::write_corevideo_alignment();
   vm::reserve_all();

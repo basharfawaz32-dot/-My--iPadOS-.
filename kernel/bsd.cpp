@@ -48,6 +48,7 @@
 #include "isa_compat.h"
 #include "kevent.h"
 #include "proc.h"
+#include "settings.h"
 #include "trap.h"
 #include "vm.h"
 #include "gen/trap_names.inc"
@@ -257,6 +258,7 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   bool raw;
   uint32_t rdev;
   char image[path::kMax];
+  if ((lflags & O_ACCMODE) == O_RDONLY) settings::opening(host_path);
   if (disk_node(host_path, &raw, &rdev, image)) {
     int fd = open(image, (lflags & O_ACCMODE) | O_CLOEXEC);
     ILOG(kPath, "open %s (disk image %s) -> %d", host_path, image, fd);

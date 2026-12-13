@@ -24,6 +24,7 @@ R=build/registry/System/Library/Caches/idroid
 for f in registry.bin registry.version DeviceTree; do adb push -q "$R/$f" "$D/root/System/Library/Caches/idroid/$f" >/dev/null; done
 scripts/install-dns.sh
 scripts/prepare-data.sh >/dev/null
+adb shell "$DEV/fwprep settings -root $D/root"
 scripts/install-audio.sh
 scripts/install-installer.sh
 adb forward tcp:27042 tcp:27042 >/dev/null
