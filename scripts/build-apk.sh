@@ -143,7 +143,7 @@ else
 fi
 # GuestFiles installs the bundled daemons in /usr/libexec and registers their jobs.
 mkdir -p "$O/assets/daemons"
-for daemon in build/guest-installer/idroid-installd build/guest-dns/idroid-dns; do
+for daemon in build/guest-installer/idroid-installd build/guest-installer/idroid-pkgclient build/guest-dns/idroid-dns; do
   if [ -f "$daemon" ]; then
     cp "$daemon" "$O/assets/daemons/"
   else
@@ -162,6 +162,15 @@ if [ -d build/guest-installer/clip ]; then
   mkdir -p "$O/assets/clip"
   cp -R build/guest-installer/clip/Payload "$O/assets/clip/"
   (cd "$O" && zip -q -r base.apk assets/clip)
+fi
+# Rootless Procursus bootstrap (dpkg, apt, CLI tools) and Sileo (scripts/build-sileo.sh).
+if [ -f build/guest-sileo/jb.tar.gz ]; then
+  mkdir -p "$O/assets/sileo"
+  cp build/guest-sileo/jb.tar.gz "$O/assets/sileo/jb.tar.gz"
+  # Store already-compressed tar.gz without re-deflating.
+  (cd "$O" && zip -q -0 base.apk assets/sileo/jb.tar.gz)
+else
+  echo "build-apk.sh: no build/guest-sileo/jb.tar.gz: Sileo and dpkg bootstrap unavailable"
 fi
 # The app's own license, for the settings' license page.
 mkdir -p "$O/assets" && cp LICENSE "$O/assets/LICENSE"
