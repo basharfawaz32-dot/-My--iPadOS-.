@@ -29,6 +29,7 @@
 
 #include "bsd_lock.h"
 #include "bsd_fd.h"
+#include "aio.h"
 #include "commpage.h"
 #include "fileport.h"
 #include "hostlink.h"
@@ -1312,11 +1313,18 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       return transfer(a[0], true, host(r));
     }
     case B_pread: case B_pread_nocancel: {
-      ssize_t r = pread(static_cast<int>(a[0]), gp<void>(a[1]), a[2], static_cast<off_t>(a[3]));
-      if (r < 0 && errno == EFAULT && memobj::prepare_write(a[1], a[2]))
-        r = pread(static_cast<int>(a[0]), gp<void>(a[1]), a[2], static_cast<off_t>(a[3]));
-      return transfer(a[0], false, host(r));
+      return transfer(a[0], false, host(aio::pread_guest(static_cast<int>(a[0]), a[1], a[2], a[3])));
     }
+    case B_aio_read: return aio::submit(a[0], 1);
+    case B_aio_write: return aio::submit(a[0], 2);
+    case B_aio_fsync:
+      if (a[0] != 0x80) return Sys::fail(d::EINVAL_);  // Darwin O_SYNC
+      return aio::submit(a[1], 3);
+    case B_aio_error: return aio::error(a[0]);
+    case B_aio_return: return aio::result(a[0]);
+    case B_aio_cancel: return aio::cancel(static_cast<int>(a[0]), a[1]);
+    case B_aio_suspend: case B_aio_suspend_nocancel:
+      return aio::suspend(a[0], static_cast<int>(a[1]), a[2]);
     case B_pwrite: case B_pwrite_nocancel:
       return transfer(a[0], true, host(pwrite(static_cast<int>(a[0]), gp<void>(a[1]), a[2], static_cast<off_t>(a[3]))));
     case B_preadv: case B_preadv_nocancel:
@@ -1381,6 +1389,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_close: case B_close_nocancel: {
       int fd = static_cast<int>(a[0]);
       if (fd == kLogFd || fileport::is_endpoint(fd) || proc::is_image_fd(fd)) return Sys::fail(d::EBADF_);
+      aio::Closing closing(fd);
       if (fd >= 0) {
         if (int err = kevent::fd_closed(fd)) return Sys::fail(err);
         net_fd_closed(fd);
@@ -1428,7 +1437,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_dup2: {
       int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), lo = -1;
       if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to)) return Sys::fail(d::EBADF_);
-      if (from != to && to >= 0 && fcntl(from, F_GETFD) >= 0) {
+      aio::Closing closing(from != to && to >= 0 && fcntl(from, F_GETFD) >= 0 ? to : -1);
+      if (closing.fd >= 0) {
         if (int err = kevent::fd_closed(to)) return Sys::fail(err);
         net_fd_closed(to);
         lo = net_lo_closing(to);
@@ -1442,7 +1452,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (flags & ~(d::O_CLOEXEC_ | d::O_CLOFORK_)) return Sys::fail(d::EINVAL_);
       if (from == to) return Sys::fail(d::EINVAL_);
       if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to)) return Sys::fail(d::EBADF_);
-      if (to >= 0 && fcntl(from, F_GETFD) >= 0) {
+      aio::Closing closing(to >= 0 && fcntl(from, F_GETFD) >= 0 ? to : -1);
+      if (closing.fd >= 0) {
         if (int err = kevent::fd_closed(to)) return Sys::fail(err);
         net_fd_closed(to);
         lo = net_lo_closing(to);
@@ -2063,6 +2074,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       threads::g_reg.thread_start = a[0];
       threads::g_reg.wqthread = a[1];
       threads::g_reg.pthread_size = a[2];
+      threads::g_reg.dispatch_queue_offset = a[5];
       if (a[3] && a[4] >= 56) {
         uint8_t* data = gp<uint8_t>(a[3]);
         memcpy(&threads::g_reg.tsd_offset, data + 24, 4);
