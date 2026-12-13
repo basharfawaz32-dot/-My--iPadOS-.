@@ -96,6 +96,7 @@
 
 #include "display_out.hpp"
 #include "frame_hint.hpp"
+#include "refusal_cache.hpp"
 
 // SIGUSR2: every thread's frames (module + offset), for a call that never comes back from the
 // library or the driver. Each thread writes its own, one at a time.
@@ -292,10 +293,14 @@ struct GpuPerf {
   bool has_p_cores = false;
   int p_cpus = 0;
   cpu_set_t p_mask{};
+  bool has_e_cores = false;
+  int e_cpus = 0;
+  cpu_set_t e_mask{};  // permitted CPUs outside p_mask; empty when none exist
   std::mutex lock;  // one look at /proc at a time
   // Under lock: each thread already given render priority, by the name it had: a thread whose
   // TID the kernel gives to another is not mistaken for the one that had it.
   std::unordered_map<int32_t, std::string> boosted_;
+  std::unordered_map<int32_t, std::string> lowered_;  // background threads given the low placement
   std::chrono::steady_clock::time_point placed_at_{};  // under lock: the last full scan
 
   void init() {
@@ -361,21 +366,69 @@ struct GpuPerf {
       }
       has_p_cores = (p_cpus >= 4);
     }
+    // The efficiency mask: every CPU this process may use, minus the performance
+    // cores. It is derived from sched_getaffinity, not from the policies above, so
+    // an Android-restricted CPU set is honoured for the background placement. The
+    // performance mask itself stays the policies' mask (the kernel intersects it
+    // with the cpuset), and whether performance cores exist is judged on that mask
+    // alone: the calling thread's current affinity can be a transient subset (the
+    // host's main thread starts on 0-6 here), which must not shrink p_mask below
+    // the four-core threshold and disable pinning altogether.
+    e_mask = {};
+    CPU_ZERO(&e_mask);
+    if (has_p_cores) {
+      cpu_set_t allowed{};
+      CPU_ZERO(&allowed);
+      if (sched_getaffinity(0, sizeof allowed, &allowed) == 0) {
+        for (int c = 0; c < CPU_SETSIZE; ++c)
+          if (CPU_ISSET(c, &allowed) && !CPU_ISSET(c, &p_mask)) CPU_SET(c, &e_mask);
+      } else {
+        // No permitted set: fall back to the policy masks alone.
+        for (int i = 0; i < npol; ++i)
+          for (int c = 0; c < CPU_SETSIZE; ++c)
+            if (CPU_ISSET(c, &pols[i].mask) && !CPU_ISSET(c, &p_mask)) CPU_SET(c, &e_mask);
+      }
+      e_cpus = CPU_COUNT(&e_mask);
+      has_e_cores = e_cpus > 0;
+    }
   }
 
   // Whether the thread took the whole placement: a process Android has restricted to another
   // CPU set can refuse the affinity, and a refusal is retried by the next scan.
-  bool boost_tid(int32_t tid, int nice_val, bool pin_p) {
+  // pin_p: pin to the performance cores. pin_e: pin off them, onto the efficiency cores
+  // (only when the mask is nonempty; otherwise nice alone applies).
+  bool boost_tid(int32_t tid, int nice_val, bool pin_p, bool pin_e = false) {
     bool placed = setpriority(PRIO_PROCESS, static_cast<id_t>(tid), nice_val) == 0;
     if (pin_p && has_p_cores)
       placed = sched_setaffinity(tid, sizeof p_mask, &p_mask) == 0 && placed;
+    else if (pin_e && has_e_cores)
+      placed = sched_setaffinity(tid, sizeof e_mask, &e_mask) == 0 && placed;
     return placed;
   }
 
   // Each thread of this process whose work is a frame's: its window draw, its submissions and
-  // their completions, its service thread and its display relay. Never "reims-vgpu.grap": Linux
-  // truncates a thread's comm to 15 bytes, so the background shader compile pool
-  // ("reims-vgpu.graphics-compile-0..3") shares that prefix and is no part of a frame.
+  // their completions, its service thread and its display relay, at render priority on the
+  // performance cores. And the reverse for the library's background work: the shader-compile
+  // pool and its other helpers get a low priority and stay off the performance cores, so a
+  // burst of pipeline translations cannot take those cores and the nice-0 threads from the
+  // threads that carry a frame. Measured on a POCO F4 GT (SM8450) under scroll: the ADPF hint
+  // session is refused there, so nothing but this placement keeps each frame's stages out of
+  // the governor's slow state; m2v-complete alone took ~45% of a core while dozens of
+  // nice-0 compile workers ran anywhere, and frames arrived in bursts (0 dropped by the
+  // host, but presented in clumps), which reads as stutter in the iOS side panel and in
+  // scrolling. Never "reims-vgpu.grap" at render priority: Linux truncates a thread's comm
+  // to 15 bytes, so the background shader compile pool ("reims-vgpu.graphics-compile-0..3")
+  // shares that prefix and is no part of a frame; it is lowered instead.
+  // Measured on the same phone, a clean stop wrote the library's own counts: with the
+  // truncated-name threads at nice 10 the average finished pipeline took 254.9/256 = 1.00 ms,
+  // first-use waits totalled 21.1 ms (longest 8.7 ms), 321 of 8663 pipeline-create replies
+  // took over 16 ms (longest 248 ms), the display median over 0.5-3 s intervals was 17.1
+  // frames/s and there were 1502 presents. At nice 0 (same narrow pinning) the same counts
+  // were 240.0/268 = 0.90 ms, 1.5 ms of first-use waits (longest 0.6 ms), 64 of 8675 replies
+  // over 16 ms (longest 52 ms), 21.4 frames/s and 3254 presents. Lowering the truncated-name
+  // set therefore slows both compilation and frames: a submit inlines or waits for lane work
+  // under that shared name. So those threads keep nice 0 and every CPU; only the set below,
+  // whose kept name is complete on its own, is lowered and pinned off the fast cores.
   // QueueCreate bursts call this often: a full scan waits 500 ms after the last (the first
   // always scans), and a thread it has placed is not placed again unless its TID now names
   // another thread.
@@ -399,18 +452,41 @@ struct GpuPerf {
         ssize_t n = read(fd, comm, sizeof comm - 1);
         close(fd);
         if (n <= 0) continue;
-        if (strncmp(comm, "reims-vgpu.wind", 15) == 0 || strncmp(comm, "m2v-submit", 10) == 0 ||
-            strncmp(comm, "m2v-complete", 12) == 0 || strncmp(comm, "gpu-service", 11) == 0 ||
-            strncmp(comm, "display-link", 12) == 0) {
+        const bool frame_thread = strncmp(comm, "reims-vgpu.wind", 15) == 0 ||
+                                  strncmp(comm, "m2v-submit", 10) == 0 ||
+                                  strncmp(comm, "m2v-complete", 12) == 0 ||
+                                  strncmp(comm, "gpu-service", 11) == 0 ||
+                                  strncmp(comm, "ImageReader-", 12) == 0 ||
+                                  strncmp(comm, "display-link", 12) == 0;
+        // Only threads a full kept name identifies get the low placement: the runtime's
+        // reaper and block threads (complete names) and the gauge thread (its 15 kept
+        // bytes). Every other reims-vgpu thread keeps its priority and CPUs: the
+        // truncated name also covers lane and queue threads a submit waits for, and
+        // lowering them measured slower above.
+        const bool background_pinned = strncmp(comm, "m2v-reaper", 10) == 0 ||
+                                       strncmp(comm, "m2v-blocks", 10) == 0 ||
+                                       strncmp(comm, "reims-vgpu-gaug", 15) == 0;
+        const bool background = !frame_thread && background_pinned;
+        if (frame_thread) {
           auto it = boosted_.find(tid);
-          if (it != boosted_.end() && it->second == comm) continue;
-          if (boost_tid(tid, -8, true)) boosted_[tid] = comm;
+          if (it == boosted_.end() || it->second != comm) {
+            if (boost_tid(tid, -12, true)) boosted_[tid] = comm;
+          }
+          lowered_.erase(tid);
+        } else if (background) {
+          auto it = lowered_.find(tid);
+          if (it == lowered_.end() || it->second != comm) {
+            if (boost_tid(tid, 10, false, true)) lowered_[tid] = comm;
+          }
+          boosted_.erase(tid);
         }
       }
       closedir(d);
     }
     for (auto it = boosted_.begin(); it != boosted_.end();)
       if (live.count(it->first)) ++it; else it = boosted_.erase(it);
+    for (auto it = lowered_.begin(); it != lowered_.end();)
+      if (live.count(it->first)) ++it; else it = lowered_.erase(it);
   }
 };
 
@@ -945,7 +1021,7 @@ class Host {
     pthread_setname_np(pthread_self(), "gpu-service");
     {
       int32_t tid = static_cast<int32_t>(syscall(SYS_gettid));
-      perf_.boost_tid(tid, -8, true);
+      perf_.boost_tid(tid, -12, true);
       perf_.apply_placement();
     }
     const uint64_t data = RGFX_CONTROL_RING_DATA_SIZE;
@@ -1002,7 +1078,6 @@ class Host {
           for (Queue& q : c->queues) {
             volatile uint8_t* complete = region_ + q.create.complete_offset;
             uint64_t producer = load64(complete + kProducer);
-            if (g_verbose) note_posted(*c, q);
             if (producer == q.last_producer) continue;
             completed |= note_completed(*c, q, complete, producer);
             q.last_producer = producer;
@@ -1014,6 +1089,33 @@ class Host {
           if (client_woke) c->wakes_changed.notify_all();
         }
         if (completed) queues_changed_.notify_all();
+      }
+      // The -v count of what each client posted: the scan walks every op of every command buffer,
+      // so it runs after lock_ is let go and merges its counts back under it. Holding lock_ across
+      // it held up the post() waiters this thread serves: a synchronous Submit 536 waited for the
+      // scan to finish (measured: to 240 ms a second in the guest's gpu calls during scroll).
+      if (g_verbose) {
+        struct PostedLook { Client* client; Queue queue; };
+        std::vector<PostedLook> looks;
+        {
+          std::lock_guard<std::mutex> hold(lock_);
+          for (auto& [id, c] : clients_) for (const Queue& q : c->queues) looks.push_back({c.get(), q});
+        }
+        for (auto& look : looks) {
+          PostedCounts counts;
+          const uint64_t seen = scan_posted(look.queue.create.submit_offset,
+                                            look.queue.create.submit_data_size, look.queue.posted_seen,
+                                            look.queue.create.obj_id, counts);
+          std::lock_guard<std::mutex> hold(lock_);
+          auto it = clients_.find(look.client->id);
+          if (it == clients_.end() || it->second.get() != look.client) continue;
+          for (Queue& live : look.client->queues) {
+            if (live.create.obj_id != look.queue.create.obj_id) continue;
+            if (seen > live.posted_seen) live.posted_seen = seen;
+            merge_posted(*look.client, counts);
+            break;
+          }
+        }
       }
     }
   }
@@ -1157,7 +1259,7 @@ class Host {
     if (load32(ring0_submit() + kConsumerIdle) == 1) write_reg(RGFX_REG_DOORBELL, RGFX_CONTROL_RING_ID);
   }
 
-  // A pipeline create's identity, for refused_pipelines_: its type, the libraries its
+  // A pipeline create's identity, for refused_: its type, the libraries its
   // functions come from (the client's own obj_ids for them, stable across its retries), and
   // everything from the first name offset on - the descriptor proper and the message tail
   // (names, constants, layouts). Excluded: the header and the new pipeline's obj_id, which
@@ -1716,25 +1818,20 @@ class Host {
             return kIOReturnSuccess;
           }
         }
-        // A pipeline create the device has recently refused: answer from the cache with a
-        // fresh seqno and the current pipeline's obj_id, without posting it for translation
-        // again. Entries expire after kRefusalCacheTtl so a transient refusal (e.g. sampler
-        // index exhaustion) can recover once capacity returns.
+        // A pipeline create the device has refused: answer from the cache with a
+        // fresh seqno and the current pipeline's obj_id, without posting it for
+        // translation again. The entry expires (refusal_cache.hpp): a refusal
+        // carries no mark that separates a permanent one from one a busy device
+        // returns today and accepts tomorrow (live states holding every sampler
+        // index, given back on their release), so every refusal is retried --
+        // 30 s after the first, then with a doubling wait to five minutes.
         uint64_t refusal_key = 0;
         if (rgfxSubmitIsPipelineCreate(type) &&
             pipeline_refusal_key(type, struct_in, size, &refusal_key)) {
           std::vector<uint8_t> cached;
           {
             std::lock_guard<std::mutex> hold(lock_);
-            auto it = refused_pipelines_.find(refusal_key);
-            if (it != refused_pipelines_.end()) {
-              if (std::chrono::steady_clock::now() - it->second.at < kRefusalCacheTtl) {
-                cached = it->second.reply;
-                if (g_verbose) c.refusal_cache_hits++;
-              } else {
-                refused_pipelines_.erase(it);
-              }
-            }
+            if (refused_.lookup(refusal_key, record_now_ns(), &cached) && g_verbose) c.refusal_cache_hits++;
           }
           if (cached.size() >= sizeof(RgfxPipelineReflection)) {
             uint64_t seqno;
@@ -1809,14 +1906,12 @@ class Host {
               pipeline_refused(c.name, type, struct_in, size, reflection.status);
               if (refusal_key) {
                 std::lock_guard<std::mutex> hold(lock_);
-                const auto now = std::chrono::steady_clock::now();
-                if (refused_pipelines_.size() >= 512) {
-                  for (auto it = refused_pipelines_.begin(); it != refused_pipelines_.end();)
-                    it = (now - it->second.at >= kRefusalCacheTtl) ? refused_pipelines_.erase(it) : ++it;
-                  if (refused_pipelines_.size() >= 512) refused_pipelines_.clear();
-                }
-                refused_pipelines_[refusal_key] = {reply, now};
+                refused_.store(refusal_key, reply, record_now_ns());
               }
+            } else if (refusal_key) {
+              // Made at last: its refusal, and the wait it had earned, are gone.
+              std::lock_guard<std::mutex> hold(lock_);
+              refused_.erase(refusal_key);
             }
           }
         }
@@ -2267,28 +2362,37 @@ class Host {
     return moved;
   }
 
-  // -v: what a client posted on a queue since the last look (lock_ held, the service thread):
-  // its command buffers' encoders and draws, counted for the second's line of the log. The
-  // ring's producer is where a record ends, so a look begins where the last one ended.
-  void note_posted(Client& c, Queue& q) {
-    // Keep the decision outside the op loop. The normal -v scan needs neither
-    // the trace's snapshot nor its per-op formatting and texture lookups.
-    if (g_trace) scan_posted<true>(c, q);
-    else scan_posted<false>(c, q);
+  // What one -v scan of a queue's submitted buffers counted, on the service thread and no lock
+  // held: the counts merge into the client under lock_ after (merge_posted).
+  struct PostedCounts {
+    uint64_t posted_buffers = 0, posted_bytes = 0, passes = 0, computes = 0, blits = 0, draws = 0, dispatches = 0;
+  };
+
+  void merge_posted(Client& c, const PostedCounts& n) {
+    c.posted_buffers += n.posted_buffers;
+    c.posted_bytes += n.posted_bytes;
+    c.passes += n.passes;
+    c.computes += n.computes;
+    c.blits += n.blits;
+    c.draws += n.draws;
+    c.dispatches += n.dispatches;
   }
 
-  template <bool trace>
-  void scan_posted(Client& c, Queue& q) {
+  // -v: what was posted on a queue since the last look: its command buffers' encoders and draws,
+  // counted for the second's line of the log. The ring's producer is where a record ends, so a
+  // look begins where the last one ended. Runs unlocked on the service thread; trace adds its
+  // snapshot and per-op text, which the scan does under trace_lock_ alone.
+  uint64_t scan_posted(uint32_t submit_offset, uint32_t submit_data_size, uint64_t posted_seen,
+                       uint64_t queue_obj_id, PostedCounts& counts) {
+    const bool trace = g_trace;
     const bool trace_draws = trace && g_trace_draws;
-    volatile uint8_t* ring = region_ + q.create.submit_offset;
-    const uint64_t data = q.create.submit_data_size;
+    volatile uint8_t* ring = region_ + submit_offset;
+    const uint64_t data = submit_data_size;
     const uint64_t producer = load64(ring + kProducer);
-    if (!data || !q.posted_seen || producer - q.posted_seen > data) {  // (the first look, or an overrun)
-      q.posted_seen = producer;
-      return;
+    if (!data || !posted_seen || producer - posted_seen > data) {  // (the first look, or an overrun)
+      return producer;
     }
-    static constexpr size_t kPostedScratchCap = 256u << 10;
-    for (uint64_t at = q.posted_seen; at + 8 <= producer;) {
+    for (uint64_t at = posted_seen; at + 8 <= producer;) {
       const uint8_t* entry = const_cast<uint8_t*>(ring + RGFX_RING_HEADER_SIZE + at % data);
       uint32_t words[2];
       memcpy(words, entry, sizeof words);
@@ -2313,9 +2417,9 @@ class Host {
       if (bytes) {
         // -v only counts tags. Copy each op header once, never its payload. Tracing also
         // reads bodies, so keep the snapshot for it: the producer can reuse these bytes.
-        std::vector<uint8_t> large_record;
-        auto& record = length <= kPostedScratchCap ? posted_scratch_ : large_record;
-        if constexpr (trace) {
+        std::vector<uint8_t> snapshot;
+        std::vector<uint8_t>& record = trace ? snapshot : posted_scratch_;
+        if (trace) {
           record.resize(length);
           memcpy(record.data(), bytes, length);
           bytes = record.data();
@@ -2325,8 +2429,8 @@ class Host {
             seqno = mh.seqno;
           }
         }
-        ++c.posted_buffers;
-        c.posted_bytes += length;
+        ++counts.posted_buffers;
+        counts.posted_bytes += length;
         std::string text;  // --trace: its encoders, and each render pass's first colour and draws
         std::string kernel;  // the compute encoder's, as last set
         uint32_t pass_draws = 0;
@@ -2343,8 +2447,8 @@ class Host {
           // body is not read.
           if (h.len < sizeof h || h.len % 8 || h.len > length - o) break;
           if (h.tag == 1) {
-            ++c.passes;
-            if constexpr (trace) {
+            ++counts.passes;
+            if (trace) {
               end_pass();
               in_pass = true;
               RgfxRenderPassDesc desc = {};
@@ -2391,10 +2495,10 @@ class Host {
               }
             }
           } else if (h.tag == 2) {
-            ++c.computes;
+            ++counts.computes;
             if (trace) end_pass(), text += " C";
           } else if (h.tag == 3) {
-            ++c.blits;
+            ++counts.blits;
             if (trace) end_pass(), text += " B";
           } else if (trace && (h.tag == 5 || h.tag == 6) && h.len >= sizeof h + 16) {
             uint64_t body[2];
@@ -2494,27 +2598,27 @@ class Host {
             snprintf(one, sizeof one, " %s%llux%llu*%llux%llu", h.tag == RGFX_OP_COMPUTE_DISPATCH_THREADS ? "grid" : "groups",
                      (unsigned long long)d[0], (unsigned long long)d[1], (unsigned long long)d[3], (unsigned long long)d[4]);
             text += one;
-            ++c.dispatches;
+            ++counts.dispatches;
           } else if (trace && h.tag == 8) {
             end_pass(), text += " ask";
           } else if (h.tag >= 4102 && h.tag <= 4113) {
-            ++c.draws, ++pass_draws;
+            ++counts.draws, ++pass_draws;
           } else if (h.tag >= 8205 && h.tag <= 8208) {
-            ++c.dispatches;
+            ++counts.dispatches;
           }
           o += h.len;
         }
-        if constexpr (trace) {
+        if (trace) {
           end_pass();
           char tail[40];
           snprintf(tail, sizeof tail, " (%zu bytes)", record.size());
           std::lock_guard<std::mutex> tracing(trace_lock_);
-          posted_text_[{q.create.obj_id, seqno}] = text + tail;
+          posted_text_[{queue_obj_id, seqno}] = text + tail;
         }
       }
       at += words[1];
     }
-    q.posted_seen = producer;
+    return producer;
   }
 
   // A completion's delivery: from the GPU's end of a command buffer (the record's own time) to
@@ -3264,14 +3368,12 @@ class Host {
   std::condition_variable events_changed_;   // events_ (display_wait)
   std::map<uint64_t, Waiter> waiters_;
   // Pipeline creates the device refused, by pipeline_refusal_key below: the reflection reply
-  // bytes plus insertion time, replayed with a fresh seqno and current obj_id until
-  // kRefusalCacheTtl elapses (so transient refusals such as sampler-index exhaustion recover).
-  struct RefusedPipeline {
-    std::vector<uint8_t> reply;
-    std::chrono::steady_clock::time_point at;
-  };
-  static constexpr auto kRefusalCacheTtl = std::chrono::seconds(30);
-  std::unordered_map<uint64_t, RefusedPipeline> refused_pipelines_;
+  // bytes, replayed with a fresh seqno and current obj_id until the retry is due
+  // (30 s after the first refusal, then doubled to five minutes; refusal_cache.hpp).
+  // A refusal's status names no cause, so a permanent one and a capacity one -- live
+  // states holding every sampler index, given back when they are released -- read
+  // alike here: the entry expires either way, and a create that succeeds forgets it.
+  RefusalCache refused_;
   std::map<uint64_t, std::unique_ptr<Client>> clients_;
   uint64_t client_ids_ = 0;
   RgfxContextSlots slots_ = kRgfxContextSlotsEmpty;
