@@ -8,6 +8,9 @@ import xml.parsers.expat
 import zipfile
 import zlib
 
+# Mach-O interface values and layouts from the SDK headers mach/machine.h
+# (CPU types), mach-o/fat.h (fat_header, fat_arch) and mach-o/loader.h
+# (mach_header_64, load_command and encryption_info_command[_64]).
 ARM64 = 0x0100000C
 MH_MAGIC_64 = 0xFEEDFACF
 FAT_MAGIC = 0xCAFEBABE
@@ -20,23 +23,23 @@ def fail(message, code=1):
     sys.exit(code)
 
 
-def member(archive, root, name):
+def member(archive, members, root, name, code):
     # Resolve an in-bundle link the same way as the install-ipa.sh extractor.
     seen = set()
     path = root + name
     while path.startswith(root) and path not in seen:
         seen.add(path)
         try:
-            info = archive.getinfo(path)
+            info = members[path]
         except KeyError:
-            fail(f"missing {path}", 3)
+            fail(f"missing {path}", code)
         if not stat.S_ISLNK(info.external_attr >> 16):
             return info
         if info.file_size > 4096:
             break
         target = archive.read(info).decode("utf-8")
         path = posixpath.normpath(posixpath.join(posixpath.dirname(path), target))
-    fail(f"invalid link for {name}", 3)
+    fail(f"invalid link for {name}", code)
 
 
 def read_at(stream, offset, size, end):
@@ -52,8 +55,8 @@ def read_at(stream, offset, size, end):
 def check_slice(stream, offset, size):
     end = offset + size
     header = read_at(stream, offset, 8, end)
-    if struct.unpack('<II', header) != (MH_MAGIC_64, ARM64):
-        fail('the executable has no 64-bit ARM code', 4)
+    if struct.unpack("<II", header) != (MH_MAGIC_64, ARM64):
+        fail("the executable has no 64-bit ARM code", 4)
     header = read_at(stream, offset + 8, 24, end)
     _, _, count, command_bytes = struct.unpack_from("<4I", header)
     offset += 32
@@ -107,7 +110,18 @@ def preflight(archive):
         fail("expected one .app directory in Payload/")
     app = apps.pop()
     root = "Payload/" + app + "/"
-    plist = member(archive, root, "Info.plist")
+    # Retain ZipInfo for reading while matching the extractor's treatment of ./.
+    members = {}
+    for entry in archive.infolist():
+        if entry.is_dir() or not entry.filename.startswith(root):
+            continue
+        if ".." in entry.filename.split("/"):
+            fail("invalid app member path")
+        path = posixpath.normpath(entry.filename)
+        if path in members:
+            fail(f"ambiguous app member: {path}")
+        members[path] = entry
+    plist = member(archive, members, root, "Info.plist", 1)
     if plist.file_size > 16 * 1024 * 1024:
         fail("Info.plist is too large")
     info = plistlib.loads(archive.read(plist))
@@ -116,7 +130,7 @@ def preflight(archive):
     exe = info.get("CFBundleExecutable")
     if not isinstance(exe, str) or exe in ("", ".", "..") or "/" in exe or "\x00" in exe:
         fail("missing or invalid CFBundleExecutable in Info.plist", 3)
-    executable = member(archive, root, exe)
+    executable = member(archive, members, root, exe, 3)
     if not executable.file_size:
         fail("empty executable: " + exe, 3)
     with archive.open(executable) as stream:

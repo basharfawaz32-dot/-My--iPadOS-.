@@ -11,6 +11,9 @@ import unittest
 import zipfile
 
 INSTALL = Path(__file__).resolve().parents[2] / "scripts/install-ipa.sh"
+# Mach-O interface values and layouts from the SDK headers mach/machine.h
+# (CPU types), mach-o/fat.h (fat_header, fat_arch) and mach-o/loader.h
+# (mach_header_64, load_command and encryption_info_command[_64]).
 ARM64 = 0x0100000C
 ARM = 12
 
@@ -30,7 +33,7 @@ def fat(*slices):
 
 
 class Preflight(unittest.TestCase):
-    def check(self, executable, code, fmt=plistlib.FMT_BINARY, name="Demo"):
+    def check(self, executable, code, fmt=plistlib.FMT_BINARY, name="Demo", paths=("Demo",)):
         with tempfile.TemporaryDirectory() as tmp:
             adb = Path(tmp) / "adb"
             adb.write_text('#!/bin/sh\necho called >&2\nexit 77\n')
@@ -40,9 +43,11 @@ class Preflight(unittest.TestCase):
             if name:
                 info["CFBundleExecutable"] = name
             with zipfile.ZipFile(ipa, "w", zipfile.ZIP_DEFLATED) as z:
-                z.writestr("Payload/Demo.app/Info.plist", plistlib.dumps(info, fmt=fmt))
+                if fmt is not None:
+                    z.writestr("Payload/Demo.app/Info.plist", plistlib.dumps(info, fmt=fmt))
                 if executable is not None:
-                    z.writestr("Payload/Demo.app/Demo", executable)
+                    for path in paths:
+                        z.writestr("Payload/Demo.app/" + path, executable)
             env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], ANDROID_SERIAL="")
             result = subprocess.run(["bash", INSTALL, ipa], env=env, capture_output=True, text=True)
             self.assertEqual(result.returncode, code, result.stderr)
@@ -62,7 +67,13 @@ class Preflight(unittest.TestCase):
         self.check(thin(1, 0x21), 2)
         self.check(fat((ARM64, thin()), (ARM64, thin(1))), 2)
 
+    def test_member_paths(self):
+        self.check(thin(), 77, paths=("./Demo",))
+        self.check(thin(), 1, paths=("Demo", "./Demo"))
+        self.check(thin(), 1, paths=("../Demo",))
+
     def test_missing(self):
+        self.check(thin(), 1, fmt=None)
         self.check(None, 3)
         self.check(thin(), 3, name=None)
         self.check(b"", 3)
