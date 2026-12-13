@@ -127,6 +127,29 @@ interactive web viewer. See [Dockerfile](Dockerfile) and
 [docker-compose.yml](docker-compose.yml) to build locally or mount optional guest
 components.
 
+#### macOS (experiment)
+
+The same image can boot the macOS 27.2.1 guest (MacBook Air M1, as in the app's macOS
+experiment) by choosing its device. It needs ~14 GB of downloads and ~65 GB of free disk, and
+keeps its own root in `/data/mac`, so the iPhone's files in the same volume stay as they are:
+
+```sh
+docker run --rm -it \
+  --platform linux/arm64 \
+  --security-opt seccomp=unconfined \
+  -p 127.0.0.1:8080:8080 \
+  -v idroid-data:/data \
+  -e IDROID_DEVICE=MacBookAir10,1 \
+  ghcr.io/tiann/idroid:latest
+```
+
+(With Compose: `IDROID_DEVICE=MacBookAir10,1 docker compose up --build`.) The web viewer
+then shows a landscape desktop: the mouse (left, right and middle buttons), the scroll
+wheel and your keyboard (⌘ is the browser's Meta key) go to macOS; click the screen first
+so it has the keyboard focus. `IDROID_MAC_PANEL=WxH[@PPI]` changes the desktop's size
+(default `1920x1080@166`). macOS is young: expect daemons and apps that do not run.
+Local IPSWs work too: put the *universal macOS* `*.ipsw` in `/data/mac/firmware`.
+
 ### Troubleshooting & bug reports
 
 Read [KNOWN-ISSUES.md](KNOWN-ISSUES.md) before opening an issue. To share logs for a bug

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Runs unmodified iOS (arm64e) natively on an arm64 Linux Docker host via ikernel
-# (including Apple Silicon Macs via OrbStack, Docker Desktop, or Colima).
+# Runs unmodified iOS (arm64e), and experimentally macOS, natively on an arm64 Linux Docker
+# host via ikernel (including Apple Silicon Macs via OrbStack, Docker Desktop, or Colima).
 # Contains no Apple firmware: on first start, entrypoint.sh downloads the required
 # IPSW members into /data (or uses a local *.ipsw placed in /data/firmware).
 #
@@ -13,10 +13,19 @@
 #     -p 127.0.0.1:8080:8080 -v idroid-data:/data ghcr.io/tiann/idroid:latest
 # Then open http://127.0.0.1:8080 (set -p 127.0.0.1:27042:27042 for tools/panel.py).
 #
+# Run macOS 27.2.1 (experimental, MacBook Air M1; ~14 GB download, ~65 GB disk) instead of
+# the iPhone by choosing its device. It lives in /data/mac, beside the phone's files in /data:
+#   docker run ... -e IDROID_DEVICE=MacBookAir10,1 ...
+# The web viewer then shows a landscape desktop with a real mouse, the keyboard and scrolling.
+# IDROID_MAC_PANEL=WxH[@PPI] sets its size (default 1920x1080@166).
+#
 # Optional macOS/Xcode-built guest components (mounted read-only under /opt/idroid/guest/):
 #   -v ./build/guest-dns/idroid-dns:/opt/idroid/guest/idroid-dns:ro               (Network.framework DNS)
 #   -v ./build/guest-audio/iDroidAudio.driver:/opt/idroid/guest/iDroidAudio.driver:ro  (PCM audio on :27043)
 #   -v ./build/guest-installer/idroid-installd:/opt/idroid/guest/idroid-installd:ro    (.ipa installer)
+# and, for IDROID_DEVICE=MacBookAir10,1, the macOS builds (scripts/build-dns.sh, build-audio.sh):
+#   -v ./build/guest-dns/idroid-dns-mac:/opt/idroid/guest/idroid-dns-mac:ro
+#   -v ./build/guest-audio-mac/iDroidAudio.driver:/opt/idroid/guest/iDroidAudio-mac.driver:ro
 
 FROM gcc:14 AS ikernel-builder
 RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends cmake ninja-build && rm -rf /var/lib/apt/lists/*
@@ -66,6 +75,7 @@ RUN chmod +x /opt/idroid/docker/entrypoint.sh /opt/idroid/docker/fetch-firmware.
 
 ENV IDROID_DATA=/data \
     IDROID_DEVICE=iPhone14,7 \
+    IDROID_MAC_PANEL=1920x1080@166 \
     IDROID_PANEL_BIND=0.0.0.0 \
     IDROID_PANEL_PORT=27042 \
     IDROID_WEB_PORT=8080 \

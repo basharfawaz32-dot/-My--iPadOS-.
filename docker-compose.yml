@@ -14,7 +14,10 @@ services:
       - "${IDROID_BIND_HOST:-127.0.0.1}:27042:27042"   # Raw panel link (tools/panel.py)
       - "${IDROID_BIND_HOST:-127.0.0.1}:27043:27043"   # Raw audio link (requires mounted iDroidAudio.driver)
     environment:
+      # iPhone14,7 (iOS, default) or MacBookAir10,1 (macOS 27.2.1, experimental). The two keep
+      # separate roots in the one idroid-data volume (/data and /data/mac), so switching is free.
       IDROID_DEVICE: "${IDROID_DEVICE:-iPhone14,7}"
+      IDROID_MAC_PANEL: "${IDROID_MAC_PANEL:-1920x1080@166}"
       IDROID_PANEL_BIND: "0.0.0.0"
       IDROID_WEB_PORT: "8080"
       IDROID_KEEP_FIRMWARE: "${IDROID_KEEP_FIRMWARE:-0}"
@@ -25,6 +28,9 @@ services:
       # - ./build/guest-dns/idroid-dns:/opt/idroid/guest/idroid-dns:ro
       # - ./build/guest-audio/iDroidAudio.driver:/opt/idroid/guest/iDroidAudio.driver:ro
       # - ./build/guest-installer/idroid-installd:/opt/idroid/guest/idroid-installd:ro
+      # macOS builds, used with IDROID_DEVICE=MacBookAir10,1 instead of the iOS ones above:
+      # - ./build/guest-dns/idroid-dns-mac:/opt/idroid/guest/idroid-dns-mac:ro
+      # - ./build/guest-audio-mac/iDroidAudio.driver:/opt/idroid/guest/iDroidAudio-mac.driver:ro
 
 volumes:
   idroid-data:

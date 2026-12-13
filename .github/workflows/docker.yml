@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 # Builds the firmware-free arm64 Linux Docker image (ikernel + fwprep + web panel) natively on
-# ubuntu-24.04-arm and publishes it to GHCR (ghcr.io/tiann/idroid) on main and v* tags.
+# ubuntu-24.04-arm and publishes it to GHCR (ghcr.io/<owner>/idroid, i.e. a fork's own image) on
+# main and v* tags. One image runs the iPhone (iOS) or, with IDROID_DEVICE=MacBookAir10,1, macOS.
 # Pull requests build the image without pushing.
 name: Docker
 

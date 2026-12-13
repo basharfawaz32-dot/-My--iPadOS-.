@@ -31,6 +31,25 @@ DEVICES = {
             "141-10327-223.dmg.aea": 8388608000,
         },
     },
+    # Experimental. Mirrors Device.MAC in app/src/dev/idroid/panel/Device.java and
+    # `macDevice` in tools/fwprep/install.go: the universal macOS IPSW, of which only the
+    # MacBook Air (M1, J313AP) tree, the App cryptex and the OS cryptex and System images
+    # are read. The sizes are the archive's (compressed) ones; the tree and the App cryptex
+    # are deflated in the ZIP and inflate to 43208 and 54525952 bytes.
+    "MacBookAir10,1": {
+        "name": "MacBook Air M1 (macOS 27.2.1 / 26B131)",
+        "url": (
+            "https://updates.cdn-apple.com/2026FallFCS/"
+            "c202a724-db7e-4d56-917b-110aa0226507/"
+            "UniversalMac_27.2.1_26B131_Restore.ipsw"
+        ),
+        "members": {
+            "Firmware/all_flash/DeviceTree.j313ap.im4p": 43125,
+            "141-12233-179.dmg": 32865328,
+            "141-12293-176.dmg.aea": 2415919104,
+            "141-12228-174.dmg.aea": 11274289152,
+        },
+    },
     "Watch7,1": {
         "name": "Apple Watch Series 9 (watchOS 27.2 / 24S118)",
         "url": (
