@@ -1,0 +1,94 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cjosman <kahramanyigityuksel@gmail.com>
+Date: Sun, 13 Dec 2026 22:54:14 +0300
+Subject: [PATCH] compile_helper: wake poll loop immediately when pipe talk
+ finishes
+
+Track pipe talk completion in Shared::state and signal the condition
+variable as soon as the talk thread returns, shortening wait_a_poll()
+from the full POLL interval to 2 ms once talk_done is set. This avoids
+polling latency after a helper finishes its reply.
+
+Upstream-Status: Pending
+Signed-off-by: cjosman <kahramanyigityuksel@gmail.com>
+---
+ .../src/os/compile_helper.rs                  | 23 ++++++++++++++-----
+ 1 file changed, 17 insertions(+), 6 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/os/compile_helper.rs b/crates/reims-vgpu-vulkan/src/os/compile_helper.rs
+index fdfa4b2cff304dccfbcfe3bb222a89c7f659c168..c4b517aa51423961f27b36e361ebdb729755bdb7 100644
+--- a/crates/reims-vgpu-vulkan/src/os/compile_helper.rs
++++ b/crates/reims-vgpu-vulkan/src/os/compile_helper.rs
+@@ -535,6 +535,8 @@ struct State {
+     pid: Option<u32>,
+     /// How it ended, once it has. The library takes it in its `on_end`.
+     end: Option<HelperEnd>,
++    /// Whether the pipe talk thread has finished (wakes `poll()` immediately instead of waiting `POLL`).
++    talk_done: bool,
+ }
+ 
+ /// [`State`] under its lock, and the condition its changes are signalled on.
+@@ -545,9 +547,14 @@ struct Shared {
+ }
+ 
+ impl Shared {
+-    /// Waits on `state` until [`POLL`] from now, or until a change is signalled.
++    /// Waits on `state` until [`POLL`] from now (or 2 ms once pipe talk finished), or until a change is signalled.
+     fn wait_a_poll(&self, clock: &OsClock, state: &mut MutexGuard<'_, State>) {
+-        let deadline = Deadline::Mono(clock.now_mono().saturating_add(POLL));
++        let step = if state.talk_done {
++            Duration::from_millis(2)
++        } else {
++            POLL
++        };
++        let deadline = Deadline::Mono(clock.now_mono().saturating_add(step));
+         clock.wait_until(&self.changed, state, deadline);
+     }
+ }
+@@ -627,7 +634,7 @@ fn watch<T: Send + 'static>(
+     run: HelperRun,
+     talk: impl FnOnce(ChildStdin, ChildStdout) -> T + Send + 'static,
+     place: Place,
+-    shared: &Shared,
++    shared: &Arc<Shared>,
+ ) -> (HelperEnd, Footprints, Option<T>) {
+     let clock = OsClock::new();
+     let (seat, cap) = match take_seat(&run, &place, shared, &clock) {
+@@ -859,7 +866,7 @@ fn run_watched<T: Send + 'static>(
+     cap: u64,
+     talk: impl FnOnce(ChildStdin, ChildStdout) -> T + Send + 'static,
+     place: &Place,
+-    shared: &Shared,
++    shared: &Arc<Shared>,
+     clock: &OsClock,
+ ) -> (HelperEnd, Footprints, Option<T>) {
+     let none = Footprints::default();
+@@ -888,7 +895,7 @@ fn run_watched<T: Send + 'static>(
+         }
+     };
+     shared.state.lock().pid = Some(child.id());
+-    let talking = match start_talk(&mut child, talk) {
++    let talking = match start_talk(&mut child, Arc::clone(shared), talk) {
+         Ok(talking) => talking,
+         Err(e) => {
+             end_process(&mut child);
+@@ -911,6 +918,7 @@ fn run_watched<T: Send + 'static>(
+ /// Runs `talk` with the process's pipes on a thread of its own.
+ fn start_talk<T: Send + 'static>(
+     child: &mut Child,
++    shared: Arc<Shared>,
+     talk: impl FnOnce(ChildStdin, ChildStdout) -> T + Send + 'static,
+ ) -> io::Result<JoinHandle<T>> {
+     let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+@@ -920,7 +928,10 @@ fn start_talk<T: Send + 'static>(
+         .name("reims-vgpu.compile-helper-talk".to_owned())
+         .spawn(move || {
+             host::mask_broken_pipes();
+-            talk(stdin, stdout)
++            let result = talk(stdin, stdout);
++            shared.state.lock().talk_done = true;
++            shared.changed.notify_all();
++            result
+         })
+ }
+ 
