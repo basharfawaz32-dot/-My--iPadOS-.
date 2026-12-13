@@ -109,6 +109,9 @@ bool serve_torch(const char* path);
 void torch_before_fork();
 void torch_after_fork(bool child);
 
+// Whether TorchSession can watch torch owners with pidfd_open on this device/kernel.
+bool torch_pidfd_supported();
+
 // Internal poll-loop state for the torch link (exposed for host unit testing).
 struct TorchSession {
   int ls = -1;
@@ -118,6 +121,7 @@ struct TorchSession {
   int client = -1;
   int owner_pidfd = -1;
   int32_t watched_pid = 0;
+  bool allow_pidfd = true;  // false in tests to force the API < 30 / ENOSYS fallback
   uint8_t rec[16] = {};
   size_t have = 0;
   uint32_t sent_cmd_gen = 0;

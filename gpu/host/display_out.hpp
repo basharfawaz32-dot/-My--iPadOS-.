@@ -32,6 +32,8 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include "display_link.h"
 
@@ -81,8 +83,13 @@ class DisplayOut {
     AImageReader_ImageListener listener = {this, [](void* ctx, AImageReader* source) {
                                              static_cast<DisplayOut*>(ctx)->image_available(source);
                                            }};
+    AImageReader_BufferRemovedListener removed = {
+        this, [](void* ctx, AImageReader* source, AHardwareBuffer* buffer) {
+          static_cast<DisplayOut*>(ctx)->buffer_removed(source, buffer);
+        }};
     if (AImageReader_getWindow(reader, window) != AMEDIA_OK || !*window ||
-        AImageReader_setImageListener(reader, &listener) != AMEDIA_OK) {
+        AImageReader_setImageListener(reader, &listener) != AMEDIA_OK ||
+        AImageReader_setBufferRemovedListener(reader, &removed) != AMEDIA_OK) {
       say_("the display: cannot set up the image reader");
       AImageReader_delete(reader);
       return nullptr;
@@ -99,22 +106,23 @@ class DisplayOut {
     {
       std::lock_guard<std::mutex> hold(lock_);
       next_reader_ = next;
-      next_reader_gen_ = reader_gen_ == 0xFFFFu ? 1u : static_cast<uint16_t>(reader_gen_ + 1);
     }
     const bool replaced = rvg_android_replace_native_window(next_window);
     AImageReader* discard = next;
+    std::vector<AHardwareBuffer*> drop;
     {
       std::lock_guard<std::mutex> hold(lock_);
       next_reader_ = nullptr;
       if (replaced) {
         discard = reader_;
         reader_ = next;
-        reader_gen_ = next_reader_gen_;
         held_.clear();  // AImageReader_delete also deletes each acquired image.
         retired_ = false;
       }
-      next_reader_gen_ = 0;
+      drop = take_fallback_buffers_locked(discard);
     }
+    AImageReader_setBufferRemovedListener(discard, nullptr);
+    release_buffers(drop);
     AImageReader_delete(discard);
     return replaced;
   }
@@ -123,16 +131,55 @@ class DisplayOut {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
   }
 
+  static void release_buffers(const std::vector<AHardwareBuffer*>& buffers) {
+    for (AHardwareBuffer* b : buffers) AHardwareBuffer_release(b);
+  }
+
+  std::vector<AHardwareBuffer*> take_fallback_buffers_locked(AImageReader* source) {
+    std::vector<AHardwareBuffer*> drop;
+    for (auto it = fallback_ids_.begin(); it != fallback_ids_.end();) {
+      if (!source || it->first.first == source) {
+        sent_.erase(it->second);
+        drop.push_back(it->first.second);
+        it = fallback_ids_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    return drop;
+  }
+
+  void buffer_removed(AImageReader* source, AHardwareBuffer* buffer) {
+    AHardwareBuffer* release = nullptr;
+    {
+      std::lock_guard<std::mutex> hold(lock_);
+      auto it = fallback_ids_.find({source, buffer});
+      if (it != fallback_ids_.end()) {
+        sent_.erase(it->second);
+        release = it->first.second;
+        fallback_ids_.erase(it);
+      }
+    }
+    if (release) AHardwareBuffer_release(release);
+  }
+
   // AHardwareBuffer_getId was added in API 31 (Android 12); resolve it dynamically so
-  // gpu-host links on Android 10/11 (API 29/30), falling back to the pool slot's stable
-  // AHardwareBuffer pointer tagged with the reader generation.
-  static uint64_t buffer_id(AHardwareBuffer* buffer, uint16_t gen) {
+  // gpu-host links on Android 10/11 (API 29/30). When unavailable, assign a monotonic ID
+  // per live (reader, AHardwareBuffer*) and retain a reference until onBufferRemoved or
+  // reader/link teardown so a recycled buffer address cannot alias a cached ID.
+  uint64_t buffer_id_locked(AImageReader* source, AHardwareBuffer* buffer) {
     using GetId = int (*)(const AHardwareBuffer*, uint64_t*);
     static const GetId get_id = reinterpret_cast<GetId>(dlsym(RTLD_DEFAULT, "AHardwareBuffer_getId"));
     uint64_t id = 0;
     if (get_id && get_id(buffer, &id) == 0 && id != 0) return id;
-    return (static_cast<uint64_t>(gen) << 48) |
-           (reinterpret_cast<uintptr_t>(buffer) & 0x0000FFFFFFFFFFFFull);
+    const auto key = std::make_pair(source, buffer);
+    auto it = fallback_ids_.find(key);
+    if (it != fallback_ids_.end()) return it->second;
+    AHardwareBuffer_acquire(buffer);
+    id = next_fallback_id_++;
+    if (next_fallback_id_ == 0) next_fallback_id_ = 1;
+    fallback_ids_.emplace(key, id);
+    return id;
   }
 
   // The reader's thread: a frame the library presented.
@@ -159,8 +206,7 @@ class DisplayOut {
       ++dropped_;
       return;
     }
-    const uint16_t gen = source == next_reader_ ? next_reader_gen_ : reader_gen_;
-    const uint64_t id = buffer_id(buffer, gen);
+    const uint64_t id = buffer_id_locked(source, buffer);
     bool ok = true;
     if (!sent_.count(id)) {
       AHardwareBuffer_Desc d = {};
@@ -295,6 +341,7 @@ class DisplayOut {
       }
       // Wake any producer send before taking its lock and closing the link.
       shutdown(sv[0], SHUT_RDWR);
+      std::vector<AHardwareBuffer*> drop;
       bool retired;
       {
         std::lock_guard<std::mutex> hold(lock_);
@@ -303,10 +350,12 @@ class DisplayOut {
         showing_ = false;
         release_fences_ = false;
         sent_.clear();
+        drop = take_fallback_buffers_locked(nullptr);
         // Keep unresolved images acquired while this producer still owns the queue.
         retired = retired_ = !held_.empty();
         image_released_.notify_one();
       }
+      release_buffers(drop);
       close(sv[0]);
       int status = 0;
       pid_t ended;
@@ -339,14 +388,14 @@ class DisplayOut {
   std::mutex lock_;  // all below
   AImageReader* reader_ = nullptr;
   AImageReader* next_reader_ = nullptr;
-  uint16_t reader_gen_ = 1;
-  uint16_t next_reader_gen_ = 0;
   std::condition_variable image_released_;
   int link_ = -1;
   bool showing_ = false;
   bool release_fences_ = false;
   bool retired_ = false;
   std::set<uint64_t> sent_;          // the buffers this link's app knows
+  std::map<std::pair<AImageReader*, AHardwareBuffer*>, uint64_t> fallback_ids_;
+  uint64_t next_fallback_id_ = 1;
   std::map<uint32_t, AImage*> held_;  // the frames the app has, by sequence
   uint32_t seq_ = 0;
   double since_ = 0;

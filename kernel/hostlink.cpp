@@ -1019,6 +1019,14 @@ static bool can_use_pidfd_open() {
 #endif
 }
 
+bool torch_pidfd_supported() {
+  if (!can_use_pidfd_open()) return false;
+  int pfd = static_cast<int>(syscall(__NR_pidfd_open, getpid(), 0u));
+  if (pfd < 0) return false;
+  close(pfd);
+  return true;
+}
+
 // Tracks the owning guest process via pidfd so SIGKILL turns the LED off even before the
 // parent reaps the child. Returns false if the owner has already died and been released.
 bool TorchSession::sync_owner_watch(uint32_t op, int32_t owner_pid) {
@@ -1028,7 +1036,7 @@ bool TorchSession::sync_owner_watch(uint32_t op, int32_t owner_pid) {
   }
   if (owner_pid == watched_pid && owner_pidfd >= 0) return true;
   clear_owner_watch();
-  if (!can_use_pidfd_open()) {
+  if (!allow_pidfd || !can_use_pidfd_open()) {
     if (kill(static_cast<pid_t>(owner_pid), 0) != 0 && errno == ESRCH) {
       torch::release_process(owner_pid);
       return false;
@@ -1051,6 +1059,12 @@ bool TorchSession::sync_owner_watch(uint32_t op, int32_t owner_pid) {
   if (pfd < 0 && pfd_err == ESRCH) {
     torch::release_process(owner_pid);
     return false;
+  }
+  if (pfd < 0 && pfd_err == ENOSYS) {
+    if (kill(static_cast<pid_t>(owner_pid), 0) != 0 && errno == ESRCH) {
+      torch::release_process(owner_pid);
+      return false;
+    }
   }
   return true;
 }

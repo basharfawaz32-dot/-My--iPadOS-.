@@ -1002,13 +1002,7 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
   // Lazily realize a cross-task mach_vm_map / mach_vm_remap published into this task.
   if (sig == SIGSEGV && memobj::on_remote_fault(reinterpret_cast<uint64_t>(si->si_addr))) return;
   // A write into a write-protected CoW snapshot range: restore writability and retry.
-  // Android 4.19 kernels with CONFIG_SPECULATIVE_PAGE_FAULT report multi-threaded write
-  // permission faults as SEGV_MAPERR instead of SEGV_ACCERR; on_write_fault() only matches
-  // tracked writable CoW ranges (and unmap/mprotect drop them), so genuine unmapped faults
-  // still fall through.
-  if (sig == SIGSEGV && (si->si_code == SEGV_ACCERR || si->si_code == SEGV_MAPERR) &&
-      pc != reinterpret_cast<uint64_t>(si->si_addr) &&
-      memobj::on_write_fault(reinterpret_cast<uint64_t>(si->si_addr))) return;
+  if (memobj::handle_write_fault(sig, si->si_code, pc, reinterpret_cast<uint64_t>(si->si_addr))) return;
   // A fault inside idroid_guest_cas32 (unmapped or read-only guest memory): return -1.
   if ((sig == SIGSEGV || sig == SIGBUS) &&
       pc >= reinterpret_cast<uint64_t>(idroid_guest_cas32_fault_lo) &&

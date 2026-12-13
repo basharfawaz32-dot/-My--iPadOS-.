@@ -3,6 +3,7 @@
 #include "memobj.h"
 
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -894,6 +895,17 @@ bool on_write_fault(uint64_t addr) {
     }
   }
   return false;
+}
+
+bool handle_write_fault(int sig, int si_code, uint64_t pc, uint64_t addr) {
+  if (sig != SIGSEGV) return false;
+  // Android 4.19 kernels with CONFIG_SPECULATIVE_PAGE_FAULT report multi-threaded write
+  // permission faults as SEGV_MAPERR instead of SEGV_ACCERR; on_write_fault() only matches
+  // tracked writable CoW ranges (and unmap/mprotect drop them), so genuine unmapped faults
+  // still fall through.
+  if (si_code != SEGV_ACCERR && si_code != SEGV_MAPERR) return false;
+  if (pc == addr) return false;
+  return on_write_fault(addr);
 }
 
 bool prepare_write(uint64_t addr, uint64_t len) {
