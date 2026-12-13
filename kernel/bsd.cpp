@@ -286,11 +286,20 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   }
   if (!strcmp(host_path, "/dev/idroid-camera-stream")) return open_camera(lflags, 5);
   if (!strcmp(host_path, "/dev/idroid-camera-front-stream")) return open_camera(lflags, 7);
+  if (!strcmp(host_path, "/dev/idroid-camera-ultrawide-stream")) return open_camera(lflags, 6);
   if (!strcmp(host_path, "/dev/idroid-haptic")) return open_haptic(lflags);
   if (!strcmp(host_path, hostlink::kAudioDevice)) {
     // The speaker is the audio server's alone: the volume link's owner is whoever holds it,
-    // so nothing else may hold it first.
-    if (strcmp(g_exe_path, "/usr/libexec/audiomxd")) return Sys::fail(d::EPERM_);
+    // so nothing else may hold it first. On macOS 15+, CoreAudio hosts third-party HAL plug-ins
+    // out-of-process in com.apple.audio.Core-Audio-Driver-Service.helper.
+    static constexpr const char* kMacDriverHelper =
+        "/System/Library/Frameworks/CoreAudio.framework/Versions/A/XPCServices/"
+        "com.apple.audio.Core-Audio-Driver-Service.helper.xpc/Contents/MacOS/"
+        "com.apple.audio.Core-Audio-Driver-Service.helper";
+    bool allowed = identity::mac()
+                       ? (!strcmp(g_exe_path, "/usr/sbin/coreaudiod") || !strcmp(g_exe_path, kMacDriverHelper))
+                       : !strcmp(g_exe_path, "/usr/libexec/audiomxd");
+    if (!allowed) return Sys::fail(d::EPERM_);
     return host(hostlink::audio_open(lflags & O_CLOEXEC));
   }
   if (!strcmp(host_path, hostlink::kVolumeDevice)) return host(hostlink::volume_open(lflags & O_CLOEXEC));
@@ -1376,7 +1385,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_guarded_close_np:
     case B_close: case B_close_nocancel: {
       int fd = static_cast<int>(a[0]);
-      if (fd == kLogFd || fileport::is_endpoint(fd)) return Sys::fail(d::EBADF_);
+      if (fd == kLogFd || fileport::is_endpoint(fd) || proc::is_image_fd(fd)) return Sys::fail(d::EBADF_);
       bsd_aio::FdMutation aio_fd(fd);
       if (fd >= 0) {
         if (int err = kevent::fd_closed(fd)) return Sys::fail(err);
@@ -1427,7 +1436,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     }
     case B_dup2: {
       int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), lo = -1;
-      if (to == kLogFd || fileport::is_endpoint(to)) return Sys::fail(d::EBADF_);
+      if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to)) return Sys::fail(d::EBADF_);
       bsd_aio::FdMutation aio_fd(from == to ? -1 : to);
       if (from != to && to >= 0 && fcntl(from, F_GETFD) >= 0) {
         if (int err = kevent::fd_closed(to)) return Sys::fail(err);
@@ -1442,7 +1451,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), flags = static_cast<int>(a[2]), lo = -1;
       if (flags & ~(d::O_CLOEXEC_ | d::O_CLOFORK_)) return Sys::fail(d::EINVAL_);
       if (from == to) return Sys::fail(d::EINVAL_);
-      if (to == kLogFd || fileport::is_endpoint(to)) return Sys::fail(d::EBADF_);
+      if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to)) return Sys::fail(d::EBADF_);
       bsd_aio::FdMutation aio_fd(to);
       if (to >= 0 && fcntl(from, F_GETFD) >= 0) {
         if (int err = kevent::fd_closed(to)) return Sys::fail(err);

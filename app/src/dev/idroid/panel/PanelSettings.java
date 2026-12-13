@@ -12,6 +12,16 @@ final class PanelSettings {
     static final String SOUND = "sound", KEEP_ON = "keep-on", BACK_HOME = "back-home";
 
     static final String SHOW_BUTTON = "show-floating-navigation";
+    private static final String UPSTREAM_SHOW_BUTTON = "quick-actions-button";
+
+    static boolean showButton(SharedPreferences prefs) {
+        if (prefs.contains(SHOW_BUTTON)) return prefs.getBoolean(SHOW_BUTTON, true);
+        return prefs.getBoolean(UPSTREAM_SHOW_BUTTON, true);
+    }
+
+    static boolean isButtonVisibility(String key) {
+        return SHOW_BUTTON.equals(key) || UPSTREAM_SHOW_BUTTON.equals(key);
+    }
 
     static SharedPreferences prefs(Context c) {
         return c.getSharedPreferences("panel", Context.MODE_PRIVATE);

@@ -37,7 +37,7 @@ public final class MainActivity extends Activity {
     private android.media.AudioManager audio;
     private int maxVolume;
     private float guestVolume = -1;  // iOS's, the last said
-    private float sentVolume = -1;   // what the phone last told iOS
+    private volatile float sentVolume = -1;   // what the phone last told the guest
     private volatile long guestAt;   // when iOS's last came
     private PanelView panel;
     private GuestQuickActions quickActions;
@@ -664,7 +664,8 @@ public final class MainActivity extends Activity {
         });
         if (!isInPictureInPictureMode()) openCameraLink();
         haptics = HapticLink.open(this);
-        volume = new VolumeLink(new java.io.File(getFilesDir(), "volume.sock").getPath(), this::onGuestVolume);
+        volume = new VolumeLink(new java.io.File(Kernel.home(this), "volume.sock").getPath(),
+                this::onGuestVolume, mac ? this::syncMacVolume : null);
         volume.start();
         audio.registerAudioDeviceCallback(deviceCallback, volumeHandler);
         volumeHandler.postDelayed(volumePoll, 1000);
@@ -744,6 +745,14 @@ public final class MainActivity extends Activity {
         super.onRequestPermissionsResult(request, permissions, results);
         if (request == CameraLink.REQUEST && camera != null)
             camera.permissionResult(results.length != 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED);
+    }
+
+    /** Seeds macOS with Android's current media volume whenever the volume link connects. */
+    private void syncMacVolume() {
+        float v = audio.getStreamVolume(android.media.AudioManager.STREAM_MUSIC) / (float) maxVolume;
+        sentVolume = v;
+        VolumeLink l = volume;
+        if (l != null) l.set(v);
     }
 
     /**

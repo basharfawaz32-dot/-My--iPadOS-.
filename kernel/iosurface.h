@@ -20,8 +20,7 @@ struct Plane {
   uint64_t width, height, offset, bytes_per_row, size;
   uint16_t bytes_per_element;
   uint8_t element_width, element_height;
-  // Optional allocation start. The pixel offset can follow it when a plane has borders.
-  uint64_t base = 0;
+  uint64_t base = 0;  // IOSurfacePlaneBase: byte offset of plane backing start (<= offset when extended pixels exist)
   bool has_base = false;
 };
 
@@ -32,6 +31,7 @@ struct Props {
   uint16_t bytes_per_element;
   uint8_t element_width, element_height;
   Plane planes[4];
+  uint64_t offset = 0;  // IOSurfaceOffset: byte offset of visible pixel (0, 0) for single-plane surfaces
 };
 
 // Derives missing stride/size fields and checks that explicit strides and sizes hold every row's elements.

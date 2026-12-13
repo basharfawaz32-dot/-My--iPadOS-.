@@ -28,7 +28,7 @@ final class QuickButton extends ImageButton {
     private boolean dragging, dockRight;
 
     private final SharedPreferences.OnSharedPreferenceChangeListener visibilityListener = (prefs, key) -> {
-        if (PanelSettings.SHOW_BUTTON.equals(key)) place();
+        if (PanelSettings.isButtonVisibility(key)) place();
     };
 
     QuickButton(FrameLayout panel, OnClickListener click) {
@@ -91,7 +91,7 @@ final class QuickButton extends ImageButton {
 
     private void place() {
         if (!panel.isAttachedToWindow() || panel.getWidth() == 0 || panel.getHeight() == 0) return;
-        if (!PanelSettings.prefs(getContext()).getBoolean(PanelSettings.SHOW_BUTTON, true)) {
+        if (!PanelSettings.showButton(PanelSettings.prefs(getContext()))) {
             dragging = false;
             window.dismiss();
             return;
