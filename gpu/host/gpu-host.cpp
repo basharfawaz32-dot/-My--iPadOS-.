@@ -1078,7 +1078,6 @@ class Host {
           for (Queue& q : c->queues) {
             volatile uint8_t* complete = region_ + q.create.complete_offset;
             uint64_t producer = load64(complete + kProducer);
-            if (g_verbose) note_posted(*c, q);
             if (producer == q.last_producer) continue;
             completed |= note_completed(*c, q, complete, producer);
             q.last_producer = producer;
@@ -1090,6 +1089,33 @@ class Host {
           if (client_woke) c->wakes_changed.notify_all();
         }
         if (completed) queues_changed_.notify_all();
+      }
+      // The -v count of what each client posted: the scan walks every op of every command buffer,
+      // so it runs after lock_ is let go and merges its counts back under it. Holding lock_ across
+      // it held up the post() waiters this thread serves: a synchronous Submit 536 waited for the
+      // scan to finish (measured: to 240 ms a second in the guest's gpu calls during scroll).
+      if (g_verbose) {
+        struct PostedLook { Client* client; Queue queue; };
+        std::vector<PostedLook> looks;
+        {
+          std::lock_guard<std::mutex> hold(lock_);
+          for (auto& [id, c] : clients_) for (const Queue& q : c->queues) looks.push_back({c.get(), q});
+        }
+        for (auto& look : looks) {
+          PostedCounts counts;
+          const uint64_t seen = scan_posted(look.queue.create.submit_offset,
+                                            look.queue.create.submit_data_size, look.queue.posted_seen,
+                                            look.queue.create.obj_id, counts);
+          std::lock_guard<std::mutex> hold(lock_);
+          auto it = clients_.find(look.client->id);
+          if (it == clients_.end() || it->second.get() != look.client) continue;
+          for (Queue& live : look.client->queues) {
+            if (live.create.obj_id != look.queue.create.obj_id) continue;
+            if (seen > live.posted_seen) live.posted_seen = seen;
+            merge_posted(*look.client, counts);
+            break;
+          }
+        }
       }
     }
   }
@@ -2336,28 +2362,37 @@ class Host {
     return moved;
   }
 
-  // -v: what a client posted on a queue since the last look (lock_ held, the service thread):
-  // its command buffers' encoders and draws, counted for the second's line of the log. The
-  // ring's producer is where a record ends, so a look begins where the last one ended.
-  void note_posted(Client& c, Queue& q) {
-    // Keep the decision outside the op loop. The normal -v scan needs neither
-    // the trace's snapshot nor its per-op formatting and texture lookups.
-    if (g_trace) scan_posted<true>(c, q);
-    else scan_posted<false>(c, q);
+  // What one -v scan of a queue's submitted buffers counted, on the service thread and no lock
+  // held: the counts merge into the client under lock_ after (merge_posted).
+  struct PostedCounts {
+    uint64_t posted_buffers = 0, posted_bytes = 0, passes = 0, computes = 0, blits = 0, draws = 0, dispatches = 0;
+  };
+
+  void merge_posted(Client& c, const PostedCounts& n) {
+    c.posted_buffers += n.posted_buffers;
+    c.posted_bytes += n.posted_bytes;
+    c.passes += n.passes;
+    c.computes += n.computes;
+    c.blits += n.blits;
+    c.draws += n.draws;
+    c.dispatches += n.dispatches;
   }
 
-  template <bool trace>
-  void scan_posted(Client& c, Queue& q) {
+  // -v: what was posted on a queue since the last look: its command buffers' encoders and draws,
+  // counted for the second's line of the log. The ring's producer is where a record ends, so a
+  // look begins where the last one ended. Runs unlocked on the service thread; trace adds its
+  // snapshot and per-op text, which the scan does under trace_lock_ alone.
+  uint64_t scan_posted(uint32_t submit_offset, uint32_t submit_data_size, uint64_t posted_seen,
+                       uint64_t queue_obj_id, PostedCounts& counts) {
+    const bool trace = g_trace;
     const bool trace_draws = trace && g_trace_draws;
-    volatile uint8_t* ring = region_ + q.create.submit_offset;
-    const uint64_t data = q.create.submit_data_size;
+    volatile uint8_t* ring = region_ + submit_offset;
+    const uint64_t data = submit_data_size;
     const uint64_t producer = load64(ring + kProducer);
-    if (!data || !q.posted_seen || producer - q.posted_seen > data) {  // (the first look, or an overrun)
-      q.posted_seen = producer;
-      return;
+    if (!data || !posted_seen || producer - posted_seen > data) {  // (the first look, or an overrun)
+      return producer;
     }
-    static constexpr size_t kPostedScratchCap = 256u << 10;
-    for (uint64_t at = q.posted_seen; at + 8 <= producer;) {
+    for (uint64_t at = posted_seen; at + 8 <= producer;) {
       const uint8_t* entry = const_cast<uint8_t*>(ring + RGFX_RING_HEADER_SIZE + at % data);
       uint32_t words[2];
       memcpy(words, entry, sizeof words);
@@ -2382,9 +2417,9 @@ class Host {
       if (bytes) {
         // -v only counts tags. Copy each op header once, never its payload. Tracing also
         // reads bodies, so keep the snapshot for it: the producer can reuse these bytes.
-        std::vector<uint8_t> large_record;
-        auto& record = length <= kPostedScratchCap ? posted_scratch_ : large_record;
-        if constexpr (trace) {
+        std::vector<uint8_t> snapshot;
+        std::vector<uint8_t>& record = trace ? snapshot : posted_scratch_;
+        if (trace) {
           record.resize(length);
           memcpy(record.data(), bytes, length);
           bytes = record.data();
@@ -2394,8 +2429,8 @@ class Host {
             seqno = mh.seqno;
           }
         }
-        ++c.posted_buffers;
-        c.posted_bytes += length;
+        ++counts.posted_buffers;
+        counts.posted_bytes += length;
         std::string text;  // --trace: its encoders, and each render pass's first colour and draws
         std::string kernel;  // the compute encoder's, as last set
         uint32_t pass_draws = 0;
@@ -2412,8 +2447,8 @@ class Host {
           // body is not read.
           if (h.len < sizeof h || h.len % 8 || h.len > length - o) break;
           if (h.tag == 1) {
-            ++c.passes;
-            if constexpr (trace) {
+            ++counts.passes;
+            if (trace) {
               end_pass();
               in_pass = true;
               RgfxRenderPassDesc desc = {};
@@ -2460,10 +2495,10 @@ class Host {
               }
             }
           } else if (h.tag == 2) {
-            ++c.computes;
+            ++counts.computes;
             if (trace) end_pass(), text += " C";
           } else if (h.tag == 3) {
-            ++c.blits;
+            ++counts.blits;
             if (trace) end_pass(), text += " B";
           } else if (trace && (h.tag == 5 || h.tag == 6) && h.len >= sizeof h + 16) {
             uint64_t body[2];
@@ -2563,27 +2598,27 @@ class Host {
             snprintf(one, sizeof one, " %s%llux%llu*%llux%llu", h.tag == RGFX_OP_COMPUTE_DISPATCH_THREADS ? "grid" : "groups",
                      (unsigned long long)d[0], (unsigned long long)d[1], (unsigned long long)d[3], (unsigned long long)d[4]);
             text += one;
-            ++c.dispatches;
+            ++counts.dispatches;
           } else if (trace && h.tag == 8) {
             end_pass(), text += " ask";
           } else if (h.tag >= 4102 && h.tag <= 4113) {
-            ++c.draws, ++pass_draws;
+            ++counts.draws, ++pass_draws;
           } else if (h.tag >= 8205 && h.tag <= 8208) {
-            ++c.dispatches;
+            ++counts.dispatches;
           }
           o += h.len;
         }
-        if constexpr (trace) {
+        if (trace) {
           end_pass();
           char tail[40];
           snprintf(tail, sizeof tail, " (%zu bytes)", record.size());
           std::lock_guard<std::mutex> tracing(trace_lock_);
-          posted_text_[{q.create.obj_id, seqno}] = text + tail;
+          posted_text_[{queue_obj_id, seqno}] = text + tail;
         }
       }
       at += words[1];
     }
-    q.posted_seen = producer;
+    return producer;
   }
 
   // A completion's delivery: from the GPU's end of a command buffer (the record's own time) to
