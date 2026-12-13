@@ -46,6 +46,7 @@
 #include <sys/resource.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stddef.h>
@@ -76,6 +77,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "reims_graphics_wire.h"
@@ -291,6 +293,10 @@ struct GpuPerf {
   int p_cpus = 0;
   cpu_set_t p_mask{};
   std::mutex lock;  // one look at /proc at a time
+  // Under lock: each thread already given render priority, by the name it had: a thread whose
+  // TID the kernel gives to another is not mistaken for the one that had it.
+  std::unordered_map<int32_t, std::string> boosted_;
+  std::chrono::steady_clock::time_point placed_at_{};  // under lock: the last full scan
 
   void init() {
     // Detect P-cores (all clusters faster than the lowest-frequency efficiency cluster).
@@ -357,21 +363,35 @@ struct GpuPerf {
     }
   }
 
-  void boost_tid(int32_t tid, int nice_val, bool pin_p) {
-    setpriority(PRIO_PROCESS, static_cast<id_t>(tid), nice_val);
-    if (pin_p && has_p_cores) sched_setaffinity(tid, sizeof p_mask, &p_mask);
+  // Whether the thread took the whole placement: a process Android has restricted to another
+  // CPU set can refuse the affinity, and a refusal is retried by the next scan.
+  bool boost_tid(int32_t tid, int nice_val, bool pin_p) {
+    bool placed = setpriority(PRIO_PROCESS, static_cast<id_t>(tid), nice_val) == 0;
+    if (pin_p && has_p_cores)
+      placed = sched_setaffinity(tid, sizeof p_mask, &p_mask) == 0 && placed;
+    return placed;
   }
 
   // Each thread of this process whose work is a frame's: its window draw, its submissions and
-  // their completions. Never "reims-vgpu.grap": Linux truncates a thread's comm to 15 bytes, so
-  // the background shader compile pool ("reims-vgpu.graphics-compile-0..3") shares that prefix
-  // and is no part of a frame.
+  // their completions, its service thread and its display relay. Never "reims-vgpu.grap": Linux
+  // truncates a thread's comm to 15 bytes, so the background shader compile pool
+  // ("reims-vgpu.graphics-compile-0..3") shares that prefix and is no part of a frame.
+  // QueueCreate bursts call this often: a full scan waits 500 ms after the last (the first
+  // always scans), and a thread it has placed is not placed again unless its TID now names
+  // another thread.
   void apply_placement() {
     std::lock_guard<std::mutex> hold(lock);
+    const auto now = std::chrono::steady_clock::now();
+    if (!placed_at_.time_since_epoch().count() || now - placed_at_ >= std::chrono::milliseconds(500))
+      placed_at_ = now;
+    else
+      return;
+    std::unordered_set<int32_t> live;
     if (DIR* d = opendir("/proc/self/task")) {
       while (dirent* e = readdir(d)) {
         if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
         int32_t tid = static_cast<int32_t>(atoi(e->d_name));
+        live.insert(tid);
         char path[96], comm[64] = {};
         snprintf(path, sizeof path, "/proc/self/task/%d/comm", tid);
         int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -380,11 +400,17 @@ struct GpuPerf {
         close(fd);
         if (n <= 0) continue;
         if (strncmp(comm, "reims-vgpu.wind", 15) == 0 || strncmp(comm, "m2v-submit", 10) == 0 ||
-            strncmp(comm, "m2v-complete", 12) == 0)
-          boost_tid(tid, -8, true);
+            strncmp(comm, "m2v-complete", 12) == 0 || strncmp(comm, "gpu-service", 11) == 0 ||
+            strncmp(comm, "display-link", 12) == 0) {
+          auto it = boosted_.find(tid);
+          if (it != boosted_.end() && it->second == comm) continue;
+          if (boost_tid(tid, -8, true)) boosted_[tid] = comm;
+        }
       }
       closedir(d);
     }
+    for (auto it = boosted_.begin(); it != boosted_.end();)
+      if (live.count(it->first)) ++it; else it = boosted_.erase(it);
   }
 };
 
@@ -916,6 +942,7 @@ class Host {
   // queues' rings (RgfxAccelerator::queueInterrupt), which wakes a process's completion thread
   // for a ring whose producer moved and that holds records the process has not taken.
   void service_loop() {
+    pthread_setname_np(pthread_self(), "gpu-service");
     {
       int32_t tid = static_cast<int32_t>(syscall(SYS_gettid));
       perf_.boost_tid(tid, -8, true);
