@@ -1417,7 +1417,10 @@ void swap_end(Swap swap) {
   std::unique_lock<std::mutex> hold(g_swaps_lock);
   if (g_swaps_pid != getpid()) {
     // No thread of this process shows swaps (yet, or it was a fork's parent's).
-    if (swap.waits.empty() && swap.signals.empty()) {
+    // Even without swap events (e.g. macOS WindowServer), use show_swaps when the
+    // GPU host is active so frames take the zero-copy AHardwareBuffer display link,
+    // SwapEnd stays asynchronous, frame_hint gets queued_ns, and swaps_blank() works.
+    if (swap.waits.empty() && swap.signals.empty() && !gpu::present()) {
       hold.unlock();
       if (swap.surface) present(swap.id, swap.surface);
       return;
