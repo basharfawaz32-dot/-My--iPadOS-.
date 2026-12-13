@@ -7,6 +7,7 @@
 // numbers and the result's TLV layout (a one-byte type, a 32-bit length) are XNU's
 // bsd/net/necp.h.
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <stdint.h>
 #include <string.h>
@@ -127,7 +128,12 @@ int main(void) {
   errno = 0;
   r = necp_action(fd, copy_result, client, 8, (uint8_t[64]){0}, 64);
   REC("result, an 8-byte id", "r=%d errno=%d", r, r ? errno : 0);
+
+  int alias = dup(fd);
+  REC("descriptor flags", "opened=%d duplicated=%d", fcntl(fd, F_GETFD), fcntl(alias, F_GETFD));
   close(fd);
+  copy("duplicate after original close", alias, copy_result, client, client);
+  close(alias);
   ABI_END();
   return 0;
 }

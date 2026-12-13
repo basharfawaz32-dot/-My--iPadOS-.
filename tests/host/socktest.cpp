@@ -67,6 +67,8 @@ bool watch_network(int fd) {
   route_source = fd;
   return true;
 }
+void socket_waiting(int) {}
+void socket_ready(int) {}
 void socket_connecting(int) {}
 void fd_replaced(int) {}
 }  // namespace kevent
@@ -160,11 +162,10 @@ static bool publish_route(bool up) {
 }
 
 static void necp_monitor() {
-#ifdef __ANDROID__
-  char dir[] = "/data/local/tmp/idroid-necp-XXXXXX";
-#else
-  char dir[] = "/tmp/idroid-necp-XXXXXX";
-#endif
+  const char* tmp = getenv("TMPDIR");
+  if (!tmp || !*tmp) tmp = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
+  char dir[4096];
+  snprintf(dir, sizeof dir, "%s/idroid-necp-XXXXXX", tmp);
   if (!mkdtemp(dir)) { check("NECP temporary directory", false); return; }
   test_root = std::string(dir) + "/root";
   check("NECP offline network", mkdir(test_root.c_str(), 0700) == 0 && publish_route(false));

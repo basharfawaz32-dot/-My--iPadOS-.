@@ -238,6 +238,12 @@ int g_epoll = -1;
 pthread_t g_epoll_thread;
 constexpr int kSockBits = 1024;
 uint64_t g_sock_connecting[kSockBits / 64];
+// A sparse set of unconnected streams. A dup shares the socket's serial even
+// after the original descriptor is closed, including above kSockBits.
+struct WaitingSocket { int fd; uint64_t serial; };
+WaitingSocket g_waiting[kMaxKnotes];
+int g_nwaiting;
+uint64_t g_next_socket;
 std::atomic<uint32_t> g_timer_seq{0};
 pthread_t g_timer_thread;
 bool g_threads_started = false;
@@ -296,6 +302,20 @@ void set_sock_connecting(int fd, bool v) {
   else g_sock_connecting[fd >> 6] &= ~bit;
 }
 
+uint64_t waiting_socket(int fd) {
+  for (int i = 0; i < g_nwaiting; ++i)
+    if (g_waiting[i].fd == fd) return g_waiting[i].serial;
+  return 0;
+}
+
+void forget_socket(int fd) {
+  for (int i = 0; i < g_nwaiting; ++i) {
+    if (g_waiting[i].fd != fd) continue;
+    g_waiting[i] = g_waiting[--g_nwaiting];
+    return;
+  }
+}
+
 bool is_sock_connecting(int fd) {
   if (fd < 0) return false;
   if (fd < kSockBits) return (g_sock_connecting[fd >> 6] & (1ull << (fd & 63))) != 0;
@@ -343,6 +363,13 @@ constexpr int kEdgeFdMin = 900;
 uint64_t edge_generation;
 int register_edge(int i, int fd) {
   Knote& k = g_knotes[i];
+  // Reserve the private duplicate at EV_ADD, so any allocation error reaches
+  // the caller. Defer EPOLL_CTL_ADD itself until connect or listen.
+  if (waiting_socket(static_cast<int>(k.kev.ident))) {
+    k.edge_fd = fd;
+    k.edge_token = 0;
+    return 0;
+  }
   epoll_event ev{};
   ev.events = epoll_events(k) | EPOLLET;
   ev.data.u64 = (1ull << 63) | (++edge_generation << 16) | i;
@@ -614,6 +641,13 @@ void kick_timers() {
 void epoll_arm(int i) {
   Knote& k = g_knotes[i];
   if (k.edge_fd >= 0 || k.in_epoll || !epoll_events(k)) return;
+  // Linux polls a stream socket that was never connected as hung up (and writable). XNU's
+  // read and write filters report nothing there (bsd/kern/uipc_socket.c, filt_soread_common and
+  // filt_sowrite_common): Network.framework adds its filters before it connects, and an EV_EOF
+  // then fails the connection at once (ENETDOWN, "The Internet connection appears to be
+  // offline"). Armed once the socket connects or listens (socket_ready).
+  if ((k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE) && waiting_socket(static_cast<int>(k.kev.ident)))
+    return;
   k.in_epoll = true;
   update_epoll(static_cast<int>(k.kev.ident));
 }
@@ -1370,12 +1404,57 @@ int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
   return n;
 }
 
-namespace {
-}  // namespace
+void socket_waiting(int fd) {
+  KevHold h;
+  if (g_nwaiting < kMaxKnotes) g_waiting[g_nwaiting++] = {fd, ++g_next_socket};
+}
+
+void socket_duplicated(int from, int to) {
+  if (from == to) return;
+  KevHold h;
+  forget_socket(to);
+  uint64_t serial = waiting_socket(from);
+  if (serial && g_nwaiting < kMaxKnotes) g_waiting[g_nwaiting++] = {to, serial};
+}
+
+// Arms the read and write filters a waiting socket held back, on fd and on every waiting
+// descriptor for the same socket (dup, dup2, dup3, F_DUPFD): the state is the socket's, as
+// in XNU, so a connect or listen through any one of them wakes them all. Called with g_lock
+// held.
+static void arm_waiting(int fd) {
+  uint64_t serial = waiting_socket(fd);
+  if (!serial) return;
+  for (int j = g_nwaiting - 1; j >= 0; --j) {
+    if (g_waiting[j].serial != serial) continue;
+    int alias = g_waiting[j].fd;
+    g_waiting[j] = g_waiting[--g_nwaiting];
+    for (int i = 0; i < g_knote_end; ++i) {
+      auto& k = g_knotes[i];
+      if (!k.used || k.dying || k.kev.ident != uint64_t(alias)) continue;
+      if (k.edge_fd >= 0) {
+        if (int err = register_edge(i, k.edge_fd))
+          ILOG(kMissing, "kevent: arming edge fd %d failed: errno %d", k.edge_fd, err);
+      } else if (k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE) {
+        epoll_arm(i);
+      }
+    }
+  }
+}
+
+void socket_ready(int fd) {
+  KevHold h;
+  arm_waiting(fd);
+}
+
+void socket_gone(int fd) {
+  KevHold h;
+  forget_socket(fd);
+}
 
 void socket_connecting(int fd) {
   KevHold h;
   set_sock_connecting(fd, true);
+  arm_waiting(fd);
   for (int i = 0; i < g_knote_end; ++i) {
     auto& k = g_knotes[i];
     if (k.used && !k.dying && k.kev.ident == uint64_t(fd) && k.kev.filter == EVFILT_SOCK) epoll_arm(i);
@@ -1385,6 +1464,7 @@ void socket_connecting(int fd) {
 void fd_replaced(int fd) {
   if (fd < 0) return;
   KevHold h;
+  forget_socket(fd);
   update_epoll(fd);  // the old file's registration went with it: MOD fails, ADD takes the new one
   // Loopback conversion replaces every alias, including the edge duplicate.
   // Wait for that duplicate's own dup3 before registering the new socket.
@@ -1417,6 +1497,7 @@ int fd_closed(int fd) {
   int queue = kq_from_fd(fd);
   if (queue >= 0) g_kqs[queue].fd = -2;
   set_sock_connecting(fd, false);
+  forget_socket(fd);
   for (int i = 0; i < g_knote_end; ++i) {
     auto& k = g_knotes[i];
     if (queue >= 0 && k.used && k.kq == queue && k.edge_fd >= 0) {
@@ -1445,6 +1526,8 @@ void reset_after_fork() {
   g_kev_wakes = nullptr;
   g_busy_waiters = 0;
   memset(g_sock_connecting, 0, sizeof g_sock_connecting);
+  // Spawn file actions can replace inherited descriptors without fd_closed.
+  g_nwaiting = 0;
   // Only what the parent used is written: the tables are megabytes, and a page that is
   // written becomes this process's own (every guest process is a fork of its parent).
   for (int i = 0; i < g_knote_end; ++i) {
