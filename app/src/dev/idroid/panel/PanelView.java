@@ -285,6 +285,29 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (Build.VERSION.SDK_INT >= 29) updateGestureExclusion(right - left, bottom - top);
     }
 
+    void onDensityChanged() {
+        if (zoomButton != null) {
+            float d = getResources().getDisplayMetrics().density;
+            int size = Math.round(ZOOM_BUTTON_DP * d);
+            int margin = Math.round(ZOOM_BUTTON_MARGIN_DP * d);
+            android.view.ViewGroup.LayoutParams raw = zoomButton.getLayoutParams();
+            if (raw instanceof FrameLayout.LayoutParams) {
+                FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) raw;
+                lp.width = size;
+                lp.height = size;
+                lp.leftMargin = margin;
+                lp.bottomMargin = margin;
+                zoomButton.setLayoutParams(lp);
+            }
+            zoomButton.invalidate();
+        }
+        synchronized (lock) {
+            trackpadDrawn = false;
+        }
+        if (Build.VERSION.SDK_INT >= 29) updateGestureExclusion(getWidth(), getHeight());
+        draw();
+    }
+
     private void updateControls() {
         if (zoomButton != null) zoomButton.setVisibility(!failed && showsIos() ? VISIBLE : INVISIBLE);
         if (Build.VERSION.SDK_INT >= 29) updateGestureExclusion(getWidth(), getHeight());

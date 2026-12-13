@@ -47,6 +47,7 @@ final class MacExternalDisplay implements DisplayManager.DisplayListener {
 
     private boolean started;
     private boolean enabled = true;
+    private int lastActivityDisplayId;
     private ExternalPresentation presentation;
     private int activeDisplayId = Display.INVALID_DISPLAY;
     private static volatile int launchDisplayId = Display.DEFAULT_DISPLAY;
@@ -78,6 +79,8 @@ final class MacExternalDisplay implements DisplayManager.DisplayListener {
         this.listener = listener;
         this.keyHandler = keyHandler;
         this.displayManager = activity.getSystemService(DisplayManager.class);
+        this.lastActivityDisplayId = activityDisplayId(activity);
+        this.enabled = this.lastActivityDisplayId == Display.DEFAULT_DISPLAY;
     }
 
     /** Returns the first usable non-default presentation display, or null if none. */
@@ -116,6 +119,19 @@ final class MacExternalDisplay implements DisplayManager.DisplayListener {
     void toggle() {
         enabled = !enabled;
         sync();
+    }
+
+    void onActivityDisplayChanged() {
+        int id = activityDisplayId(activity);
+        if (id != lastActivityDisplayId) {
+            lastActivityDisplayId = id;
+            enabled = (id == Display.DEFAULT_DISPLAY);
+        }
+        if (started) sync();
+    }
+
+    void refreshState() {
+        if (started) sync();
     }
 
     @Override
