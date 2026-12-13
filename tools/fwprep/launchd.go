@@ -664,6 +664,9 @@ func jobCmd(args []string) error {
 		if err := refreshMacLaunchd(*root); err != nil {
 			return err
 		}
+		if err := ensureMacDNSJob(*root); err != nil {
+			return err
+		}
 		if err := refreshMacCachePatches(*root); err != nil {
 			return err
 		}
