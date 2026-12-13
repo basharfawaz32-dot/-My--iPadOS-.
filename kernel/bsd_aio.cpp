@@ -45,7 +45,6 @@ static_assert(sizeof(Control) == 80 && offsetof(Control, offset) == 8 &&
 
 constexpr size_t kSlots = 32;
 constexpr size_t kMaxTransfer = 1 << 20;
-constexpr int kFirstPrivateFd = 2400;
 constexpr int kSigevNone = 0;
 
 enum class State { Free, Queued, Running, Done };
@@ -54,7 +53,6 @@ struct Job {
   uint64_t key = 0, sequence = 0;
   Control req{};
   void* bounce = nullptr;
-  int fd = -1;
   bool write = false;
   ssize_t result = 0;
   int error = 0;
@@ -62,6 +60,7 @@ struct Job {
 Job jobs[kSlots];
 pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t work = PTHREAD_COND_INITIALIZER;
+pthread_cond_t completed = PTHREAD_COND_INITIALIZER;
 pthread_t worker;
 bool running = false;
 bool accepting = true;
@@ -72,17 +71,15 @@ struct Hold {
   ~Hold() { pthread_mutex_unlock(&lock); }
 };
 
-bool is_private_fd(int fd) {
-  if (fd < kFirstPrivateFd) return false;
+bool using_fd(int fd) {
   for (const auto& j : jobs)
-    if (j.fd == fd) return true;
+    if ((j.state == State::Queued || j.state == State::Running) && j.req.fd == fd)
+      return true;
   return false;
 }
 
-void release_io(Job& j) {
-  if (j.fd >= 0) close(j.fd);
+void release_buffer(Job& j) {
   if (j.bounce) munmap(j.bounce, j.req.size);
-  j.fd = -1;
   j.bounce = nullptr;
 }
 
@@ -104,8 +101,8 @@ void* run_worker(void*) {
     void* buf = job->bounce ? job->bounce : &zero_byte;
     ssize_t count;
     do {
-      count = job->write ? pwrite(job->fd, buf, job->req.size, job->req.offset)
-                         : pread(job->fd, buf, job->req.size, job->req.offset);
+      count = job->write ? pwrite(job->req.fd, buf, job->req.size, job->req.offset)
+                         : pread(job->req.fd, buf, job->req.size, job->req.offset);
     } while (count < 0 && errno == EINTR);
     int error = count < 0 ? d::err(errno) : 0;
     // Darwin records the number of transferred bytes separately from the
@@ -117,21 +114,21 @@ void* run_worker(void*) {
     }
 
     pthread_mutex_lock(&lock);
-    release_io(*job);
+    release_buffer(*job);
     job->result = count;
     job->error = error;
     job->state = State::Done;
+    pthread_cond_broadcast(&completed);
   }
   return nullptr;
 }
 
 }  // namespace
 
-FdMutation::FdMutation(int fd, int other)
-    : locked_(fd >= kFirstPrivateFd || other >= kFirstPrivateFd), allowed_(true) {
+FdMutation::FdMutation(int fd) : locked_(fd >= 0) {
   if (locked_) {
     pthread_mutex_lock(&lock);
-    allowed_ = !is_private_fd(fd) && !is_private_fd(other);
+    while (using_fd(fd)) pthread_cond_wait(&completed, &lock);
   }
 }
 
@@ -148,10 +145,9 @@ trap::Sys submit(uint64_t address, bool write) {
     return Sys::fail(d::EINVAL_);
   if (req.size > kMaxTransfer) return Sys::fail(d::EAGAIN_);
   if (req.size && !vm::range_in_guest(req.buffer, req.size)) return Sys::fail(d::EFAULT_);
-  if (write && torch::is_inherited_writable(req.fd)) return Sys::fail(d::EPERM_);
-
   Hold hold;
   if (!accepting) return Sys::fail(d::EAGAIN_);
+  if (write && torch::is_inherited_writable(req.fd)) return Sys::fail(d::EPERM_);
   Job* free_slot = nullptr;
   for (auto& j : jobs) {
     if (j.state == State::Free) {
@@ -161,18 +157,14 @@ trap::Sys submit(uint64_t address, bool write) {
     }
   }
   if (!free_slot) return Sys::fail(d::EAGAIN_);
-  if (is_private_fd(req.fd)) return Sys::fail(d::EBADF_);
-  // Pin before testing the file: the guest may close and reuse its ordinary fd.
-  int fd = fcntl(req.fd, F_DUPFD_CLOEXEC, kFirstPrivateFd);
-  if (fd < 0) {
-    if (errno == EMFILE || errno == EINVAL) return Sys::fail(d::EAGAIN_);
-    return Sys::fail(d::err(errno));
-  }
+  // Borrow the original fd. Closing even an internal duplicate would drop the
+  // guest's process-owned POSIX record locks on this file. FdMutation prevents
+  // closing or replacing the original while a job can still use it.
+  int fd = req.fd;
   Job j;
-  j.fd = fd;
   j.req = req;
   auto fail = [&](int error) {
-    release_io(j);
+    release_buffer(j);
     return Sys::fail(error);
   };
   struct stat st;
@@ -224,13 +216,14 @@ void before_fork() { pthread_mutex_lock(&lock); }
 
 void after_fork(bool child) {
   if (child) {
-    // Parent worker threads are not inherited. The child never runs or reaps the
-    // parent's jobs. It closes only its own copy of each internal descriptor.
+    // Parent worker threads are not inherited. The child drops its copy of the
+    // jobs and leaves the inherited guest descriptors untouched.
     for (auto& j : jobs) {
-      release_io(j);
+      release_buffer(j);
       j = {};
     }
     work = PTHREAD_COND_INITIALIZER;
+    completed = PTHREAD_COND_INITIALIZER;
     running = false;
     accepting = true;
     next_sequence = 0;
@@ -249,9 +242,10 @@ void before_exec() {
   if (join) pthread_join(worker, nullptr);
   Hold hold;
   for (auto& j : jobs) {
-    release_io(j);
+    release_buffer(j);
     j = {};
   }
+  pthread_cond_broadcast(&completed);
   running = false;
   next_sequence = 0;
 }

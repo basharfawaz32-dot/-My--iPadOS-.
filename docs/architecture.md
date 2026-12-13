@@ -27,13 +27,12 @@ app and links are structured, and where everything lives in the repository.
   `aio_read`/`aio_write` with zero priority and `SIGEV_NONE`, followed by polling
   `aio_error` and reaping with `aio_return`. The limit is 32 unreaped requests and
   1 MiB per request, returning `EAGAIN` when either limit is exceeded. The worker
-  holds its own file reference, snapshots submitted write data, and copies read
-  data out before publishing completion. Queued jobs are not inherited on fork,
-  and exec drops old jobs after any already-running I/O finishes. Closing the
-  submitting descriptor leaves already-submitted operations on the retained file
-  reference rather than implementing Darwin's cancel-and-wait-on-close behavior.
-  Private descriptor numbers are allocated from 2400 upward, and submitting returns
-  `EAGAIN` if the host's descriptor limit leaves no suitable number.
+  uses the original descriptor, snapshots submitted write data, and copies read
+  data out before publishing completion. Close or descriptor replacement waits
+  for its queued and running jobs to finish, without silently cancelling them.
+  Using the original descriptor avoids dropping POSIX record locks by closing a
+  private duplicate. Queued jobs are not inherited on fork, and exec drops old
+  jobs after any already-running I/O finishes.
   Notification, non-regular files, cancellation, suspend, sync and list operations return
   `ENOTSUP`; this is not full POSIX AIO.
 - **One-time shared cache preparation (`fwprep cache`).** Ahead of boots, the dyld shared

@@ -1286,7 +1286,6 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       int fd = static_cast<int>(a[0]);
       if (fd == kLogFd || fileport::is_endpoint(fd)) return Sys::fail(d::EBADF_);
       bsd_aio::FdMutation aio_fd(fd);
-      if (!aio_fd.allowed()) return Sys::fail(d::EBADF_);
       if (fd >= 0) {
         if (int err = kevent::fd_closed(fd)) return Sys::fail(err);
         net_fd_closed(fd);
@@ -1332,14 +1331,12 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_openat: case B_openat_nocancel: return do_open(static_cast<int64_t>(a[0]), a[1], static_cast<int>(a[2]), static_cast<int>(a[3]));
     case B_dup: {
       int fd = static_cast<int>(a[0]);
-      bsd_aio::FdMutation aio_fd(fd);
-      return aio_fd.allowed() ? duplicated(fd, dup(fd)) : Sys::fail(d::EBADF_);
+      return duplicated(fd, dup(fd));
     }
     case B_dup2: {
       int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), lo = -1;
       if (to == kLogFd || fileport::is_endpoint(to)) return Sys::fail(d::EBADF_);
-      bsd_aio::FdMutation aio_fd(from, to);
-      if (!aio_fd.allowed()) return Sys::fail(d::EBADF_);
+      bsd_aio::FdMutation aio_fd(from == to ? -1 : to);
       if (from != to && to >= 0 && fcntl(from, F_GETFD) >= 0) {
         if (int err = kevent::fd_closed(to)) return Sys::fail(err);
         net_fd_closed(to);
@@ -1354,8 +1351,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (flags & ~(d::O_CLOEXEC_ | d::O_CLOFORK_)) return Sys::fail(d::EINVAL_);
       if (from == to) return Sys::fail(d::EINVAL_);
       if (to == kLogFd || fileport::is_endpoint(to)) return Sys::fail(d::EBADF_);
-      bsd_aio::FdMutation aio_fd(from, to);
-      if (!aio_fd.allowed()) return Sys::fail(d::EBADF_);
+      bsd_aio::FdMutation aio_fd(to);
       if (to >= 0 && fcntl(from, F_GETFD) >= 0) {
         if (int err = kevent::fd_closed(to)) return Sys::fail(err);
         net_fd_closed(to);
@@ -1475,20 +1471,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
                              : host(readlink(hp, gp<char>(a[2]), a[3]));
     }
     case B_getdirentries64: return do_getdirentries64(a);
-    case B_fcntl: case B_fcntl_nocancel: {
-      int fd = static_cast<int>(a[0]), cmd = static_cast<int>(a[1]);
-      if (cmd == 0 || cmd == 67 || cmd == 2 || cmd == 4) {
-        // Keep the descriptor reserved across duplication / flag changes.
-        bsd_aio::FdMutation aio_fd(fd);
-        return aio_fd.allowed() ? do_fcntl(a) : Sys::fail(d::EBADF_);
-      }
-      {
-        bsd_aio::FdMutation aio_fd(fd);
-        if (!aio_fd.allowed()) return Sys::fail(d::EBADF_);
-      }
-      // F_SETLKW and the like can block. Do not hold the AIO table lock here.
-      return do_fcntl(a);
-    }
+    case B_fcntl: case B_fcntl_nocancel: return do_fcntl(a);
     case B_ioctl: {
       // isatty(): TIOCGETA. Answer "not a tty" except for real terminals.
       const uint32_t req = static_cast<uint32_t>(a[1]);

@@ -10,19 +10,16 @@ namespace idroid::bsd_aio {
 trap::Sys submit(uint64_t address, bool write);
 trap::Sys status(uint64_t address, bool reap);
 
-// Serialize guest close/dup of high descriptors with reserving/releasing AIO's
-// private descriptor references. Low descriptors don't require this lock.
+// Keep AIO from borrowing a descriptor during close or replacement. The guard
+// waits for jobs using that descriptor before the caller mutates it.
 class FdMutation {
  public:
-  explicit FdMutation(int fd, int other = -1);
+  explicit FdMutation(int fd);
   ~FdMutation();
   FdMutation(const FdMutation&) = delete;
   FdMutation& operator=(const FdMutation&) = delete;
-  bool allowed() const { return allowed_; }
-
  private:
   bool locked_;
-  bool allowed_;
 };
 
 void before_fork();

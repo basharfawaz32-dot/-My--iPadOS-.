@@ -60,6 +60,21 @@ static void bytes(struct aiocb *job, size_t expected) {
   CHECK(aio_return(job) == -1 && errno == EINVAL);
 }
 
+static void check_write_lock(int fd, short expected) {
+  pid_t parent = getpid(), child = fork();
+  CHECK(child >= 0);
+  if (child == 0) {
+    struct flock found = {.l_start = 13, .l_len = 3, .l_type = F_RDLCK, .l_whence = SEEK_SET};
+    CHECK(fcntl(fd, F_GETLK, &found) == 0);
+    CHECK(found.l_type == expected);
+    if (expected == F_WRLCK)
+      CHECK(found.l_pid == parent && found.l_start == 13 && found.l_len == 3);
+    _exit(0);
+  }
+  int status;
+  CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
 int main(int argc, char **argv) {
   if (argc == 3 &&
       (!strcmp(argv[1], "--after-exec") || !strcmp(argv[1], "--after-setexec"))) {
@@ -131,7 +146,7 @@ int main(int argc, char **argv) {
   bytes(&a, 0);
 
   a = control(readable, read_a, 3, 13);
-  CHECK(aio_read(&a) == 0 && completion(&a) == 0);
+  CHECK(aio_read(&a) == 0);
   pid_t child = fork();
   CHECK(child >= 0);
   if (child == 0) {
@@ -148,6 +163,25 @@ int main(int argc, char **argv) {
   size_t page = (size_t)getpagesize();
   void *bad = mmap(NULL, page, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
   CHECK(bad != MAP_FAILED);
+
+  // An internal close of any descriptor for this inode would drop this
+  // process's POSIX lock. AIO's own success and failure paths must not do so.
+  struct flock held = {.l_start = 13, .l_len = 3, .l_type = F_WRLCK, .l_whence = SEEK_SET};
+  CHECK(fcntl(readable, F_SETLK, &held) == 0);
+  a = control(readable, read_a, 3, 13);
+  CHECK(aio_read(&a) == 0);
+  bytes(&a, 3);
+  check_write_lock(readable, F_WRLCK);
+  if (restricted) {
+    a = control(readable, bad, 3, 13);
+    errno = 0;
+    CHECK(aio_write(&a) == -1 && errno == EFAULT);
+    check_write_lock(readable, F_WRLCK);
+  }
+  held.l_type = F_UNLCK;
+  CHECK(fcntl(readable, F_SETLK, &held) == 0);
+  check_write_lock(readable, F_UNLCK);
+
   a = control(readable, bad, 3, 13);
   CHECK(aio_read(&a) == 0 && completion(&a) == EFAULT);
   errno = EDOM;
@@ -156,8 +190,16 @@ int main(int argc, char **argv) {
   CHECK(aio_error(&a) == -1 && errno == EINVAL);
 
   // XNU is the reference for the shared cases. The compatibility limits,
-  // input checks and retained file reference are explicit platform choices.
+  // input checks and close/replacement behavior are explicit platform choices.
   if (restricted) {
+    int target = dup(readable), replacement = open("/dev/null", O_RDONLY);
+    CHECK(target >= 0 && replacement >= 0);
+    a = control(target, read_a, 3, 13);
+    CHECK(aio_read(&a) == 0 && dup2(replacement, target) == target);
+    bytes(&a, 3);
+    CHECK(memcmp(read_a, write_a, 3) == 0 && read(target, read_a, 3) == 0);
+    CHECK(close(target) == 0 && close(replacement) == 0);
+
     a = control(readonly, write_a, 3, 13);
     errno = 0;
     CHECK(aio_write(&a) == -1 && errno == EBADF);
