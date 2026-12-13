@@ -984,7 +984,9 @@ void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t 
   };
   // The app publishes the default network's DNS servers (NetworkLink): on Android the
   // resolver socket above is not connectable from an app UID, and there is no
-  // /etc/resolv.conf, so these are the only usable servers on phones.
+  // /etc/resolv.conf, so these are the only usable servers on phones. The companion
+  // app change withholds this file's servers while Private DNS is active on the
+  // default network, so strict Private DNS never falls back to plaintext UDP here.
   {
     char pathbuf[path::kMax + 32];
     snprintf(pathbuf, sizeof pathbuf, "%s/../network-dns", path::root());
