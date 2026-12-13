@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v14\n"
+const launchdPruneVersion = "p1-2-v15\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -174,11 +174,7 @@ var launchdDisabledLabels = []string{
 	"com.apple.devicecheckd",
 	"com.apple.adid",
 	"com.apple.amsengagementd",
-	"com.apple.amsaccountsd",
-	"com.apple.appstored",
-	"com.apple.itunesstored",
 	"com.apple.bookassetd",
-	"com.apple.jetpackassetd",
 	"com.apple.watchlistd",
 	"com.apple.videosubscriptionsd",
 	"com.apple.gamed",
@@ -298,6 +294,10 @@ var launchdDisabledLabels = []string{
 //	com.apple.generativeexperiencesd: Settings asks it for its providers and connects again
 //	without a pause where the service is missing: now and then Settings and launchd kept 1.7
 //	processors busy, also with Settings in the background.
+//	com.apple.amsaccountsd, com.apple.appstored, com.apple.itunesstored,
+//	com.apple.jetpackassetd: the App Store's. It looks up com.apple.xpc.amsaccountsd as it
+//	opens, and with these disabled the lookup fails ("No such process") and the store shows
+//	only that it cannot connect (issue #804). They start only when asked for.
 var launchdReenabledLabels = []string{
 	"com.apple.videocodecd",
 	"com.apple.nanoregistryd",
@@ -315,6 +315,10 @@ var launchdReenabledLabels = []string{
 	"com.apple.linkd",
 	"com.apple.intelligentroutingd",
 	"com.apple.generativeexperiencesd",
+	"com.apple.amsaccountsd",
+	"com.apple.appstored",
+	"com.apple.itunesstored",
+	"com.apple.jetpackassetd",
 }
 
 // Poster (wallpaper) AppExtensions removed from launchd.plist's AppExtensions table. None:
@@ -386,6 +390,16 @@ var launchdCoreKeepLabels = map[string]bool{
 	"dev.idroid.installd":                      true,
 }
 
+func validBinaryPlist(path string) bool {
+	raw, err := os.ReadFile(path)
+	if err != nil || len(raw) < 8 || string(raw[:8]) != "bplist00" {
+		return false
+	}
+	var doc map[string]any
+	_, err = plist.Unmarshal(raw, &doc)
+	return err == nil
+}
+
 // pruneLaunchdCache rewrites /System/Library/xpc/launchd.plist (the firmware's sole job
 // cache) from a preserved .orig copy: core daemons stay untouched, disabled daemons are
 // removed from LaunchDaemons (so launchd never registers their MachServices or spawns them
@@ -397,37 +411,42 @@ func pruneLaunchdCache(root string) error {
 	origPath := cachePath + ".orig"
 	stampPath := filepath.Join(xpcDir, ".launchd.pruned")
 
-	if _, err := os.Stat(cachePath); os.IsNotExist(err) {
+	_, cacheErr := os.Stat(cachePath)
+	_, origErr := os.Stat(origPath)
+	if os.IsNotExist(cacheErr) && os.IsNotExist(origErr) {
 		return nil
 	}
-	if _, err := os.Stat(origPath); err == nil {
-		if b, err := os.ReadFile(stampPath); err == nil && string(b) == launchdPruneVersion {
+	var raw []byte
+	var doc map[string]any
+	if origErr == nil {
+		if b, err := os.ReadFile(stampPath); err == nil && string(b) == launchdPruneVersion && validBinaryPlist(cachePath) {
 			return nil
 		}
-	} else if os.IsNotExist(err) {
-		origBytes, err := os.ReadFile(cachePath)
+		var err error
+		raw, err = os.ReadFile(origPath)
+		if err != nil {
+			return fmt.Errorf("read launchd.plist.orig: %w", err)
+		}
+		if _, err := plist.Unmarshal(raw, &doc); err != nil {
+			return fmt.Errorf("unmarshal launchd.plist: %w", err)
+		}
+	} else if os.IsNotExist(origErr) {
+		if cacheErr != nil {
+			return cacheErr
+		}
+		var err error
+		raw, err = os.ReadFile(cachePath)
 		if err != nil {
 			return fmt.Errorf("read launchd.plist: %w", err)
 		}
-		tmp := origPath + ".tmp"
-		if err := os.WriteFile(tmp, origBytes, 0o644); err != nil {
+		if _, err := plist.Unmarshal(raw, &doc); err != nil {
+			return fmt.Errorf("unmarshal launchd.plist: %w", err)
+		}
+		if err := writeFileAtomic(origPath, raw); err != nil {
 			return fmt.Errorf("backup launchd.plist: %w", err)
 		}
-		if err := os.Rename(tmp, origPath); err != nil {
-			os.Remove(tmp)
-			return fmt.Errorf("commit launchd.plist.orig: %w", err)
-		}
 	} else {
-		return err
-	}
-
-	raw, err := os.ReadFile(origPath)
-	if err != nil {
-		return fmt.Errorf("read launchd.plist.orig: %w", err)
-	}
-	var doc map[string]any
-	if _, err := plist.Unmarshal(raw, &doc); err != nil {
-		return fmt.Errorf("unmarshal launchd.plist: %w", err)
+		return origErr
 	}
 
 	watch := isWatch(root)

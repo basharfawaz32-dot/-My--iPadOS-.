@@ -157,9 +157,10 @@ func TestDNSJob(t *testing.T) {
 
 // `fwprep job` restores previously pruned jobs and extensions without a firmware install.
 // v7 predates eager chronod, v10 still disabled photoanalysisd, v11 siriactionsd and linkd,
-// v12 intelligentroutingd and generativeexperiencesd, and v13 kept the iPad's fairplayd.A2.
+// v12 intelligentroutingd and generativeexperiencesd, v13 kept the iPad's fairplayd.A2, and
+// v14 the App Store's daemons.
 func TestJobRepruneOldRoot(t *testing.T) {
-	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", ""} {
+	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", ""} {
 		name := strings.TrimSpace(stamp)
 		if name == "" {
 			name = "unstamped"
@@ -205,6 +206,8 @@ func repruneOldRoot(t *testing.T, stamp string) {
 	onDemand := []string{
 		"com.apple.photoanalysisd", "com.apple.siriactionsd", "com.apple.linkd",
 		"com.apple.intelligentroutingd", "com.apple.generativeexperiencesd",
+		"com.apple.amsaccountsd", "com.apple.appstored", "com.apple.itunesstored",
+		"com.apple.jetpackassetd",
 	}
 	jobKey := func(label string) string { return "/System/Library/LaunchDaemons/" + label + ".plist" }
 	original := map[string]any{
@@ -291,6 +294,53 @@ func repruneOldRoot(t *testing.T, stamp string) {
 	}
 	if b, _ := os.ReadFile(filepath.Join(xpc, ".launchd.pruned")); string(b) != launchdPruneVersion {
 		t.Errorf("stamp = %q", b)
+	}
+}
+
+func TestPruneLaunchdCacheRebuildsZeroedOrMissing(t *testing.T) {
+	root := t.TempDir()
+	xpc := filepath.Join(root, "System/Library/xpc")
+	if err := os.MkdirAll(xpc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cache := filepath.Join(xpc, "launchd.plist")
+	orig := map[string]any{
+		"LaunchDaemons": map[string]any{
+			"/System/Library/LaunchDaemons/com.apple.chronod.plist": map[string]any{
+				"Label":        "com.apple.chronod",
+				"RunAtLoad":    true,
+				"MachServices": map[string]any{"com.apple.chronod": true},
+			},
+		},
+		"AppExtensions": map[string]any{},
+	}
+	if err := writePlist(cache, orig); err != nil {
+		t.Fatal(err)
+	}
+	if err := pruneLaunchdCache(root); err != nil {
+		t.Fatalf("initial prune: %v", err)
+	}
+
+	// Zero-filled launchd.plist with matching .launchd.pruned stamp must rebuild from .orig.
+	if err := os.WriteFile(cache, make([]byte, 8192), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := pruneLaunchdCache(root); err != nil {
+		t.Fatalf("rebuild zeroed launchd.plist: %v", err)
+	}
+	if !validBinaryPlist(cache) {
+		t.Fatal("rebuilt launchd.plist is not a valid binary plist")
+	}
+
+	// Missing launchd.plist with intact .orig and matching stamp must also rebuild.
+	if err := os.Remove(cache); err != nil {
+		t.Fatal(err)
+	}
+	if err := pruneLaunchdCache(root); err != nil {
+		t.Fatalf("rebuild missing launchd.plist: %v", err)
+	}
+	if !validBinaryPlist(cache) {
+		t.Fatal("rebuilt missing launchd.plist is not a valid binary plist")
 	}
 }
 
