@@ -25,6 +25,7 @@
 #include <cstring>
 
 #include "darwin.h"
+#include "loader.h"
 #include "log.h"
 #include "memobj.h"
 #include "path.h"
@@ -64,10 +65,34 @@ const Mount kMounts[] = {
     {"/System/Cryptexes/OS", "apfs", "/dev/disk2s1", 0x1 | 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000, 0x1000004},
 };
 
+// macOS mounts: single writable APFS root "/" so firmlinked trees (/Users, /Library,
+// /private, /Applications) match statfs.f_mntonname and F_GETPATH_NOFIRMLINK without
+// split-volume firmlink mismatches; auxiliary volumes carry MNT_DONTBROWSE (0x100000).
+// Distinct fsid per mount (CarbonCore FileIDTree aborts on duplicate fsid).
+const Mount kMacMounts[] = {
+    {"/", "apfs", "/dev/disk0s1s1", 0x1000 | 0x4000 | 0x8000 | 0x800000, 0x1000001},
+    {"/dev", "devfs", "devfs", 0x1000 | 0x100000, 0x2000002},
+    {"/System/Volumes/Data", "apfs", "/dev/disk0s1s2", 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000 | 0x800000, 0x1000002},
+    {"/System/Volumes/Preboot", "apfs", "/dev/disk0s1s3", 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000 | 0x800000, 0x1000003},
+    {"/System/Cryptexes/OS", "apfs", "/dev/disk2s1", 0x1 | 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000, 0x1000004},
+};
+
+const Mount* active_mounts(int* count) {
+  if (d::g_macos_ssv) {
+    *count = sizeof kMacMounts / sizeof kMacMounts[0];
+    return kMacMounts;
+  }
+  *count = sizeof kMounts / sizeof kMounts[0];
+  return kMounts;
+}
+
 const Mount& mount_of(const char* guest) {
-  const Mount* best = &kMounts[0];
+  int n_mounts = 0;
+  const Mount* ms = active_mounts(&n_mounts);
+  const Mount* best = &ms[0];
   size_t best_len = 1;
-  for (const auto& m : kMounts) {
+  for (int i = 0; i < n_mounts; ++i) {
+    const auto& m = ms[i];
     size_t n = strlen(m.on);
     if (n > best_len && strncmp(guest, m.on, n) == 0 && (guest[n] == 0 || guest[n] == '/')) {
       best = &m;
@@ -115,18 +140,20 @@ int fd_guest_path(int fd, char* out) {
 }
 
 // (dirfd, path) -> host path, guest path.
-int at_path(int64_t dirfd, const char* g, bool follow, char* host_out, char* guest_out = nullptr) {
+int at_path(int64_t dirfd, const char* g, bool follow, char* host_out, char* guest_out = nullptr,
+            bool no_link_anywhere = false) {
   if (g[0] == '/' || static_cast<int32_t>(dirfd) == d::AT_FDCWD_)
-    return path::resolve(g, follow, host_out, guest_out);
+    return path::resolve(g, follow, host_out, guest_out, nullptr, no_link_anywhere);
   char base[path::kMax];
   if (int e = fd_guest_path(static_cast<int>(dirfd), base)) return e;
-  return path::resolve(g, follow, host_out, guest_out, base);
+  return path::resolve(g, follow, host_out, guest_out, base, no_link_anywhere);
 }
 
-int at(int64_t dirfd, uint64_t p, bool follow, char* host_out, char* guest_out = nullptr) {
+int at(int64_t dirfd, uint64_t p, bool follow, char* host_out, char* guest_out = nullptr,
+       bool no_link_anywhere = false) {
   const char* g = gstr(p);
   if (!g) return d::EFAULT_;
-  return at_path(dirfd, g, follow, host_out, guest_out);
+  return at_path(dirfd, g, follow, host_out, guest_out, no_link_anywhere);
 }
 
 // A path of the guest's as XNU's copyinstr takes it: EFAULT where it cannot be read,
@@ -273,19 +300,52 @@ uint32_t vnode_type(mode_t m) {
   return 0;
 }
 
+// Lock-free-across-fork (fsid, inode) -> guest path cache populated by getattrlist so
+// fsgetpath / fsgetpath_ext can resolve in-process NSURL bookmarks back to real paths.
+constexpr size_t kInoCacheSize = 512;
+struct InoCacheSlot {
+  std::atomic<uint32_t> seq{0};  // even = stable, odd = writing
+  uint64_t key = 0;
+  char path[256]{};
+};
+InoCacheSlot g_ino_cache[kInoCacheSize];
+
+uint64_t ino_key(int32_t fsid, uint64_t ino) {
+  return (static_cast<uint64_t>(static_cast<uint32_t>(fsid)) << 48) ^ ino;
+}
+
+void record_inode_path(int32_t fsid, uint64_t ino, const char* guest_path) {
+  if (!guest_path || guest_path[0] != '/' || ino <= 2) return;
+  size_t len = strlen(guest_path);
+  if (len >= sizeof(InoCacheSlot::path)) return;
+  uint64_t k = ino_key(fsid, ino);
+  InoCacheSlot& s = g_ino_cache[k % kInoCacheSize];
+  uint32_t v = s.seq.load(std::memory_order_relaxed);
+  if (v & 1) return;  // another thread is writing this slot
+  if (!s.seq.compare_exchange_strong(v, v + 1, std::memory_order_acquire)) return;
+  s.key = k;
+  memcpy(s.path, guest_path, len + 1);
+  s.seq.store(v + 2, std::memory_order_release);
+}
+
+constexpr uint64_t kFsoptNoFollow = 0x1, kFsoptUtimesNull = 0x400, kFsoptNoFollowAny = 0x800,
+                   kFsoptResolveBeneath = 0x1000;
+
 Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist, uint64_t buf,
-                   uint64_t size, uint64_t options, int fd = -1) {
+                   uint64_t size, uint64_t options, int fd = -1, bool dir_only = false) {
   uint32_t al[6];  // bitmapcount|reserved, common, vol, dir, file, fork
   memcpy(al, gp<uint8_t>(alist), 24);
   uint32_t common = al[1], vol = al[2], dir = al[3], file = al[4];
   ILOG(kTrap, "  getattrlist %s common %#x vol %#x dir %#x file %#x fork %#x opts %#llx size %llu", guest_path, common,
        vol, dir, file, al[5], (unsigned long long)options, (unsigned long long)size);
+  const bool nofollow = !dir_only && (options & (kFsoptNoFollow | kFsoptNoFollowAny)) != 0;
   struct stat st;
-  int r = fd >= 0 ? fstat(fd, &st) : (options & 1 /*FSOPT_NOFOLLOW*/) ? lstat(host_path, &st) : stat(host_path, &st);
+  int r = fd >= 0 ? fstat(fd, &st) : nofollow ? lstat(host_path, &st) : stat(host_path, &st);
   if (r != 0) return Sys::fail(d::err(errno));
+  if (dir_only && !S_ISDIR(st.st_mode)) return Sys::fail(d::ENOTDIR_);
   bool need_owner = (common & (0x8000u | 0x10000u)) != 0;
   bool need_mode = (common & 0x20000u) != 0;
-  d::apply_guest_mode(st, host_path, fd, !(options & 1), need_owner, need_mode);
+  d::apply_guest_mode(st, host_path, fd, !nofollow, need_owner, need_mode);
   bool returned = common & 0x80000000u;
   const uint32_t kCmnKnown = 0x7FFFFFFFu, kDirKnown = 0x3F, kFileKnown = 0x37FF & ~0x800u;
   uint32_t vol_known = 0x80000000u | 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100 |
@@ -330,11 +390,37 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   if (error_packed) o.put32(0);
   const char* name = strrchr(guest_path, '/');
   name = name && name[1] ? name + 1 : guest_path;
-  const Mount& mnt = mount_of(guest_path);
+  Mount mnt = mount_of(guest_path);
+  bool sealed_sys = strcmp(mnt.on, "/") == 0 && d::is_macos_sealed_guest_path(guest_path);
+  if (sealed_sys) mnt.flags |= 0x1u | 0x40000000u;  // MNT_RDONLY | MNT_SNAPSHOT
   // A volume's root directory is object 2 (its parent 1), as on APFS: callers walk up
   // through parent ids until they meet it.
   bool vol_root = strcmp(guest_path, mnt.on) == 0 || (!guest_path[0] && !mnt.on[1]);
-  if (vol_root) st.st_ino = 2;
+  if (vol_root)
+    st.st_ino = 2;
+  else
+    record_inode_path(mnt.fsid, st.st_ino, guest_path);
+  uint64_t parent_ino = vol_root ? 1 : 2;
+  if (!vol_root && (rc & (0x80u | 0x4000000u))) {
+    const char* slash = strrchr(guest_path, '/');
+    if (slash && slash > guest_path) {
+      char pg[path::kMax], ph[path::kMax];
+      size_t plen = static_cast<size_t>(slash - guest_path);
+      if (plen < sizeof pg) {
+        memcpy(pg, guest_path, plen);
+        pg[plen] = 0;
+        if (strcmp(pg, mnt.on) == 0) {
+          parent_ino = 2;
+        } else if (path::resolve(pg, true, ph) == 0) {
+          struct stat pst{};
+          if (stat(ph, &pst) == 0) {
+            parent_ino = pst.st_ino;
+            record_inode_path(mnt.fsid, parent_ino, pg);
+          }
+        }
+      }
+    }
+  }
   auto ts = [&](const struct timespec& t) { int64_t v[2] = {t.tv_sec, t.tv_nsec}; o.put(v, 16); };
   for (int b = 0; b < 31; ++b) {
     if (!(rc & (1u << b))) continue;
@@ -345,7 +431,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
       case 0x8: o.put32(vnode_type(st.st_mode)); break;
       case 0x10: o.put32(29 /*VT_APFS*/); break;
       case 0x20: case 0x40: o.put64(st.st_ino); break;
-      case 0x80: o.put64(vol_root ? 1 : 2); break;
+      case 0x80: o.put64(parent_ino); break;
       case 0x100: o.put32(0); break;
       case 0x200: ts(st.st_ctim); break;
       case 0x400: ts(st.st_mtim); break;
@@ -356,13 +442,13 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
       case 0x8000: o.put32(st.st_uid); break;   // owner
       case 0x10000: o.put32(st.st_gid); break;  // group
       case 0x20000: o.put32(st.st_mode & 0177777); break;  // ACCESSMASK: va_mode, type bits included
-      case 0x40000: o.put32(d::get_guest_flags(fd >= 0 ? nullptr : host_path, fd, !(options & 1))); break;
+      case 0x40000: o.put32(d::get_guest_flags(fd >= 0 ? nullptr : host_path, fd, !nofollow)); break;
       case 0x80000: case 0x100000: o.put32(0); break;
       case 0x200000: o.put32(7); break;  // user access: R|W|X
       case 0x400000: o.ref("", 0); break;
       case 0x800000: case 0x1000000: { uint8_t z[16] = {}; o.put(z, 16); break; }
       case 0x2000000: o.put64(st.st_ino); break;
-      case 0x4000000: o.put64(vol_root ? 1 : 2); break;
+      case 0x4000000: o.put64(parent_ino); break;
       case 0x8000000: o.ref(guest_path, static_cast<uint32_t>(strlen(guest_path) + 1)); break;
       case 0x10000000: ts(st.st_ctim); break;
       case 0x20000000: break;  // placed first, above
@@ -394,17 +480,24 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
         case 0x80: o.put32(1 << 20); break;
         case 0x100: case 0x200: case 0x400: case 0x800: o.put32(0); break;
         case 0x1000: o.ref(mnt.on, static_cast<uint32_t>(strlen(mnt.on) + 1)); break;
-        case 0x2000: o.ref("Data", 5); break;
+        case 0x2000: {
+          const char* vn = (d::g_macos_ssv && mnt.fsid == 0x1000001) ? "Macintosh HD" : "Data";
+          o.ref(vn, static_cast<uint32_t>(strlen(vn) + 1));
+          break;
+        }
         case 0x4000: o.put32(mnt.flags); break;
         case 0x8000: o.ref(mnt.from, static_cast<uint32_t>(strlen(mnt.from) + 1)); break;
         case 0x10000: o.put64(0); break;
         case 0x20000: {
           // capabilities: format, interfaces (valid masks then values)
           // As APFS on iOS: persistent ids, symlinks, hard links, sparse, zero runs, case
-          // sensitive and preserving, fast statfs, 2TB, hidden files, path from id,
-          // decmpfs, 64-bit ids; getattrlist, readdirattr, renames, locks, xattrs, clone.
-          uint32_t caps[8] = {0x1 | 0x2 | 0x4 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 | 0x2000 | 0x4000 |
-                                  0x10000 | 0x20000,
+          // sensitive and preserving, fast statfs, 2TB, hidden files, decmpfs, 64-bit ids.
+          // Omit VOL_CAP_FMT_PATH_FROM_ID (0x4000) on macOS where ATTR_CMN_PARENTID returns 2
+          // so LaunchServices and NSURL bookmarks store real paths instead of collapsing to "/".
+          const uint32_t fmt_caps = 0x1 | 0x2 | 0x4 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 |
+                                    0x2000 | (d::g_macos_ssv ? 0u : 0x4000u) | 0x10000 | 0x20000 |
+                                    (sealed_sys ? 0x02000000u /*VOL_CAP_FMT_SEALED*/ : 0u);
+          uint32_t caps[8] = {fmt_caps,
                               0x2 | 0x8 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 | 0x4000 | 0x10000 | 0x40000 |
                                   0x80000,
                               0, 0, 0xffffffffu, 0xffffffffu, 0, 0};
@@ -443,7 +536,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
           o.put32(n);
           break;
         }
-        case 0x4: o.put32(0); break;
+        case 0x4: o.put32(vol_root ? 1 : 0); break;
         case 0x8: o.put64(static_cast<uint64_t>(st.st_blocks) * 512); break;
         case 0x10: o.put32(4096); break;
         case 0x20: o.put64(static_cast<uint64_t>(st.st_size)); break;
@@ -469,7 +562,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
     }
   }
   uint32_t total = o.var;
-  if (o.overflow && !(options & 0x8 /*FSOPT_REPORT_FULLSIZE*/)) total = static_cast<uint32_t>(size);
+  if (o.overflow && !(options & 0x4 /*FSOPT_REPORT_FULLSIZE*/)) total = static_cast<uint32_t>(size);
   if (size >= 4) memcpy(gp<uint8_t>(buf), &total, 4);
   return Sys::ok();
 }
@@ -487,14 +580,13 @@ int xattr_name(const char* darwin_name, char* out, size_t cap) {
 // options (FSOPT_*).
 constexpr uint32_t kCmnSet = 0x51C7FF00u, kCmnVolSet = 0x00006700u, kVolSet = 0x80002000u, kFileSet = 0x20u;
 constexpr uint64_t kAttrMaxBuffer = 8192;
-constexpr uint64_t kFsoptNoFollow = 0x1, kFsoptUtimesNull = 0x400, kFsoptNoFollowAny = 0x800,
-                   kFsoptResolveBeneath = 0x1000;
-// The two restrictions a lookup can carry (no symbolic link on the way, nothing outside the
-// starting directory) are not ones ikernel can keep: a path is resolved to a host path
+// Not following a link, which FSOPT_NOFOLLOW and FSOPT_NOFOLLOW_ANY ask for, is done below.
+// The other restriction a lookup can carry - nothing outside the starting directory,
+// FSOPT_RESOLVE_BENEATH - is not one ikernel can keep: a path is resolved to a host path
 // here (path::resolve) and the host then looks that up again for each operation, so what
-// was checked is not held until the file is changed. A call that asks for one is refused
+// was checked is not held until the file is changed. A call that asks for it is refused
 // before anything is looked at, not answered as if the restriction held.
-constexpr uint64_t kFsoptRestrictedLookup = kFsoptNoFollowAny | kFsoptResolveBeneath;
+constexpr uint64_t kFsoptRestrictedLookup = kFsoptResolveBeneath;
 
 // Whether the caller may write the file, by the guest's owner and mode of it (the host's
 // say nothing: every guest user is the one host user).
@@ -684,9 +776,27 @@ Sys do_setattrlist(int held, uint64_t alist, uint64_t buf, uint64_t size, uint64
 // Returns true if n is one of the calls here, with its result in *out.
 // The mount point of the volume with this fsid (nullptr: none).
 const char* mount_point(int32_t fsid) {
-  for (const auto& m : kMounts)
-    if (m.fsid == fsid) return m.on;
+  int n_mounts = 0;
+  const Mount* ms = active_mounts(&n_mounts);
+  for (int i = 0; i < n_mounts; ++i)
+    if (ms[i].fsid == fsid) return ms[i].on;
   return nullptr;
+}
+
+bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap) {
+  if (ino <= 2) return false;
+  uint64_t k = ino_key(fsid, ino);
+  const InoCacheSlot& s = g_ino_cache[k % kInoCacheSize];
+  uint32_t v1 = s.seq.load(std::memory_order_acquire);
+  if ((v1 & 1) || s.key != k) return false;
+  char tmp[sizeof(InoCacheSlot::path)];
+  memcpy(tmp, s.path, sizeof tmp);
+  std::atomic_thread_fence(std::memory_order_acquire);
+  if (s.seq.load(std::memory_order_relaxed) != v1) return false;
+  size_t len = strnlen(tmp, sizeof tmp - 1);
+  if (len == 0 || len + 1 > cap) return false;
+  memcpy(out, tmp, len + 1);
+  return true;
 }
 
 int32_t volume_dev(const char* host_path) {
@@ -718,17 +828,21 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         if ((e = fd_guest_path(static_cast<int>(a[0]), gpath))) { *out = Sys::fail(e); return true; }
         path::resolve(gpath, true, hp);
       }
-      fill_statfs(mount_of(gpath), hp, gp<uint8_t>(a[1]));
+      Mount m = mount_of(gpath);
+      if (strcmp(m.on, "/") == 0 && d::is_macos_sealed_guest_path(gpath))
+        m.flags |= 0x1u | 0x40000000u;  // MNT_RDONLY | MNT_SNAPSHOT
+      fill_statfs(m, hp, gp<uint8_t>(a[1]));
       *out = Sys::ok();
       return true;
     }
     case B_getfsstat64: {
-      constexpr int kCount = sizeof kMounts / sizeof kMounts[0];
-      if (!a[0]) { *out = Sys::ok(kCount); return true; }
+      int n_mounts = 0;
+      const Mount* ms = active_mounts(&n_mounts);
+      if (!a[0]) { *out = Sys::ok(static_cast<uint64_t>(n_mounts)); return true; }
       int max = static_cast<int>(a[1] / 2168), k = 0;
-      for (; k < kCount && k < max; ++k) {
-        path::resolve(kMounts[k].on, true, hp);
-        fill_statfs(kMounts[k], hp, gp<uint8_t>(a[0] + k * 2168ull));
+      for (; k < n_mounts && k < max; ++k) {
+        path::resolve(ms[k].on, true, hp);
+        fill_statfs(ms[k], hp, gp<uint8_t>(a[0] + k * 2168ull));
       }
       *out = Sys::ok(static_cast<uint64_t>(k));
       return true;
@@ -736,6 +850,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_mkdir: case B_mkdirat: {
       bool isat = n == B_mkdirat;
       if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], false, hp))) { *out = Sys::fail(e); return true; }
+      if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       uint32_t want = static_cast<uint32_t>(a[isat ? 2 : 1]) & 07777;
       if (mkdir(hp, want | 0700) != 0) { *out = Sys::fail(d::err(errno)); return true; }
       if ((want & 0700) != 0700) d::set_guest_mode(hp, -1, want);
@@ -756,6 +871,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         return true;
       }
       if ((e = at(static_cast<int64_t>(a[byfd ? 1 : 2]), a[byfd ? 2 : 3], false, hp2))) { *out = Sys::fail(e); return true; }
+      if (d::is_macos_sealed_host_path(hp2)) { *out = Sys::fail(d::EROFS_); return true; }
       struct stat st;
       if (lstat(hp2, &st) == 0) { *out = Sys::fail(d::EEXIST_); return true; }
       // Only root keeps the source's owners; anyone else owns the copy.
@@ -766,21 +882,24 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     }
     case B_rmdir:
       if ((e = path::resolve(gstr(a[0]), false, hp))) { *out = Sys::fail(e); return true; }
+      if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
       *out = host(rmdir(hp));
       return true;
     case B_unlink: case B_unlinkat: {
       bool isat = n == B_unlinkat;
       if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], false, hp))) { *out = Sys::fail(e); return true; }
+      if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       bool rmd = isat && (a[2] & d::AT_REMOVEDIR_);
       if (rmd) ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
-      *out = host(rmd ? rmdir(hp) : unlink(hp));
+      *out = host(rmd ? rmdir(hp) : path::unlink_file(hp));
       return true;
     }
     case B_rename: case B_renameat: case B_renameatx_np: {
       bool isat = n != B_rename;
       int64_t fd1 = isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, fd2 = isat ? static_cast<int64_t>(a[2]) : d::AT_FDCWD_;
       if ((e = at(fd1, a[isat ? 1 : 0], false, hp)) || (e = at(fd2, a[isat ? 3 : 1], false, hp2))) { *out = Sys::fail(e); return true; }
+      if (d::is_macos_sealed_host_path(hp) || d::is_macos_sealed_host_path(hp2)) { *out = Sys::fail(d::EROFS_); return true; }
       uint32_t fl = n == B_renameatx_np ? static_cast<uint32_t>(a[4]) : 0;
       // RENAME_SWAP 0x2 / RENAME_EXCL 0x4 -> Linux RENAME_EXCHANGE / RENAME_NOREPLACE
       unsigned lf = (fl & 0x2 ? 2u : 0u) | (fl & 0x4 ? 1u : 0u);
@@ -792,6 +911,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       uint64_t target = a[0], lp = n == B_symlink ? a[1] : a[2];
       int64_t fd = n == B_symlink ? d::AT_FDCWD_ : static_cast<int64_t>(a[1]);
       if ((e = at(fd, lp, false, hp))) { *out = Sys::fail(e); return true; }
+      if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       *out = host(symlink(gstr(target), hp));
       return true;
     }
@@ -799,13 +919,20 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       bool isat = n == B_linkat;
       if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], true, hp)) ||
           (e = at(isat ? static_cast<int64_t>(a[2]) : d::AT_FDCWD_, a[isat ? 3 : 1], false, hp2))) { *out = Sys::fail(e); return true; }
-      *out = host(link(hp, hp2));
+      if (d::is_macos_sealed_host_path(hp2)) { *out = Sys::fail(d::EROFS_); return true; }
+      if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EXDEV_); return true; }
+      if (link(hp, hp2) == 0) *out = Sys::ok();
+      else {
+        e = path::link_fallback(hp, hp2, errno);
+        *out = e ? Sys::fail(d::err(e)) : Sys::ok();
+      }
       return true;
     }
     case B_chmod_extended: {
       // (path, uid, gid, mode, xsecurity): -1 leaves an id or the mode alone; ACLs are
       // not kept.
       if ((e = at(d::AT_FDCWD_, a[0], true, hp))) { *out = Sys::fail(e); return true; }
+      if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       int r = 0;
       if (static_cast<int32_t>(a[3]) != -1) r = d::set_guest_mode(hp, -1, static_cast<uint32_t>(a[3]));
       *out = r ? Sys::fail(r) : Sys::ok();
@@ -841,9 +968,9 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         *out = Sys::fail(d::EPERM_);
         return true;
       }
-      d::set_owner(fd >= 0 ? nullptr : hp, fd, uid == 0xffffffffu ? st.st_uid : uid,
-                   gid == 0xffffffffu ? st.st_gid : gid, follow);
-      *out = Sys::ok();
+      int err_own = d::set_owner(fd >= 0 ? nullptr : hp, fd, uid == 0xffffffffu ? st.st_uid : uid,
+                                 gid == 0xffffffffu ? st.st_gid : gid, follow);
+      *out = err_own ? Sys::fail(err_own) : Sys::ok();
       return true;
     }
     case B_chflags: {
@@ -866,16 +993,23 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         tv[1] = {v[2], static_cast<suseconds_t>(v[3])};
         tp = tv;
       }
-      if (n == B_futimes) { *out = host(futimes(static_cast<int>(a[0]), tp)); return true; }
+      if (n == B_futimes) {
+        if (d::is_macos_sealed_fd(static_cast<int>(a[0]))) { *out = Sys::fail(d::EROFS_); return true; }
+        *out = host(futimes(static_cast<int>(a[0]), tp));
+        return true;
+      }
       if ((e = path::resolve(gstr(a[0]), true, hp))) { *out = Sys::fail(e); return true; }
+      if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       *out = host(utimes(hp, tp));
       return true;
     }
     case B_truncate:
       if ((e = path::resolve(gstr(a[0]), true, hp))) { *out = Sys::fail(e); return true; }
+      if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       *out = host(truncate(hp, static_cast<off_t>(a[1])));
       return true;
     case B_ftruncate:
+      if (d::is_macos_sealed_fd(static_cast<int>(a[0]))) { *out = Sys::fail(d::EROFS_); return true; }
       if (is_log_file(static_cast<int>(a[0]))) {
         logf("ikernel: pid %d (%s) truncates the kernel log (fd %d): refused", proc::self_pid(), g_exe_path,
              static_cast<int>(a[0]));
@@ -896,6 +1030,15 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_fchdir:
       if ((e = fd_guest_path(static_cast<int>(a[0]), gpath))) { *out = Sys::fail(e); return true; }
       *out = (e = path::chdir(gpath)) ? Sys::fail(e) : Sys::ok();
+      return true;
+    // The calling thread's own working directory; fd -1 gives it the process's again.
+    case B___pthread_chdir:
+      *out = (e = path::chdir(gstr(a[0]), true)) ? Sys::fail(e) : Sys::ok();
+      return true;
+    case B___pthread_fchdir:
+      if (static_cast<int>(a[0]) == -1) { path::thread_cwd_clear(); *out = Sys::ok(); return true; }
+      if ((e = fd_guest_path(static_cast<int>(a[0]), gpath))) { *out = Sys::fail(e); return true; }
+      *out = (e = path::chdir(gpath, true)) ? Sys::fail(e) : Sys::ok();
       return true;
     case B_pipe: {
       int fds[2];
@@ -985,6 +1128,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_umask: *out = Sys::ok(umask(static_cast<mode_t>(a[0]))); return true;
     case B_mkfifo:
       if ((e = path::resolve(gstr(a[0]), false, hp))) { *out = Sys::fail(e); return true; }
+      if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       *out = host(mkfifo(hp, static_cast<mode_t>(a[1])));
       return true;
     case B_pathconf: case B_fpathconf: {
@@ -1003,8 +1147,17 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       }
       bool isat = n == B_getattrlistat;
       uint64_t opts = isat ? a[5] : a[4];
-      if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], !(opts & 1), hp, gpath))) { *out = Sys::fail(e); return true; }
-      *out = do_getattrlist(hp, gpath, a[isat ? 2 : 1], a[isat ? 3 : 2], a[isat ? 4 : 3], opts);
+      const char* gpth = gstr(a[isat ? 1 : 0]);
+      if (!gpth) { *out = Sys::fail(d::EFAULT_); return true; }
+      size_t len = strlen(gpth);
+      // A path that ends in a slash names a directory: a link there must be followed (and
+      // fails with ELOOP under "/.nofollow/" or FSOPT_NOFOLLOW_ANY).
+      const bool dir_only = len > 0 && gpth[len - 1] == '/';
+      const bool follow = dir_only || !(opts & (kFsoptNoFollow | kFsoptNoFollowAny));
+      const bool no_links = (opts & kFsoptNoFollowAny) != 0;
+      if ((e = at_path(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, gpth, follow, hp,
+                       gpath, no_links))) { *out = Sys::fail(e); return true; }
+      *out = do_getattrlist(hp, gpath, a[isat ? 2 : 1], a[isat ? 3 : 2], a[isat ? 4 : 3], opts, -1, dir_only);
       return true;
     }
     case B_setattrlist: case B_setattrlistat: case B_fsetattrlist: {
@@ -1018,6 +1171,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         char link[32], target[8];
         snprintf(link, sizeof link, "/proc/self/fd/%d", held);
         if (readlink(link, target, sizeof target) > 0 && target[0] != '/') *out = Sys::fail(d::EINVAL_);
+        else if (d::is_macos_sealed_fd(held)) *out = Sys::fail(d::EROFS_);
         else *out = do_setattrlist(held, a[1], a[2], a[3], a[4]);
         close(held);
         return true;
@@ -1037,7 +1191,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // anything else is ENOTDIR (the resolver drops the slash).
       size_t len = strlen(name);
       const bool dir_only = len > 0 && name[len - 1] == '/';
-      const bool follow = dir_only || !(opts & kFsoptNoFollow);
+      bool follow = dir_only || !(opts & (kFsoptNoFollow | kFsoptNoFollowAny));
       // A relative path starts from a directory: a descriptor of anything else is ENOTDIR,
       // before ".." could make a sibling's name of the file's own.
       if (name[0] != '/' && static_cast<int32_t>(dirfd) != d::AT_FDCWD_) {
@@ -1045,7 +1199,11 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         if (fstat(static_cast<int>(dirfd), &ds) != 0) { *out = Sys::fail(d::EBADF_); return true; }
         if (!S_ISDIR(ds.st_mode)) { *out = Sys::fail(d::ENOTDIR_); return true; }
       }
-      if ((e = at_path(dirfd, name, follow, hp))) { *out = Sys::fail(e); return true; }
+      // FSOPT_NOFOLLOW_ANY refuses a link anywhere in the path, not only in the last
+      // component: the resolver answers ELOOP for one in the middle.
+      const bool no_links = (opts & kFsoptNoFollowAny) != 0;
+      if ((e = at_path(dirfd, name, follow, hp, nullptr, no_links))) { *out = Sys::fail(e); return true; }
+      if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       // The file itself, held from here to the last change (do_setattrlist).
       int held = open(hp, O_PATH | O_CLOEXEC | (follow ? 0 : O_NOFOLLOW) | (dir_only ? O_DIRECTORY : 0));
       if (held < 0) { *out = Sys::fail(d::err(errno)); return true; }
@@ -1204,10 +1362,14 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       char nm[256];
       if ((e = xattr_name(gstr(a[1]), nm, sizeof nm))) { *out = Sys::fail(e); return true; }
       int r;
-      if (n == B_fsetxattr) r = fsetxattr(static_cast<int>(a[0]), nm, gp<void>(a[2]), a[3], 0);
-      else {
+      if (n == B_fsetxattr) {
+        if (d::is_macos_sealed_fd(static_cast<int>(a[0]))) { *out = Sys::fail(d::EROFS_); return true; }
+        r = fsetxattr(static_cast<int>(a[0]), nm, gp<void>(a[2]), a[3], 0);
+      } else {
         if ((e = path::resolve(gstr(a[0]), !(a[5] & 1), hp))) { *out = Sys::fail(e); return true; }
-        r = setxattr(hp, nm, gp<void>(a[2]), a[3], 0);
+        if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
+        r = (a[5] & 1) ? lsetxattr(hp, nm, gp<void>(a[2]), a[3], 0)
+                       : setxattr(hp, nm, gp<void>(a[2]), a[3], 0);
       }
       *out = (r < 0 && (errno == ENOTSUP || errno == EOPNOTSUPP)) ? Sys::ok() : host(r);
       return true;
@@ -1216,23 +1378,25 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       char nm[256];
       if ((e = xattr_name(gstr(a[1]), nm, sizeof nm))) { *out = Sys::fail(e); return true; }
       int r;
-      if (n == B_fremovexattr) r = fremovexattr(static_cast<int>(a[0]), nm);
-      else {
-        if ((e = path::resolve(gstr(a[0]), true, hp))) { *out = Sys::fail(e); return true; }
-        r = removexattr(hp, nm);
+      if (n == B_fremovexattr) {
+        if (d::is_macos_sealed_fd(static_cast<int>(a[0]))) { *out = Sys::fail(d::EROFS_); return true; }
+        r = fremovexattr(static_cast<int>(a[0]), nm);
+      } else {
+        // (path, name, options): XATTR_NOFOLLOW 0x1 asks for the link itself.
+        if ((e = path::resolve(gstr(a[0]), !(a[2] & 1), hp))) { *out = Sys::fail(e); return true; }
+        if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
+        r = (a[2] & 1) ? lremovexattr(hp, nm) : removexattr(hp, nm);
       }
       if (r < 0 && (errno == ENODATA || errno == ENOTSUP || errno == EOPNOTSUPP)) { *out = Sys::fail(d::ENOATTR_); return true; }
       *out = host(r);
       return true;
     }
     case B_listxattr: case B_flistxattr: *out = Sys::ok(0); return true;
-    case B_setsid:
-      setsid();  // best effort on the host; the guest always becomes a session leader
-      *out = Sys::ok(static_cast<uint64_t>(proc::self_pid()));
-      return true;
-    case B_getsid: *out = Sys::ok(static_cast<uint64_t>(a[0] ? a[0] : 1)); return true;
-    case B_setpgid: *out = Sys::ok(); return true;
-    case B_getpgid: case B_getpgrp: *out = Sys::ok(proc::kProcessGroup); return true;
+    case B_setsid: *out = proc::setsid(); return true;
+    case B_getsid: *out = proc::getsid(static_cast<int32_t>(a[0])); return true;
+    case B_setpgid: *out = proc::setpgid(static_cast<int32_t>(a[0]), static_cast<int32_t>(a[1])); return true;
+    case B_getpgid: *out = proc::getpgid(static_cast<int32_t>(a[0])); return true;
+    case B_getpgrp: *out = proc::getpgid(0); return true;
     case B_setuid: case B_seteuid: case B_setgid: case B_setegid:
     case B_setreuid: case B_setregid: {
       // XNU's rules: the superuser sets any id (setuid/setgid set all three); others
@@ -1296,8 +1460,11 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     case B_getpriority: *out = Sys::ok(0); return true;
     case B_setpriority: *out = Sys::ok(); return true;
-    case B_mount: case B_unmount:
-      ILOG(kMissing, "%s %s: pretended", bsd_name(n), n == B_mount ? gstr(a[1]) : gstr(a[0]));
+    case B_mount: case B_unmount: case B_fmount: case B_funmount:
+      if (n == B_mount || n == B_unmount)
+        ILOG(kMissing, "%s %s: pretended", bsd_name(n), n == B_mount ? gstr(a[1]) : gstr(a[0]));
+      else
+        ILOG(kMissing, "%s fd %lld: pretended", bsd_name(n), (long long)a[n == B_fmount ? 1 : 0]);
       *out = Sys::ok();
       return true;
     default:

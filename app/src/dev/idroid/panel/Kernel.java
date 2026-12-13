@@ -3,6 +3,7 @@
 package dev.idroid.panel;
 
 import android.content.Context;
+import android.os.PowerManager;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.util.Log;
@@ -26,6 +27,7 @@ final class Kernel {
      * PanelLink.PORT, unless another program had that pair when the system was booted (#114).
      */
     static volatile int panelPort = PanelLink.PORT;
+    static volatile BootStats stats;
     private static Process process;  // the first ikernel process (launchd), if this app process started it
     private static volatile int generation;  // one more for each boot, to tell a watcher its boot is gone
     private static final Object bootLock = new Object();  // a boot beginning and a watcher reporting do not cross
@@ -48,12 +50,16 @@ final class Kernel {
     static synchronized State boot(Context c) {
         if (!hasFirmware(c)) return State.NO_FIRMWARE;
         if (process != null && process.isAlive()) return State.RUNNING;
+        ExitReport.finish();
+        NetworkLink.start(c, home(c));
         panelPort = savedPort(c);  // of a system an earlier app process booted
         if (panelAnswers()) return State.RUNNING;
         synchronized (bootLock) {
             killAll();  // what is left of a boot that no longer serves the panel
             ++generation;  // a watcher of the last boot's end belongs to that one, not this
         }
+        BootStats boot = new BootStats(android.os.SystemClock.elapsedRealtime(), DisplayLink.frames());
+        stats = boot;
         File home = home(c);
         java.util.List<String> extra = lines(new File(home, "ikernel.args"));
         Integer override = overridePort(extra);
@@ -70,10 +76,33 @@ final class Kernel {
         cmd.add(TorchLink.socketPath(c).getPath());
         GuestFiles.install(c, new File(home, "root"));  // the speaker's driver, the app installer, an 8-bit framebuffer
         // Hardware rendering, where the GPU's host starts.
-        boolean phone = Device.current(c) == Device.PHONE;
-        java.util.List<String> gpu = Gpu.start(c, home);
+        Device device = Device.current(c);
+        PhoneDisplay display = null;
+        if (device == Device.PHONE) {
+            android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
+            int quality = prefs.getInt(PhoneDisplay.SCALE, 3);
+            // 只在启动时读取一次，保证内核与 GPU 使用同一个分辨率。
+            PowerManager power = quality == PhoneDisplay.AUTO ? c.getSystemService(PowerManager.class) : null;
+            try {
+                display = new PhoneDisplay(prefs.getInt(PhoneDisplay.WIDTH, 390), quality,
+                        power != null && power.isPowerSaveMode()).effective(extra);
+            } catch (IllegalArgumentException e) {
+                return launchFailed(c, boot, "Invalid phone display option", e);
+            }
+            if (display != null && !extra.contains("--phone-display")) {
+                cmd.add("--phone-display");
+                cmd.add(display.spec());
+            }
+        } else if (device == Device.MAC) {
+            int[] geom = Device.macPanelGeometry(c);
+            cmd.add("--panel");
+            cmd.add(geom[0] + "x" + geom[1] + "@" + geom[2]);
+            cmd.add("--touch-rotate");
+            cmd.add("0");
+        }
+        java.util.List<String> gpu = Gpu.start(c, home, display);
         cmd.addAll(gpu);
-        if (phone && gpu.isEmpty()) {
+        if (device.ios() && gpu.isEmpty()) {
             // Drawn on the CPU, going Home from an app can abort backboardd ("found !=
             // slist->end ()", push_surface, ogl-context.cpp, under
             // CA::OGL::AsynchronousNode::retain_surface), and SpringBoard starts again. It
@@ -90,22 +119,39 @@ final class Kernel {
             cmd.add(String.valueOf(port));
         }
         cmd.addAll(extra);
+        boolean requestsGpu = BootStats.requestsGpu(cmd);
         java.util.List<String> program = lines(new File(home, "ikernel.run"));
         if (program.isEmpty()) cmd.add("/sbin/launchd"); else cmd.addAll(program);
+        File ended = new File(home, "ikernel.reboot");
+        ended.delete();  // what an earlier system said as it ended
+        final int thisBoot = generation;
         try {
             process = new ProcessBuilder(cmd)
                     .directory(home)
                     .redirectErrorStream(true)
                     .redirectOutput(new File(home, "ikernel.log"))
                     .start();
+            synchronized (boot) {
+                boot.launched = android.os.SystemClock.elapsedRealtime();
+                boot.child = process;
+                boot.gpu = requestsGpu;
+            }
+            ExitReport.watch(c, process);
             panelPort = port;
             savePort(c, port);
             Log.i(TAG, "booted: " + ikernel);
+            watchEnd(c.getApplicationContext(), process, ended, thisBoot);
             return State.RUNNING;
         } catch (IOException e) {
-            Log.e(TAG, "cannot start ikernel", e);
-            return State.FAILED;
+            return launchFailed(c, boot, "cannot start ikernel", e);
         }
+    }
+
+    private static State launchFailed(Context c, BootStats boot, String reason, Exception e) {
+        synchronized (boot) { boot.failed = true; }
+        ExitReport.save(c, 0, 0, 0);
+        Log.e(TAG, reason, e);
+        return State.FAILED;
     }
 
     /**
@@ -204,7 +250,10 @@ final class Kernel {
      */
     static synchronized void switchTo(Context c, Device d) {
         if (process == null) panelPort = savedPort(c);
+        BackgroundService.stop();
+        ExitReport.finish();
         killAll();
+        stats = null;
         process = null;
         // The processes are ending, not ended: until the old system's panel link is gone a
         // boot would take it for a running system of the new device and start nothing.
@@ -214,10 +263,76 @@ final class Kernel {
         Device.select(c, d);
     }
 
+    /** Finish a requested restart even if its activity goes away while the guest stops. */
+    static synchronized void restartPhone(Context c) {
+        if (Device.current(c) != Device.PHONE || !hasFirmware(c)) return;
+        switchTo(c, Device.PHONE);
+        boot(c);
+    }
+
+    /** What the activity on screen does when iOS ends itself (MainActivity). */
+    interface EndListener {
+        /** Called on no particular thread; the system is off and, for a restart, not yet booted. */
+        void onEnd(boolean restart);
+    }
+
+    /** The activity on screen's, or null: then a restart boots here, and the next start shows it. */
+    static volatile EndListener onEnd;
+
+    /** launchd's exit status after reboot() (kernel/bsd_misc.cpp), when ikernel.reboot is missing. */
+    private static final int HALT_STATUS = 'H', RESTART_STATUS = 'R';
+
+    /**
+     * iOS's shut down and restart (tiann/iDroid#264): launchd ends them with reboot(), which
+     * ikernel answers by writing ikernel.reboot beside the root ("halt" or "restart"), and
+     * ending launchd's process with status 'H' or 'R'. If the boot that started `p` is still
+     * the latest, under the lock a boot and a watcher's report share, its end is taken as
+     * intended: the marker is consumed, the boot's generation moves on (so the boot watcher
+     * does not report it as a failure), and the system is shut down. Then the activity on
+     * screen is told (onEnd): it closes for a shut down, and boots again and recreates its
+     * links (new ports) for a restart.
+     */
+    private static void watchEnd(Context c, Process p, File ended, int boot) {
+        Thread t = new Thread(() -> {
+            try {
+                p.waitFor();
+            } catch (InterruptedException e) {
+                return;
+            }
+            boolean restart;
+            synchronized (bootLock) {
+                if (boot != generation) return;  // a later boot owns the marker and the screen
+                String how = null;
+                try {
+                    how = new String(java.nio.file.Files.readAllBytes(ended.toPath()),
+                            java.nio.charset.StandardCharsets.US_ASCII).trim();
+                } catch (IOException e) {
+                    // none: the status says it, or the system ended otherwise
+                }
+                ended.delete();
+                int status = p.exitValue();
+                if ("restart".equals(how) || (how == null && status == RESTART_STATUS)) restart = true;
+                else if ("halt".equals(how) || (how == null && status == HALT_STATUS)) restart = false;
+                else return;  // killed, crashed, or stopped by the app: the boot watcher's to report
+                ++generation;  // this boot's end is no failure
+                Log.i(TAG, "iOS ended itself: " + (restart ? "restart" : "shut down"));
+            }
+            shutdown();
+            EndListener l = onEnd;
+            if (l != null) l.onEnd(restart);
+            else if (restart) boot(c);
+        }, "ikernel-end");
+        t.setDaemon(true);
+        t.start();
+    }
+
     /** Powers the phone off: ends every guest process. */
     static synchronized void shutdown() {
+        BackgroundService.stop();
+        ExitReport.finish();
         TorchLink.turnOff();
         killAll();
+        stats = null;
         process = null;
     }
 

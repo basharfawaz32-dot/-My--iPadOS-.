@@ -4,6 +4,7 @@ package main
 
 import (
 	"encoding/binary"
+	"encoding/hex"
 	"maps"
 	"os"
 	"path/filepath"
@@ -42,6 +43,35 @@ var pauthCases = []struct {
 	{"fjcvtzs w0, d1: left", 0x1E7E0020, 0},
 	{"pacibsp: a hint, left", 0xD503237F, 0},
 	{"ret", 0xD65F03C0, 0},
+}
+
+func TestHostOptions(t *testing.T) {
+	hw := func(bits ...uint64) func(uint64) bool {
+		return func(bit uint64) bool {
+			return slices.Contains(bits, bit)
+		}
+	}
+	for _, c := range []struct {
+		name    string
+		goos    string
+		goarch  string
+		hwcap   func(uint64) bool
+		ldar    bool
+		noPauth bool
+	}{
+		{"Android without RCpc or PAuth", "android", "arm64", hw(), true, true},
+		{"Android with both", "android", "arm64", hw(hwcapLRCPC, hwcapPACA), false, false},
+		{"Android without RCpc", "android", "arm64", hw(hwcapPACA), true, false},
+		{"Android without PAuth", "android", "arm64", hw(hwcapLRCPC), false, true},
+		{"Linux without RCpc or PAuth", "linux", "arm64", hw(), true, true},
+		{"a Mac: the defaults", "darwin", "arm64", hw(), false, false},
+		{"not arm64", "android", "386", hw(), false, false},
+	} {
+		got := hostOptions(c.goos, c.goarch, c.hwcap)
+		if got != (Options{Ldar: c.ldar, NoPauth: c.noPauth}) {
+			t.Errorf("%s: got %+v, want Ldar %v NoPauth %v", c.name, got, c.ldar, c.noPauth)
+		}
+	}
 }
 
 func TestPlainPauth(t *testing.T) {
@@ -279,7 +309,7 @@ func TestMalformedCacheHeader(t *testing.T) {
 						t.Fatalf("prepareCacheFile panicked: %v", r)
 					}
 				}()
-				return prepareCacheFile(path, Options{})
+				return prepareCacheFile(path, Options{}, true)
 			}()
 			if err == nil {
 				t.Fatal("malformed cache accepted")
@@ -366,6 +396,32 @@ func TestApplyCodePatches(t *testing.T) {
 		t.Errorf("the first patch was made before the second failed: %#08x", got)
 	}
 
+	// A patch that knows the replaced code by its digest alone: made where it is that code, left
+	// where it is made already, and refused, with the ones before it, where it is other code.
+	activePatches = []codePatch{
+		{addr: 0x10040, expect: []uint32{0x11111111}, words: []uint32{0xAAAAAAAA}},
+		{addr: 0x20040, sum: "044039e6fba2f8009382a5e2da0792ca603f8f397963d58975e179f836b480d2", words: []uint32{0xBBBBBBBB, 0xCCCCCCCC}},
+	}
+	reset("")
+	b = patchCacheFile(0x48)
+	for _, run := range []string{"first", "second"} {
+		if n, err := applyCodePatches(b); n != 2 || err != nil {
+			t.Fatalf("the %s run made %d patches, %v, want 2", run, n, err)
+		}
+		if got, want := words(b, 0x2040, 0x2044), []uint32{0xBBBBBBBB, 0xCCCCCCCC}; !slices.Equal(got, want) {
+			t.Errorf("the %s run: got %#08x, want %#08x", run, got, want)
+		}
+	}
+	b = patchCacheFile(0x48)
+	le.PutUint32(b[0x2044:], 0x44444444)
+	if _, err := applyCodePatches(b); err == nil {
+		t.Fatal("a patch over other code than its digest's was made")
+	}
+	if got := words(b, 0x1040, 0x2040, 0x2044); !slices.Equal(got, []uint32{0x11111111, 0x22222222, 0x44444444}) {
+		t.Errorf("a refused patch left %#08x", got)
+	}
+	activePatches[1] = codePatch{addr: 0x20040, expect: []uint32{0x22222222, 0x33333333}, words: []uint32{0xBBBBBBBB, 0xCCCCCCCC}}
+
 	// What a cache with a list of its own replaced, for ikernel to put back for a GPU.
 	reset("5d2c3c24243038ad87c8de1e45cab89c")
 	b = patchCacheFile(0x48)
@@ -378,5 +434,78 @@ func TestApplyCodePatches(t *testing.T) {
 	want := map[uint64]uint32{0x10040: 0x11111111, 0x20040: 0x22222222, 0x20044: 0x33333333}
 	if !maps.Equal(got, want) {
 		t.Errorf("restore words %#x, want %#x", got, want)
+	}
+}
+
+func TestMacCodePatchesAppliedAndNotRestored(t *testing.T) {
+	old := activePatches
+	defer func() {
+		activePatches = old
+		replaced.Lock()
+		replaced.uuid, replaced.words = "", map[uint64]uint32{}
+		replaced.Unlock()
+	}()
+
+	dir := t.TempDir()
+	const macUUID = "c208f2eb29b03d9eba5645fd90e37b16"
+	uuidBytes, err := hex.DecodeString(macUUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := make([]byte, 0x2000)
+	copy(b, "dyld_v1  arm64e")
+	copy(b[0x58:], uuidBytes)
+	const tbl = 0x100
+	le.PutUint32(b[0x10:], tbl)
+	le.PutUint32(b[0x14:], 1)
+	const mapAddr = 0x181E8C000
+	const mapOff = 0x1000
+	le.PutUint64(b[tbl:], mapAddr)
+	le.PutUint64(b[tbl+8:], 0x1000)
+	le.PutUint64(b[tbl+16:], mapOff)
+	patchOff := uint64(mapOff + (macCodePatches[0].addr - mapAddr))
+	le.PutUint32(b[patchOff:], macCodePatches[0].expect[0])
+
+	cachePath := filepath.Join(dir, "dyld_shared_cache_arm64e")
+	if err := os.WriteFile(cachePath, b, 0o555); err != nil {
+		t.Fatal(err)
+	}
+
+	// Patch a sealed (0555) cache twice: word is patched, mode stays 0555, no restore files.
+	for i := 0; i < 2; i++ {
+		if err := patchCache(dir); err != nil {
+			t.Fatalf("pass %d: patchCache: %v", i+1, err)
+		}
+	}
+	gotBytes, err := os.ReadFile(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := le.Uint32(gotBytes[patchOff:]); got != macCodePatches[0].words[0] {
+		t.Fatalf("patched word = %#08x, want %#08x", got, macCodePatches[0].words[0])
+	}
+	st, err := os.Stat(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Mode().Perm() != 0o555 {
+		t.Fatalf("sealed mode = %#o, want 0555", st.Mode().Perm())
+	}
+	for _, rf := range []string{restoreFile, appsRestoreFile} {
+		if _, err := os.Stat(filepath.Join(dir, rf)); err == nil {
+			t.Fatalf("macOS cache unexpectedly wrote %s", rf)
+		}
+	}
+
+	// Defense in depth: even if a stray idroid-restore exists with macUUID, saveAppsRestore
+	// must neither panic nor write idroid-restore-apps.
+	if err := os.WriteFile(filepath.Join(dir, restoreFile), []byte("uuid "+macUUID+"\n181e8c00c 39556108\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveAppsRestore(dir); err != nil {
+		t.Fatalf("saveAppsRestore: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, appsRestoreFile)); err == nil {
+		t.Fatal("saveAppsRestore wrote apps restore file for non-GPU-restorable macOS cache")
 	}
 }

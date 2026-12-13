@@ -25,6 +25,7 @@
 #include "../../kernel/iosurface.h"
 #include "../../kernel/mig.h"
 #include "../../kernel/path.h"
+#include "../../kernel/proc.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/vm.h"
 
@@ -41,11 +42,20 @@ int deallocate(uint64_t, uint64_t) { return 0; }
 }  // namespace vm
 
 namespace identity {
+unsigned display_scale() { return 2; }
+bool mac() { return false; }
 const Identity& get() {
   static Identity i;
   return i;
 }
 }  // namespace identity
+
+namespace proc {
+Transfers& transfers() {
+  static Transfers t{};
+  return t;
+}
+}  // namespace proc
 
 namespace commpage {
 uint64_t absolute_time() { return 0; }
@@ -62,10 +72,11 @@ uint64_t event_port_open() { return 0; }
 int32_t event_method(uint64_t, uint32_t, const std::vector<uint64_t>&, std::vector<uint64_t>&) { return 0; }
 bool event_wait(uint64_t, uint64_t, uint32_t) { return true; }
 void event_signal(uint64_t, uint64_t) {}
-bool present_surface(uint32_t, bool*) { return false; }
+bool present_surface(uint32_t, bool*, uint64_t, uint64_t) { return false; }
 }  // namespace gpu
 
 namespace hostlink {
+int g_refresh_hz = 60;
 void start() {}
 void set_input_sink(InputSink) {}
 void power(bool) {}
@@ -232,12 +243,13 @@ int main() {
   // A registry of two entries: the root and one service with a number, a bool, a string
   // and data property.
   Val service = Val::dictOf({
-      {"name", Val("TestService")},
+      {"name", Val("chosen")},
       {"class", Val("TestService")},
       {"chain", Val::arrOf({Val("TestService"), Val("IOService"), Val("IORegistryEntry"), Val("OSObject")})},
       {"id", Val(2)},
       {"planes", Val(1)},
       {"props", Val::dictOf({
+          {"display-scale", Val::data(std::string("\x03\0\0\0", 4))},
           {"Numeric", Val(100)},
           {"Flag", Val(true)},
           {"Text", Val("hello")},
@@ -278,6 +290,14 @@ int main() {
   expect("get_property_bytes bool", ask(2812, 1, flag, &payload), 0);
   if (payload.size() < 4 || u32At(payload, 0) != 4 || payload.substr(4, 4) != std::string("Yes\0", 4)) {
     printf("FAIL get_property_bytes bool: the payload is not Yes\\0\n");
+    ++failures;
+  }
+  std::string scale;
+  putCStr(scale, "display-scale");
+  put32(scale, 4);
+  expect("chosen display-scale", ask(2812, 1, scale, &payload), 0);
+  if (payload.size() < 8 || u32At(payload, 0) != 4 || u32At(payload, 4) != 2) {
+    printf("FAIL chosen display-scale: expected 2x\n");
     ++failures;
   }
   std::string miss;

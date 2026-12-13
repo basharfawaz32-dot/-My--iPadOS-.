@@ -2,6 +2,7 @@
 
 #include "loader.h"
 #include "identity.h"
+#include "isa_compat.h"
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -30,6 +31,7 @@
 namespace idroid::loader {
 
 SharedCache g_cache;
+uint32_t g_platform = 2;  // PLATFORM_IOS by default; updated from LC_BUILD_VERSION
 
 namespace {
 
@@ -471,7 +473,9 @@ void patch_shared_cache_fast_svc() {
     memcpy(&info, reinterpret_cast<const void*>(base + images[0] + idx * sizeof info), sizeof info);
     const char* name = reinterpret_cast<const char*>(base + info.path_offset);
     bool do_svc = (strcmp(name, "/usr/lib/system/libsystem_kernel.dylib") == 0 ||
-                   strcmp(name, "/usr/lib/dyld") == 0);
+                   strcmp(name, "/usr/lib/dyld") == 0 ||
+                   strcmp(name, "/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit") == 0 ||
+                   strcmp(name, "/System/Library/Frameworks/IOKit.framework/IOKit") == 0);
     bool do_tpidr = do_svc ||
                     strcmp(name, "/usr/lib/system/libsystem_malloc.dylib") == 0 ||
                     strcmp(name, "/usr/lib/system/libdispatch.dylib") == 0 ||
@@ -505,7 +509,12 @@ void patch_shared_cache_fast_svc() {
                 word_patches.emplace_back(saddr + i * 4, kMovFromXzr | (insn & 31u));
                 ++total_tpidr;
               } else if (do_svc && insn == kSvcInsn && i + 1 < nw && is_safe_svc_next(w[i + 1])) {
-                svc_sites.push_back(saddr + i * 4);
+                // Keep sigreturn (184) and indirect syscall (0) on the SIGSYS path so Linux's
+                // rt_sigreturn restores all 31 GPRs (including live x17), FPCR/FPSR, and uc_sigmask.
+                uint32_t prev = i > 0 ? w[i - 1] : 0;
+                bool skip_fast = (prev == 0xD2801710u || prev == 0x52801710u ||  // movz x16/w16, #184
+                                  prev == 0xD2800010u || prev == 0x52800010u);   // movz x16/w16, #0
+                if (!skip_fast) svc_sites.push_back(saddr + i * 4);
               }
             }
           }
@@ -541,7 +550,7 @@ void patch_shared_cache_fast_svc() {
 }  // namespace
 
 namespace {
-struct KnownFile { uint64_t dev, ino; char path[256]; };
+struct KnownFile { uint64_t dev, ino; char path[512]; };
 KnownFile g_known[16];
 int g_nknown;
 }  // namespace
@@ -562,9 +571,13 @@ const char* known_path(uint64_t dev, uint64_t ino) {
 }
 
 const char* shared_cache_dir() {
-  // iOS keeps the cache in the OS cryptex; watchOS has none and keeps it on the System volume.
-  static const char* const kDirs[] = {"/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
-                                      "/System/Library/Caches/com.apple.dyld"};
+  // iOS keeps the cache in the OS cryptex; watchOS keeps it on System; macOS uses System/Library/dyld.
+  static const char* const kDirs[] = {
+      "/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
+      "/System/Cryptexes/OS/System/Library/dyld",
+      "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld",
+      "/System/Library/Caches/com.apple.dyld",
+  };
   static const char* found = nullptr;
   if (found) return found;
   for (const char* d : kDirs) {
@@ -600,7 +613,10 @@ void map_shared_cache(const char* guest_dir) {
   }
   closedir(d);
   if (gpu::present()) {
-    if (identity::phone()) restore_metal_compositor(); else restore_replaced_words(host);
+    // An iPad's QuartzCore is the phone's, at the phone's addresses (restore_metal_compositor
+    // looks before it writes). macOS has no CPU-only QuartzCore patches to undo.
+    if (identity::ios()) restore_metal_compositor();
+    else if (!identity::mac()) restore_replaced_words(host);
   }
   if (identity::phone()) set_counter_rate();
   patch_shared_cache_fast_svc();
@@ -709,17 +725,22 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
       uint32_t n = be32(fat + 4), entsize = wide ? 32 : 20;
       std::vector<uint8_t> arch(entsize);
       bool found = false;
-      for (uint32_t i = 0; i < n && !found; ++i) {
+      // Universal Mac binaries can carry both arm64 and arm64e. Keep the first
+      // usable arm64 slice as a fallback while looking for the native arm64e one.
+      const uint64_t file_size = limit;
+      for (uint32_t i = 0; i < n; ++i) {
         if (pread(fd, arch.data(), entsize, 8 + static_cast<off_t>(i) * entsize) !=
             static_cast<ssize_t>(entsize))
           break;
         if (be32(arch.data()) != 0x0100000C) continue;
         uint64_t off = wide ? be64(arch.data() + 8) : be32(arch.data() + 8);
         uint64_t size = wide ? be64(arch.data() + 16) : be32(arch.data() + 12);
-        if (off <= limit && size <= limit - off) {
+        bool arm64e = (be32(arch.data() + 4) & 0x00ffffff) == 2;
+        if ((!found || arm64e) && off <= file_size && size <= file_size - off) {
           base = off;
           limit = size;
           found = true;
+          if (arm64e || !identity::mac()) break;
         }
       }
       if (!found) { close(fd); return 8; }
@@ -751,6 +772,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   if (pread(fd, cmds, sizeofcmds, static_cast<off_t>(base) + macho::kHeaderSize) !=
       static_cast<ssize_t>(sizeofcmds)) { close(fd); return 8; }
   uint64_t mh = 0, entry = 0;
+  uint32_t platform = 2;
   const long host_page = sysconf(_SC_PAGESIZE);
   // dyld is linked at 0: slide it to a free range above the executable, as XNU does.
   uint64_t slide = 0, dyld_tramp = 0;
@@ -774,6 +796,9 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   for (uint32_t i = 0, off = 0; i < ncmds; ++i) {
     uint32_t cmd, size = macho::command_at(cmds, sizeofcmds, off, &cmd);
     if (!size) { close(fd); return 8; }
+    if (cmd == 0x32 /* LC_BUILD_VERSION */ && size >= 12) {
+      platform = rd<uint32_t>(cmds + off + 8);
+    }
     if (cmd == 0x5 /* LC_UNIXTHREAD */ && size >= 16 + 34 * 8 /* flavor, count, ARM_THREAD_STATE64 */ &&
         rd<uint32_t>(cmds + off + 8) == 6 /* ARM_THREAD_STATE64 */) {
       entry = rd<uint64_t>(cmds + off + 16 + 32 * 8) + slide;  // pc after x0..x28, fp, lr, sp
@@ -799,6 +824,10 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
           if (mapped > filesize) memset(reinterpret_cast<void*>(vmaddr + filesize), 0, mapped - filesize);
           if (initprot & 4) {
             rewrite_tpidrro(vmaddr, filesize);
+            // write_code restores permissions a whole guest page at a time.
+            // A short segment can end on a 4 KiB host boundary inside one.
+            if (!fileoff && prot == (PROT_READ | PROT_EXEC) && vmaddr == vm::round_down(vmaddr))
+              isa_compat::note_image(vmaddr, mapped == vm::round_down(mapped) ? filesize : vm::round_down(mapped));
             if (filetype == 7 && dyld_tramp) {
               // Rewrite standalone /usr/lib/dyld's svc #0x80 sites to the adjacent trampoline page.
               auto* w = reinterpret_cast<uint32_t*>(vmaddr);
@@ -843,6 +872,8 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   if (!mh) return 8;
   out->mh = mh;
   out->entry = entry;
+  out->platform = platform;
+  if (filetype == 2 && platform) g_platform = platform;
   const uint32_t dev = static_cast<uint32_t>(trap::volume_dev(host));
   register_file(dev, st.st_ino, guest_path);
   out->dev = dev;
@@ -869,9 +900,10 @@ uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const c
 
   uint64_t rnd[6];
   getrandom(rnd, sizeof rnd, 0);
+  char exec_apple[path::kMax + 32];
+  snprintf(exec_apple, sizeof exec_apple, "executable_path=%s", guest_path);
   char apple[12][160];
   int napple = 0;
-  snprintf(apple[napple++], 160, "executable_path=%s", guest_path);
   snprintf(apple[napple++], 160, "ptr_munge=0x%llx", (unsigned long long)rnd[0]);
   snprintf(apple[napple++], 160, "main_stack=0x%llx,0x%llx,0x%llx,0x%llx",
            (unsigned long long)kTop, (unsigned long long)kSize, (unsigned long long)lo, 0ull);
@@ -906,6 +938,7 @@ uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const c
   ptrs[np++] = 0;
   for (int i = 0; i < nenv; ++i) ptrs[np++] = push_str(envp[i]);
   ptrs[np++] = 0;
+  ptrs[np++] = push_str(exec_apple);
   for (int i = 0; i < napple; ++i) ptrs[np++] = push_str(apple[i]);
   ptrs[np++] = 0;
   sp &= ~15ull;

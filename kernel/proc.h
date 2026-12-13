@@ -42,17 +42,54 @@ trap::Sys getppid();
 // The guest path of a process's executable (false: no such process).
 bool path_of(int32_t pid, char* out, size_t cap);
 int32_t ppid_of(int32_t pid);
-// iDroid currently runs all guest processes in launchd's process group.
+// Default process group for launchd (pid 1).
 inline constexpr int32_t kProcessGroup = 1;
+trap::Sys setsid();
+trap::Sys getsid(int32_t pid);
+trap::Sys setpgid(int32_t pid, int32_t pgid);
+trap::Sys getpgid(int32_t pid);
+int32_t pgid_of(int32_t pid);
+int32_t host_pgid_of_guest(int32_t guest_pgid);
+int32_t guest_pgid_of_host(int32_t host_pgid);
 // The task index of a live process (-1: none or exited).
 int task_of_pid(int32_t pid);  // -1: no such process
 int32_t host_pid_of(int32_t pid);  // -1: no such process
 int32_t guest_pid_of(int32_t host_pid);  // -1: not a guest process
+int32_t guest_pid_of_signal_safe(int32_t host_pid);  // lock-free scan safe inside signal handlers
+void reap_auto_reaped_children();  // reap zombies when guest sets SIGCHLD SIG_IGN/SA_NOCLDWAIT
+bool take_child_exited();          // lock-free check-and-clear of child-exited flag for self
+// The guest's memorystatus level under host memory pressure (see proc.cpp: shed_under_pressure).
+int32_t memorystatus_level();
+// True for core iOS/macOS system daemons that shed_under_pressure() must never kill.
+bool is_protected_daemon(const char* path);
 // Finds children of this process that died without saying so (see proc.cpp). Returns
 // whether it has children that run.
 bool poll_children();
 // The host pids of the guest processes that run (up to cap). Returns how many.
 int host_pids(int32_t* out, int cap);
+inline constexpr int kMaxProcs = 512;
+// Snapshot the live guest PIDs for proc_listpids(PROC_ALL_PIDS).
+int guest_pids(int32_t (&out)[kMaxProcs]);
+
+struct Transfers {
+  std::atomic<uint64_t> reads, writes, read_bytes, written_bytes;
+  std::atomic<uint64_t> received, sent, packets_in, packets_out;
+  std::atomic<uint64_t> lo_received, lo_sent, lo_packets_in, lo_packets_out;
+};
+Transfers& transfers();
+
+// Record a guest TCP/UDP socket transfer for interface counters (en0 vs lo0) and per-process stats.
+void record_net(bool tcp, bool send, bool loopback, uint64_t bytes, uint64_t packets);
+
+struct NetSnapshot {
+  int32_t pid;
+  uint32_t uid;
+  char comm[17];
+  uint64_t tcp_rx_bytes, tcp_tx_bytes, tcp_rx_packets, tcp_tx_packets;
+  uint64_t udp_rx_bytes, udp_tx_bytes, udp_rx_packets, udp_tx_packets;
+};
+int snapshot_net(NetSnapshot* out, int max_out);
+uint64_t start_abstime_of(int32_t pid);
 
 // This process's credentials (XNU keeps them per process, across fork and exec).
 struct Cred {
@@ -85,12 +122,19 @@ extern const char* g_panel_env;
 inline constexpr uint32_t kNoPersona = 0xffffffffu;
 inline constexpr uint32_t kSystemPersona = 99;  // PERSONA_SYSTEM_UID
 uint32_t persona_of_pid(int32_t pid);
+// The audit session id (au_asid_t) of this process or another (default 100000).
+int32_t asid();
+void set_asid(int32_t id);
+int32_t asid_of_pid(int32_t pid);
 // Whether a sandbox profile has been applied to a process (at spawn, or by itself).
 void set_sandboxed();
 bool sandboxed(int32_t pid);
 // The sandbox data container path of a process (empty if uncontainerized).
 void set_container(int32_t pid, const char* path);
 bool container_of_pid(int32_t pid, char* out, size_t cap);
+// A targeted sandbox container extension takes effect only when the recipient consumes it.
+void issue_container(int32_t pid, const char* path);
+void consume_container(const char* path);
 // Another process's credentials (false: no such process).
 bool cred_of_pid(int32_t pid, Cred* out);
 // What sysctl's KERN_PROC_PID reports of a process, read at once (false: no such process).

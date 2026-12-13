@@ -14,11 +14,20 @@ app and links are structured, and where everything lives in the repository.
 - **Each iOS process is a Linux process**, created by `fork`. The kernel state shared across
   processes (ports, messages, the process table, IOSurfaces, memory entries) lives in a
   single shared memory arena.
+- **Mach fileports** keep the original open file description, including its access
+  mode and offset. Regular files stay queued as `SCM_RIGHTS` until the last send
+  right goes away. Each `fileport_makefd` peeks a new descriptor. Discarding the
+  message leaves the guest's POSIX record locks intact. The first eight queues
+  are inherited across forks. Additional queues and other descriptors such as
+  sockets use `pidfd_getfd` where available, or a Unix socket relay on older hosts.
+  When another task drops the last right, the owner's IPC watcher releases its
+  private descriptor even if the owner never uses a kqueue.
 - **One-time shared cache preparation (`fwprep cache`).** Ahead of boots, the dyld shared
   cache is rebased at slide 0 with thread-pointer reads rewritten. `arm64e` code runs with
-  pointer-authentication keys switched off (requires Linux 5.13+ on CPUs with PAuth; Linux
-  5.10 suffices on CPUs without PAuth), so signed pointers behave as plain pointers. Where a
-  processor lacks Armv8.3 features (RCpc, JSCVT, PAuth), authenticated branches and loads
+  pointer-authentication keys switched off, so signed pointers behave as plain pointers.
+  CPUs with PAuth need Linux 5.13+ or a kernel with PAC key control backported, such as
+  Android 5.10 GKI. The minimum without PAuth is Linux 4.19. Where a processor lacks
+  Armv8.3 features (RCpc, JSCVT, PAuth), authenticated branches and loads
   are rewritten to plain forms (and `LDAPR` to `LDAR` when RCpc is absent); remaining
   unsupported instructions trap and are handled in software by `ikernel` (`isa_compat.cpp`,
   experimental).
@@ -37,7 +46,7 @@ app and links are structured, and where everything lives in the repository.
 
 ## Firmware preparation (`tools/fwprep`)
 
-`tools/fwprep` (Go, with cgo for LZFSE) is the single implementation of every firmware
+`tools/fwprep` (Go, with cgo for LZFSE and zlib) is the single implementation of every firmware
 preparation step, compiled both as `libfwprep.so` for the Android app and as a host binary
 (`build/host/fwprep`) for computer-side scripts:
 
@@ -48,10 +57,20 @@ preparation step, compiled both as `libfwprep.so` for the Android app and as a h
    phone).
 2. **Unpacking (`fwprep install`).** Reads the APFS images directly out of the AEA archives
    (using the key from the URL Apple embeds in them) and unpacks the System volume and OS
-   cryptex into the root directory.
-3. **Shared cache (`fwprep cache`).** Rebases at slide 0, rewrites thread-pointer accesses
-   and ISA compatibility instructions (`-ldar`, `-nopauth`), and applies `codePatches`
-   defined in `tools/fwprep/cache.go`.
+   cryptex into the root directory. The AEA reader passes authenticated plaintext buffers
+   directly to its cache. It recycles an evicted buffer only after the last reader has
+   finished copying from it. The APFS reader keeps parsed nodes with their validated
+   blocks and inflates complete zlib chunks directly into the worker's output buffer.
+   One walker creates parent directories. Workers create
+   empty directories and unpack files, writing each inode once before linking or copying
+   its other names. The install skips the dyld symbols, atlas and maps that cache
+   preparation would delete. The standalone `fwprep extract` keeps them.
+3. **Shared cache (`fwprep cache`).** During installation, each worker rebases a subcache
+   at slide 0 and rewrites thread-pointer accesses and ISA compatibility instructions
+   (`-ldar`, `-nopauth`) as soon as it finishes writing that file. This avoids reading
+   several GB back from storage. The cache step then uses the main file's UUID to select
+   and apply the patches defined in `tools/fwprep/cache.go`. The standalone `fwprep cache`
+   still does all of this on an extracted directory.
 4. **IOKit registry (`fwprep registry`).** Compiles the device tree into
    `System/Library/Caches/idroid/registry.bin`. The app refreshes older registries at boot.
    For local IPSW installs without a retained tree, fwprep updates the battery and motion
@@ -64,6 +83,9 @@ preparation step, compiled both as `libfwprep.so` for the Android app and as a h
    files themselves live in the root directory).
 6. **Launchd jobs (`fwprep job`).** Registers iDroid's own guest daemons into the firmware's
    `launchd` job cache (`/System/Library/xpc/launchd.plist`).
+
+`fwprep install` reports each completed step's elapsed time on stderr. These timings appear
+in the CI install log and in the app's `fwprep.log`. Download and first boot are separate.
 
 ### A second device: Apple Watch (experimental)
 
@@ -93,11 +115,46 @@ Metal bundle linked once more for watchOS (`scripts/build-gpu.sh`, `gpu/bundle/c
 on the CPU elsewhere. It is told it runs on its battery (a watch that charges shows Nightstand
 mode when left alone) unless Settings says it is on its charger.
 
-In the app, `Device` names the two devices; the watch's root, firmware and logs are under
+In the app, `Device` names the devices; the watch's root, firmware and logs are under
 `files/watch/`, the phone's where they always were, and the settings switch between them
 (one runs at a time). The watch's panel is drawn a whole number of times its
 own pixels inside a case (`WatchCase`), whose Digital Crown turns under a finger: the panel
 link's `IDCR` message, which ikernel hands on as a scroll event.
+
+### A third device: iPad (experimental)
+
+`fwprep install -device iPad14,1` makes a root out of iPadOS 27.2.1 (24B156) for an iPad mini
+(6th generation, Wi-Fi). It is the phone's chip and the phone's build, so nearly all of it is
+the phone's path: an OS cryptex, personas, SpringBoard, the phone's daemons and guest files,
+and the phone's code patches (chosen by the cache's UUID; the functions are the same ones).
+`identity::ios()` is what `ikernel` asks where a phone and an iPad agree. What differs:
+
+- **Identity and registry.** The identity file names the iPad and its 1488×2266 panel at
+  326 ppi; `chosen` has the phone's fuse state and `display-scale` 2.
+- **A backlight driver.** The iPad's panel is an LCD. BrightnessControl and CoreBrightness
+  (in `backboardd`) build the display's brightness modules, and with them libEDR's server,
+  only for a service matching `backlight-control`; without it Core Animation waits on that
+  server at every change of the display's state and SpringBoard's backlight watchdog ends
+  SpringBoard every 100 seconds. `fwprep registry` adds an `AppleARMBacklight` under the
+  tree's `backlight` node where the node has an LCD's current table, with the brightness
+  range and calibration from the tree's own product values. The brightness the guest sets
+  goes nowhere: the host's screen has its own.
+
+From the shell, boot an iPad's root with `ikernel` itself, as the app does:
+
+```sh
+adb shell "cd /data/local/tmp/idroid && ./ikernel --root root --guest-env CA_DISABLE_ASYNCHRONOUS=1 /sbin/launchd"
+```
+
+`scripts/boot.sh` is the phone's and is not for an iPad's root: it puts the phone's device
+tree and the registry made from it into the root, which takes the iPad's own (and its
+backlight driver) away.
+
+In the app it is a third `Device` (`files/pad/`), drawn as the phone is, without a case.
+Its panel is larger than a phone's screen shows well, so two fingers on it make the picture
+larger and move it (`PanelView`: the view's rectangle grows, iPadOS's panel keeps its size and
+a touch lands where the finger is on the picture); the button in the corner gives the two
+fingers back to iPadOS for its own pinches.
 
 ## Hardware rendering
 
@@ -172,20 +229,67 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
 
 ## Guest networking
 
+Darwin interface ioctls, routing sysctls and IOKit expose an Ethernet interface `en0`
+at the same index (4) as NECP. `kernel/bsd_if.cpp` selects the source address with a
+UDP connect which sends no traffic. The panel writes the default network's IPv4
+addresses, masks, gateways and default route presence to `network-v4` beside the root.
+If the active source is absent (for example on a stacked 464XLAT link), the kernel
+queries Linux for that address and its route. A directly connected default route
+identifies the link itself and has no IPv4 gateway.
+
 Guest networking (`kernel/bsd_net.cpp`, `guest/dns/idroid-dns.c`) uses Android sockets and
 the app's network access:
 
 - Outbound access is enabled by default for every guest app and background service,
   including daemons started before an app is opened.
-- The optional `idroid-dns` daemon answers `Network.framework` address lookups through
-  Android's resolver (IPv4 only). `Network.framework` sees a single interface; network
-  changes are not signalled yet.
+- An NECP descriptor is readable while any client has an unread path result.
+  The process's epoll thread watches the panel's atomic replacement of `network-v4`
+  through inotify and checks the effective IPv4 route again, even while clients are
+  waiting. Its timer thread also checks every three seconds while clients exist,
+  as the file can outlive the panel. A change of route availability makes all
+  their results unread again. Duplicates surviving a fork share the client and
+  flow tables with the parent, along with the descriptor's readiness.
+- The optional `idroid-dns` daemon uses Android's resolver for IPv4 lookups. It answers
+  `Network.framework` on `com.apple.dnssd.service`. For libc's `getaddrinfo`, it answers
+  `mDNSResponder` on the guest's private UDP port `127.0.0.1:53`. It starts at boot so a
+  libc lookup can be the first request.
+- Once that socket is listening, the daemon publishes `en0`'s IPv4 and DNS service keys
+  in configd's store. Its entitlement allows writes to those two keys. With a gateway,
+  configd can select the primary service. On a direct route, the daemon publishes a
+  supplemental resolver matching the root domain. It checks the link and both keys every
+  10 seconds, including after a configd restart.
 - Listening sockets accept connections from the device itself only (loopback), so firmware
   services that bind every interface (`lockdownd`, remote pairing) are not exposed on the
   Android device's network.
+- A UDP socket bound to `127.0.0.1` at a port below 1024 (which Android does not let an app
+  bind) is a local datagram socket in the boot's shared memory directory (`udp<port>`, beside
+  the root or under `--scratch`), so other apps on the phone cannot reach it, as nothing
+  outside an iPhone reaches its `127.0.0.1`. A UDP socket that sends or connects to such a
+  port becomes one too, even before the port has a server (a datagram for a port with no
+  server is dropped); the guest sees `127.0.0.1` addresses on both ends. Other loopback
+  addresses and ports stay the host's. Such a socket cannot reach the network outside, and
+  only its socket-level options apply. Run `IDROID_TARGET=app scripts/test-guest.sh loopdgram`
+  on Android. Some devices deny the adb shell user filesystem socket binds.
 - WebKit Networking falls back to TCP for HTTPS: IPv4 UDP port 443 attempts via `connectx`
   return `ENETUNREACH` because QUIC path migration requires NECP flow registrations not yet
   implemented in `ikernel`.
+
+In launcher Settings for an iPhone or iPad, **Network diagnostics** first shows
+Android's validation and VPN state. Only **Run check** asks the running guest's
+`idroid-installd` to check IPv4 on `en0`, resolve `example.com.` and, on success,
+send a single HTTPS HEAD to `https://example.com/`. The session uses no cookies,
+credentials or cache and declines redirects. The site can see the public source IP.
+The guest writes one status byte per stage to a fresh private file beside the
+root through `/dev/idroid-network-report`. The report contains no addresses.
+An absent helper or a missing report leaves the guest status unknown.
+
+To check DNS on a booted test system, build `tests/guest/dnslookup.c` with
+`scripts/build-guest.sh`. Stage `build/guest/dnslookup` under `/usr/local/bin` and use
+a one-boot launchd job like the one in `scripts/test-audio.sh`, with arguments
+`/usr/local/bin/dnslookup example.com. 20`. The last argument delays the test by
+20 seconds for configd. With network access it should print an IPv4 address and
+`done`. It calls libc first, then checks the local DNS server's empty AAAA answer
+and malformed names. A standalone guest does not run the system daemons.
 
 ## Host links (panel & audio)
 
@@ -210,6 +314,7 @@ the app's network access:
 | `kernel/loader.cpp`, `commpage.cpp` | shared cache, `dyld`, executable, initial stack, commpages |
 | `kernel/trap.cpp`, `bsd*.cpp`, `mach.cpp` | trap dispatch; BSD calls, `sysctl`, `proc_info`; Mach traps |
 | `kernel/ipc.cpp`, `mig.cpp` | ports, rights, messages, port sets, timers; MIG routines of kernel objects |
+| `kernel/fileport.cpp`, `pidfd.h` | file descriptor transfer through Mach ports and Android pidfd availability |
 | `kernel/threads.cpp`, `kevent.cpp` | pthreads, the workqueue, semaphores; `kqueue`, `kevent`, workloops |
 | `kernel/proc.cpp`, `shm.cpp`, `vm.cpp`, `memobj.cpp` | processes; the shared arena and its locks; the guest address space; memory entries |
 | `kernel/iokit.cpp`, `iosurface.cpp`, `hostlink.cpp` | IOKit registry and user clients (framebuffer, HID, keybag); IOSurface; the panel link and the audio link |
@@ -219,7 +324,7 @@ the app's network access:
 | `tools/fwprep/` | firmware preparation (Go), on device and host alike: AEA/APFS extraction, shared cache (`cache.go`), IOKit registry (`registry.go`), Data volume (`data.go`), launchd job cache (`launchd.go`); built by `scripts/build-fwprep.sh` |
 | `tools/` | `panel.py` (panel and audio link client), `display-relay.c`, `gen_logo.py`, `gen_mig_names.py`, `gen_trap_names.py` |
 | `guest/audio/` | speaker and actuator driver loaded by iOS's audio server (built with the iOS SDK, `arm64e`) |
-| `guest/dns/` | IPv4 DNS bridge daemon (`idroid-dns`) for `Network.framework` (`scripts/build-dns.sh`) |
+| `guest/dns/` | IPv4 DNS bridge (`idroid-dns`) for libc and `Network.framework` (`scripts/build-dns.sh`) |
 | `guest/installer/` | IPA installer daemon inside iOS (`scripts/build-installer.sh`) |
 | `gpu/` | hardware rendering: `gpu-host`, patches to `reims-vgpu` and `metal2vulkan`, Metal bundle compat stubs, device records, tests & perf scripts ([gpu/README.md](../gpu/README.md)) |
 | `app/` | the Android app (`dev.idroid.panel`, plain Java + JNI) |

@@ -39,6 +39,7 @@ struct Start {
   uint32_t port;
   uint32_t kevent_flags = 0;  // workqueue start: registers are built on the new thread
   Worker* worker = nullptr;
+  uint32_t sigmask = 0;       // creator's Darwin signal mask (0 for workqueue threads)
 };
 void park_until_request(Worker* w);
 bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r);
@@ -47,6 +48,7 @@ void* host_thread_main(void* arg) {
   Start s = *static_cast<Start*>(arg);
   delete static_cast<Start*>(arg);
   ThreadHost* th = thread_prepare();
+  guest_signals_set_mask(th, s.sigmask);
   th->thread_port = s.port;
   ILOG(kTrap, "  thread port %#x is host tid %d", s.port, th->host_tid);
   // XNU writes the thread's port into its TSD slot along with the TSD base.
@@ -364,6 +366,7 @@ void reset_after_fork() {
   g_npending = 0;
   g_kevent_requested[0].store(false);
   g_kevent_requested[1].store(false);
+  g_manager_busy.store(false);  // The parent's event manager cannot collect for the child.
   threads_retired_reset();
 }
 
@@ -384,6 +387,7 @@ void kevent_request(bool manager) {
 
 void spawn(const GuestRegs& r, uint32_t port) {
   auto* s = new Start{r, port};
+  if (ThreadHost* cur = current_thread()) s->sigmask = cur->guest_sigmask;
   pthread_attr_t attr;
   pthread_attr_init(&attr);
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);

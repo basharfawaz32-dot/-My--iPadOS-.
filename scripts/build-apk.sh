@@ -10,6 +10,7 @@ cd "$(dirname "$0")/.."
 SDK="${ANDROID_HOME:-$HOME/dev/env/android-sdk}"
 BT="$SDK/build-tools/$(ls "$SDK/build-tools" | sort -V | tail -1)"
 JAR="$SDK/platforms/android-36/android.jar"
+[ -f "$JAR" ] || JAR="$(ls "$SDK"/platforms/android-*/android.jar 2>/dev/null | sort -V | tail -1)"
 O=build/apk
 # The version, from git: the name is the last tag's ("v0.3" makes 0.3), with what came after
 # it as git describe says it ("0.3-2-gabc1234", "-dirty" with uncommitted changes); the code
@@ -44,20 +45,31 @@ CC="$NDK/toolchains/llvm/prebuilt/$(ls "$NDK/toolchains/llvm/prebuilt" | head -1
 # host, its library and the library's compile helper, programs named as libraries like
 # ikernel, without their debug information; and iOS's side, the Metal bundle, as assets
 # the app puts into the root (app/src/.../Gpu.java).
-if [ -f build/gpu/host/bin/gpu-host ] && [ -d build/gpu/bundle/reims-graphics.bundle ]; then
+if [ -f build/gpu/host/bin/gpu-host ] && { [ -d build/gpu/bundle/reims-graphics.bundle ] || [ -d build/gpu/bundle-mac/reims-graphics.bundle ]; }; then
   STRIP="$(dirname "$CC")/llvm-strip"
   "$STRIP" -o "$O/lib/arm64-v8a/libgpuhost.so" build/gpu/host/bin/gpu-host
   "$STRIP" -o "$O/lib/arm64-v8a/libreims_vgpu.so" build/gpu/host/lib/libreims_vgpu.so
   "$STRIP" -o "$O/lib/arm64-v8a/libreims_vgpu_compile.so" build/gpu/host/bin/reims-vgpu-compile
-  mkdir -p "$O/assets/gpu"
-  cp -R build/gpu/bundle/reims-graphics.bundle "$O/assets/gpu/"
+  GPU_ASSETS=""
+  if [ -d build/gpu/bundle/reims-graphics.bundle ]; then
+    mkdir -p "$O/assets/gpu"
+    cp -R build/gpu/bundle/reims-graphics.bundle "$O/assets/gpu/"
+    GPU_ASSETS="$GPU_ASSETS assets/gpu"
+  fi
   # The watch's (build-gpu.sh bundle), where it is built.
   if [ -d build/gpu/bundle-watch/reims-graphics.bundle ]; then
     mkdir -p "$O/assets/gpu-watch"
     cp -R build/gpu/bundle-watch/reims-graphics.bundle "$O/assets/gpu-watch/"
+    GPU_ASSETS="$GPU_ASSETS assets/gpu-watch"
+  fi
+  # macOS Metal bundle (Contents/MacOS layout), where it is built.
+  if [ -d build/gpu/bundle-mac/reims-graphics.bundle ]; then
+    mkdir -p "$O/assets/gpu-mac"
+    cp -R build/gpu/bundle-mac/reims-graphics.bundle "$O/assets/gpu-mac/"
+    GPU_ASSETS="$GPU_ASSETS assets/gpu-mac"
   fi
   (cd "$O" && zip -q -r base.apk lib/arm64-v8a/libgpuhost.so lib/arm64-v8a/libreims_vgpu.so \
-    lib/arm64-v8a/libreims_vgpu_compile.so assets/gpu $([ -d assets/gpu-watch ] && echo assets/gpu-watch))
+    lib/arm64-v8a/libreims_vgpu_compile.so $GPU_ASSETS)
   # Turnip and what loads it (scripts/build-gpu.sh driver), which the host takes where the
   # device's own driver is below the floor (app/src/.../Gpu.java), with their licenses.
   if [ -f build/gpu/driver/libvulkan_freedreno.so ]; then
@@ -81,7 +93,13 @@ if command -v go >/dev/null; then
   MODS="$(go env GOMODCACHE)"
   mkdir -p "$O/assets"
   {
-    echo "== Go $(go env GOVERSION)"; cat "$(go env GOROOT)/LICENSE"; echo
+    echo "== Go $(go env GOVERSION)"
+    go_lic=""
+    for cand in "$(go env GOROOT)/LICENSE" /usr/share/licenses/golang/LICENSE /usr/share/doc/golang/copyright; do
+      if [ -f "$cand" ]; then go_lic="$cand"; break; fi
+    done
+    if [ -n "$go_lic" ]; then cat "$go_lic"; else echo "(Go BSD-3-Clause license: https://go.dev/LICENSE)"; fi
+    echo
     go version -m build/android/fwprep | awk '$1 == "dep" { print $2, $3 }' | while read -r mod ver; do
       dir="$MODS/$(echo "$mod" | sed 's/[A-Z]/!&/g' | tr 'A-Z' 'a-z')@$ver"
       lic="$(ls "$dir"/LICENSE* "$dir"/LICENCE* "$dir"/COPYING* "$dir"/UNLICENSE* 2>/dev/null | head -1)"
@@ -116,6 +134,13 @@ if [ -f build/guest-audio/iDroidAudio.driver/iDroidAudio ]; then
 else
   echo "build-apk.sh: no build/guest-audio: iOS will have no sound device"
 fi
+if [ -f build/guest-audio-mac/iDroidAudio.driver/Contents/MacOS/iDroidAudio ]; then
+  mkdir -p "$O/assets/audio-mac"
+  cp -R build/guest-audio-mac/iDroidAudio.driver "$O/assets/audio-mac/"
+  (cd "$O" && zip -q -r base.apk assets/audio-mac)
+else
+  echo "build-apk.sh: no build/guest-audio-mac: macOS will have no sound device"
+fi
 # GuestFiles installs the bundled daemons in /usr/libexec and registers their jobs.
 mkdir -p "$O/assets/daemons"
 for daemon in build/guest-installer/idroid-installd build/guest-dns/idroid-dns; do
@@ -126,6 +151,18 @@ for daemon in build/guest-installer/idroid-installd build/guest-dns/idroid-dns; 
   fi
 done
 (cd "$O" && zip -q -r base.apk assets/daemons)
+if [ -f build/guest-dns/idroid-dns-mac ]; then
+  mkdir -p "$O/assets/daemons-mac"
+  cp build/guest-dns/idroid-dns-mac "$O/assets/daemons-mac/idroid-dns"
+  (cd "$O" && zip -q -r base.apk assets/daemons-mac)
+else
+  echo "build-apk.sh: no build/guest-dns/idroid-dns-mac"
+fi
+if [ -d build/guest-installer/clip ]; then
+  mkdir -p "$O/assets/clip"
+  cp -R build/guest-installer/clip/Payload "$O/assets/clip/"
+  (cd "$O" && zip -q -r base.apk assets/clip)
+fi
 # The app's own license, for the settings' license page.
 mkdir -p "$O/assets" && cp LICENSE "$O/assets/LICENSE"
 (cd "$O" && zip -q base.apk assets/LICENSE)

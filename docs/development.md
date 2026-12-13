@@ -29,8 +29,8 @@ Two locations on a device can hold the firmware, selected via `IDROID_TARGET`
 - **`app`:** the Android app's own data directory (`/data/user/0/dev.idroid.panel/files`),
   accessed as the app's user via `run-as dev.idroid.panel`.
 
-- **`local`:** this machine, which must be arm64 Linux (5.13 or later; 5.10 where the
-  processor has no PAuth), with no device and no `adb`. `ikernel` is a static binary that
+- **`local`:** this arm64 Linux machine (5.13 or later with PAuth, 4.19 or later
+  without PAuth), with no device and no `adb`. `ikernel` is a static binary that
   needs only the Linux kernel, so the Android build (`build/android/ikernel`) runs there as
   it is. The firmware lives in `work/local/root` (or `$IDROID_LOCAL_DIR/root`). See
   [Running without a device](#running-without-a-device-idroid_targetlocal).
@@ -100,7 +100,7 @@ Options accepted by `ikernel` (via `scripts/boot.sh [options]`, `scripts/run.sh`
 | `--panel-port N` | TCP port for the panel link (`0` disables it) |
 | `--scratch DIR` | Separate directory for this run's shared arena, allowing a guest run beside a booted system on the same root |
 | `--gpu SOCKET`, `--gpu-not PROG`, `--gpu-record FILE` | Hardware rendering ([gpu/README.md](../gpu/README.md)): GPU host socket; programs excluded from GPU; replay device answers from a record with no host |
-| `--refresh HZ` | Panel refresh rate (default `60`): caps Core Animation's display beat and requests that refresh rate from Android |
+| `--refresh HZ` | Panel refresh rate (default `60`): sets Core Animation's display beat for the boot, read from the argument once at startup. The Android app also requests that rate for its window and panel layer, and it moves those requests with battery saver while the guest runs (60 Hz with saver on, back to the guest's own rate with saver off). The guest's own beat stays at the boot value until reboot, which is the capped peak whether saver was on at boot or not. While saver is on the guest may pace above the 60 Hz panel until saver turns off |
 
 ## Panel link & audio link (`tools/panel.py`)
 
