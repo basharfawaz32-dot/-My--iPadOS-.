@@ -223,6 +223,37 @@ static RegisterBundle const rebuildRegistration = ^BOOL(NSString* ident, NSStrin
   return rebuilt && (present ? path && registeredAt(ident, path, info) : !required);
 };
 
+// A data container can outlive its app. Only a registered, clipboard-capable
+// client may receive transfers. Assistant builds before 3 only handled sharing.
+static NSString *clipboardContainer(LSApplicationWorkspace *ws, NSString *ident) {
+  if (![ws applicationIsInstalled:ident]) return nil;
+  LSApplicationProxy *proxy = [NSClassFromString(@"LSApplicationProxy") applicationProxyForIdentifier:ident];
+  NSString *path = proxy.bundleURL.path;
+  if (!path.length) return nil;
+  NSDictionary *info = installDictionary([path stringByAppendingPathComponent:@"Info.plist"]);
+  if (!registeredAt(ident, path, info)) return nil;
+  if ([ident isEqual:@"dev.idroid.install"] && [info[@"CFBundleVersion"] integerValue] < 3) return nil;
+  BOOL existed = NO;
+  NSURL *data = [[NSClassFromString(@"MCMAppDataContainer") containerWithIdentifier:ident
+      createIfNecessary:NO existed:&existed error:nil] url];
+  NSString *folder = data.lastPathComponent;
+  return folder.length && [[NSUUID alloc] initWithUUIDString:folder] ? folder : nil;
+}
+
+// Tell Android which container was actually opened, not just which apps have
+// left pipes behind. The marker carries no clipboard data.
+static void openClipboard(LSApplicationWorkspace *ws) {
+  if (![ws respondsToSelector:@selector(openApplicationWithBundleID:)]) return;
+  for (NSString *ident in @[@"dev.idroid.install", @"dev.idroid.clip"]) {
+    NSString *folder = clipboardContainer(ws, ident);
+    if (!folder.length || ![ws openApplicationWithBundleID:ident]) continue;
+    NSString *selection = [NSString stringWithFormat:@"%@\n%@", ident, folder];
+    [selection writeToFile:[kInbox stringByAppendingPathComponent:@".clipboard-client"]
+                atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    return;
+  }
+}
+
 // These bundled clients are installed by rebuilding LaunchServices. Remove the bundle
 // the same way, keeping it available for rollback until the registration is gone.
 static BOOL removeHelper(NSString *ident, NSString *appName) {
@@ -359,7 +390,7 @@ static NSString* installEntry(NSString* entry, NSString** name, NSString** insta
   if (!failure) {
     *installedID = bundleID;
     // The combined assistant replaces the old, stateless clipboard client.
-    if ([bundleID isEqual:@"dev.idroid.install"] && [info[@"CFBundleVersion"] integerValue] >= 3 &&
+    if ([bundleID isEqual:@"dev.idroid.install"] && clipboardContainer(ws, bundleID) &&
         [ws applicationIsInstalled:@"dev.idroid.clip"] &&
         !removeHelper(@"dev.idroid.clip", @"Clip.app"))
       NSLog(@"Could not retire iDroid Clip");
@@ -552,9 +583,7 @@ int main(void) {
           if (!removeHelper(@"dev.idroid.install", @"Install.app"))
             alert(@"iDroid", @"Could not uninstall the assistant.");
         } else if (n > 0 && memchr(buf, 'C', n)) @autoreleasepool {
-          LSApplicationWorkspace *ws = [NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace];
-          if ([ws respondsToSelector:@selector(openApplicationWithBundleID:)])
-            [ws openApplicationWithBundleID:@"dev.idroid.install"];
+          openClipboard([NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace]);
         }
       }
     }

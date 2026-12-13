@@ -142,6 +142,10 @@
     <string name="ipa_pick_detail">%1$s にインストールするローカルの .ipa または .tipa ファイルを選択</string>
     <string name="share_install">iDroid アシスタント</string>
     <string name="share_detail">共有された IPA・TIPA ファイルのインストールやクリップボード転送に使う iOS アプリを管理</string>
+    <string name="share_detail_pad">共有された IPA・TIPA ファイルをインストールする iPad アプリを管理</string>
+    <string name="helper_install_pad">iPad で共有された IPA・TIPA ファイルを開くために iDroid アシスタントをインストールしますか？</string>
+    <string name="helper_remove_pad">iDroid アシスタントと iPad 用の共有拡張機能をアンインストールしますか？</string>
+    <string name="helper_unavailable">このビルドには iDroid アシスタントが含まれていません。</string>
     <string name="helper_install_confirm">iOS に iDroid アシスタントをインストールしますか？従来の iDroid Clip を置き換えます。</string>
     <string name="helper_remove_confirm">iDroid アシスタントをアンインストールしますか？クリップボード転送と iOS 共有拡張機能も削除されます。</string>
     <string name="helper_install">インストール</string>

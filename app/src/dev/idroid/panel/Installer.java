@@ -153,13 +153,23 @@ final class Installer {
             try {
                 File info = helperInfo(home);
                 boolean installed = info != null;
-                boolean newer = installed && GuestFiles.differs(activity, "assets/share/Payload/Install.app/",
-                        info.getParentFile());
+                boolean bundled;
+                try (java.util.zip.ZipFile apk = new java.util.zip.ZipFile(activity.getApplicationInfo().sourceDir)) {
+                    bundled = InstallJobs.bundledHelper(apk);
+                }
+                if (!installed && !bundled) {
+                    toast(activity, activity.getString(R.string.helper_unavailable));
+                    return;
+                }
+                boolean newer = installed && bundled && GuestFiles.differs(activity, InstallJobs.HELPER, info.getParentFile());
+                int message = device == Device.PAD
+                        ? (installed ? R.string.helper_remove_pad : R.string.helper_install_pad)
+                        : (installed ? R.string.helper_remove_confirm : R.string.helper_install_confirm);
                 activity.runOnUiThread(() -> {
                     if (activity.isDestroyed() || activity.isFinishing() || Device.current(activity) != device) return;
                     android.app.AlertDialog.Builder dialog = new android.app.AlertDialog.Builder(activity, R.style.Idroid_Dialog)
                             .setTitle(R.string.share_install)
-                            .setMessage(installed ? R.string.helper_remove_confirm : R.string.helper_install_confirm)
+                            .setMessage(message)
                             .setNegativeButton(android.R.string.cancel, null);
                     if (installed) {
                         dialog.setPositiveButton(R.string.helper_remove, (d, i) -> {
@@ -245,6 +255,7 @@ final class Installer {
     private static int extract(File to, InstallJobs store, InstallJobs.Job job,
                                ZipInputStream zip, IpaSpace space) throws IOException {
         boolean any = false, payload = false;
+        InstallJobs.Payload entries = new InstallJobs.Payload();
         long last = android.os.SystemClock.elapsedRealtime();
         byte[] buf = new byte[1 << 16];
         for (ZipEntry e; (e = zip.getNextEntry()) != null; ) {
@@ -252,7 +263,7 @@ final class Installer {
             // macOS stores a file's extended attributes as ._NAME beside it, and the daemon counts
             // Payload/._Name.app as a second app: leave them out, as scripts/install-ipa.sh does.
             if (IpaPayload.sidecar(e.getName())) continue;
-            File f = InstallJobs.payloadFile(to, e.getName());
+            File f = entries.entry(to, e.getName());
             if (f == null) continue;
             payload = true;
             space.entry();

@@ -141,6 +141,10 @@
     <string name="ipa_pick_detail">Choose a local .ipa or .tipa file to install in %1$s</string>
     <string name="share_install">iDroid Assistant</string>
     <string name="share_detail">Manage the iOS app for shared IPA and TIPA files and clipboard transfers</string>
+    <string name="share_detail_pad">Manage the iPad app for installing shared IPA and TIPA files</string>
+    <string name="helper_install_pad">Install iDroid Assistant to open shared IPA and TIPA files on iPad?</string>
+    <string name="helper_remove_pad">Uninstall iDroid Assistant and its iPad share extension?</string>
+    <string name="helper_unavailable">This build does not include iDroid Assistant.</string>
     <string name="helper_install_confirm">Install iDroid Assistant in iOS? It replaces iDroid Clip.</string>
     <string name="helper_remove_confirm">Uninstall iDroid Assistant? This removes clipboard transfers and the iOS share extension.</string>
     <string name="helper_install">Install</string>

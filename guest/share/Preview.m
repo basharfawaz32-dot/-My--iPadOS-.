@@ -44,7 +44,9 @@ static NSArray *iconNames(NSDictionary *info) {
   return paths;
 }
 
-NSDictionary *packagePreview(NSString *path) {
+NSDictionary *packagePreview(NSString *path, BOOL *ambiguous) {
+  *ambiguous = NO;
+  BOOL found = NO;
   NSDictionary *info = nil;
   NSString *folder = nil;
   NSData *icon = nil;
@@ -64,15 +66,26 @@ NSDictionary *packagePreview(NSString *path) {
       if (!raw) continue;
       NSString *name = [NSString stringWithUTF8String:raw];
       if (!pass) {
-        if (![name hasPrefix:@"Payload/"] || ![name hasSuffix:@".app/Info.plist"] ||
-            name.pathComponents.count != 3) continue;
+        if (![name hasPrefix:@"Payload/"]) continue;
+        name = [[@"/" stringByAppendingString:name] stringByStandardizingPath];
+        if (![name hasPrefix:@"/Payload/"] || ![name hasSuffix:@".app/Info.plist"] ||
+            name.pathComponents.count != 4) continue;
+        name = [name substringFromIndex:1];
+        // Finish scanning even if the first member is unreadable. Extraction
+        // also rejects a second top-level application's metadata.
+        if (found) {
+          *ambiguous = YES;
+          archive_read_free(a);
+          return nil;
+        }
+        found = YES;
         NSData *data = readMember(a, entry, 2 << 20);
         id plist = data ? [NSPropertyListSerialization propertyListWithData:data options:0 format:nil error:nil] : nil;
         if ([plist isKindOfClass:NSDictionary.class] && string(plist[@"CFBundleIdentifier"])) {
           info = plist;
           folder = name.stringByDeletingLastPathComponent;
         }
-        break;
+        continue;
       }
       if (![name hasSuffix:@".png"] || ![name.stringByDeletingLastPathComponent isEqual:folder]) continue;
       NSUInteger index = [names indexOfObject:name.lastPathComponent];

@@ -139,6 +139,45 @@ final class InstallJobs {
         save(job, "unpack_failed", reason);
     }
 
+    // Match the daemon's LaunchServices decision, even when both clients have cached pipes.
+    static File clipboardCache(File apps, File selected) throws IOException {
+        String[] fields = read(selected).split("\n", -1);
+        if (fields.length != 2 || !("dev.idroid.install".equals(fields[0]) || "dev.idroid.clip".equals(fields[0]))
+                || !fields[1].toLowerCase(Locale.ROOT).matches(UUID_PATTERN)) return null;
+        File container = new File(apps, fields[1]);
+        File dir = new File(container, "Library/Caches");
+        if (!dir.equals(dir.getCanonicalFile())) return null;
+        File metadata = new File(container, ".com.apple.mobile_container_manager.metadata.plist");
+        if (!metadata.isFile() || metadata.length() > 65536 || !metadata.equals(metadata.getCanonicalFile())) return null;
+        String record = new String(Files.readAllBytes(metadata.toPath()), StandardCharsets.ISO_8859_1);
+        return record.contains(fields[0]) ? dir : null;
+    }
+
+    static final String HELPER = "assets/share/Payload/Install.app/";
+
+    static boolean bundledHelper(java.util.zip.ZipFile apk) {
+        for (String file : new String[]{"Info.plist", "Install", "PlugIns/Share.appex/Info.plist", "PlugIns/Share.appex/Share"}) {
+            java.util.zip.ZipEntry entry = apk.getEntry(HELPER + file);
+            if (entry == null || entry.isDirectory() || entry.getSize() <= 0) return false;
+        }
+        return true;
+    }
+
+    // Only the application's own Info.plist counts, never an embedded extension's.
+    static final class Payload {
+        private boolean metadata;
+
+        File entry(File staging, String name) throws IOException {
+            File file = payloadFile(staging, name);
+            if (file != null && file.getName().equals("Info.plist") && file.getParentFile().getName().endsWith(".app")
+                    && file.getParentFile().getParentFile().equals(new File(staging.getCanonicalFile(), "Payload"))) {
+                if (metadata) throw new IOException("Multiple application Info.plist entries");
+                metadata = true;
+            }
+            return file;
+        }
+    }
+
     static File payloadFile(File staging, String name) throws IOException {
         if (!name.startsWith("Payload/") || name.equals("Payload/")) return null;
         File root = new File(staging.getCanonicalFile(), "Payload");

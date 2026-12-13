@@ -5,7 +5,7 @@
 #include <unistd.h>
 
 extern void startClipboard(UILabel *label);
-extern NSDictionary *packagePreview(NSString *path);
+extern NSDictionary *packagePreview(NSString *path, BOOL *ambiguous);
 
 @interface LSApplicationProxy : NSObject
 + (instancetype)applicationProxyForIdentifier:(NSString *)identifier;
@@ -75,14 +75,16 @@ static NSString *text(NSString *zh, NSString *en) {
   UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[iconRow, title, detail, primary, closeButton]];
   stack.axis = UILayoutConstraintAxisVertical;
 #ifndef SHARE_EXTENSION
-  UILabel *clipboard = [UILabel new];
-  clipboard.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
-  clipboard.textColor = UIColor.secondaryLabelColor;
-  clipboard.textAlignment = NSTextAlignmentCenter;
-  clipboard.numberOfLines = 0;
-  clipboard.text = text(@"从安卓端的剪贴板菜单传递文字", @"Transfer text from the Android clipboard menu");
-  [stack addArrangedSubview:clipboard];
-  startClipboard(clipboard);
+  if (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPhone) {
+    UILabel *clipboard = [UILabel new];
+    clipboard.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    clipboard.textColor = UIColor.secondaryLabelColor;
+    clipboard.textAlignment = NSTextAlignmentCenter;
+    clipboard.numberOfLines = 0;
+    clipboard.text = text(@"从安卓端的剪贴板菜单传递文字", @"Transfer text from the Android clipboard menu");
+    [stack addArrangedSubview:clipboard];
+    startClipboard(clipboard);
+  }
 #endif
   stack.spacing = 14;
   stack.translatesAutoresizingMaskIntoConstraints = NO;
@@ -226,7 +228,9 @@ static NSString *text(NSString *zh, NSString *en) {
   if (!failure && (![fm createDirectoryAtPath:tmp withIntermediateDirectories:NO attributes:nil error:&error] ||
                    ![fm copyItemAtPath:url.path toPath:archive error:&error]))
     failure = error.localizedDescription;
-  NSDictionary *preview = failure ? nil : packagePreview(archive);
+  BOOL ambiguous = NO;
+  NSDictionary *preview = failure ? nil : packagePreview(archive, &ambiguous);
+  if (ambiguous) failure = text(@"安装包包含多个应用信息文件", @"Multiple application Info.plist entries.");
   dispatch_async(dispatch_get_main_queue(), ^{
     self->part = tmp;
 #ifdef SHARE_EXTENSION

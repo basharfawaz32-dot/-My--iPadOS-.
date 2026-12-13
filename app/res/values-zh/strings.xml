@@ -131,6 +131,10 @@
     <string name="ipa_pick_detail">从安卓本地选择 .ipa 或 .tipa 文件并安装到 %1$s</string>
     <string name="share_install">iDroid 助手</string>
     <string name="share_detail">管理 iOS 助手，用于分享安装 IPA、TIPA 和传递剪贴板文字</string>
+    <string name="share_detail_pad">管理 iPad 助手，用于分享安装 IPA、TIPA 文件</string>
+    <string name="helper_install_pad">在 iPad 中安装 iDroid 助手，以便从分享菜单安装 IPA、TIPA 文件？</string>
+    <string name="helper_remove_pad">是否卸载 iDroid 助手及其 iPad 分享扩展？</string>
+    <string name="helper_unavailable">此版本未包含 iDroid 助手。</string>
     <string name="helper_install_confirm">在 iOS 中安装 iDroid 助手？助手会替代原有的 iDroid Clip。</string>
     <string name="helper_remove_confirm">是否卸载 iDroid 助手？卸载后将无法从 iOS 分享安装包或传递剪贴板文字。</string>
     <string name="helper_install">安装</string>

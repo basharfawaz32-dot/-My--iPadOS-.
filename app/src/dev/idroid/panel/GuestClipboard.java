@@ -125,6 +125,8 @@ final class GuestClipboard {
         if (text.getBytes(StandardCharsets.UTF_8).length > LIMIT - HEADER) return -1;
         File home = Device.PHONE.home(a);
         File inbox = new InstallJobs(home).inbox;
+        File selected = new File(inbox, ".clipboard-client");
+        java.nio.file.Files.deleteIfExists(selected.toPath());
         FileDescriptor wake = pipe(inbox, ".wake", OsConstants.O_WRONLY);
         try { Os.write(wake, new byte[]{'C'}, 0, 1); }
         finally { Os.close(wake); }
@@ -133,22 +135,13 @@ final class GuestClipboard {
         while (SystemClock.elapsedRealtime() < end) {
             SystemClock.sleep(240);
             if (a.isDestroyed() || a.isFinishing()) return 0;
-            File[] containers = apps.listFiles();
-            if (containers == null) return 0;
-            for (File container : containers) {
-                File dir = new File(container, "Library/Caches");
-                if (!new File(dir, "idroid-clip-in").exists()) continue;
-                if (!dir.equals(dir.getCanonicalFile())) continue;
-                File metadata = new File(container, ".com.apple.mobile_container_manager.metadata.plist");
-                if (!metadata.isFile() || metadata.length() > 65536 || !metadata.equals(metadata.getCanonicalFile())) continue;
-                if (!new String(java.nio.file.Files.readAllBytes(metadata.toPath()),
-                        StandardCharsets.ISO_8859_1).contains("dev.idroid.install")) continue;
-                try {
-                    int n = exchange(dir, text, reply);
-                    if (n != -2) return n;
-                } catch (ErrnoException e) {
-                    if (e.errno != OsConstants.ENXIO && e.errno != OsConstants.ENOENT) throw e;
-                }
+            File dir = InstallJobs.clipboardCache(apps, selected);
+            if (dir == null || !new File(dir, "idroid-clip-in").exists()) continue;
+            try {
+                int n = exchange(dir, text, reply);
+                if (n != -2) return n;
+            } catch (ErrnoException e) {
+                if (e.errno != OsConstants.ENXIO && e.errno != OsConstants.ENOENT) throw e;
             }
         }
         return 0;
