@@ -28,6 +28,7 @@ final class VolumeLink {
     private final String path;  // ikernel's socket, in this app's files directory
     private final Listener listener;
     private final LinkedBlockingQueue<Float> outgoing = new LinkedBlockingQueue<>();
+    private volatile Runnable connected;  // a link came up: what the caller has to say first
     private volatile boolean running = true;
     private volatile LocalSocket socket;
     private Thread thread;
@@ -40,6 +41,12 @@ final class VolumeLink {
     /** The phone's media volume, 0..1: iOS's own follows it. */
     void set(float volume) {
         outgoing.offer(volume);
+    }
+
+    /** Called each time a link comes up, before any record of it is read: a value set before
+     *  the link went is cleared with the old queue, so it has to be set here. */
+    void setOnConnected(Runnable r) {
+        connected = r;
     }
 
     void start() {
@@ -64,6 +71,8 @@ final class VolumeLink {
                 s.connect(new LocalSocketAddress(path, LocalSocketAddress.Namespace.FILESYSTEM));
                 socket = s;
                 outgoing.clear();  // a step of a link that went is not this link's
+                Runnable up = connected;
+                if (up != null) up.run();
                 Thread writer = new Thread(() -> write(s), "volume-link-out");
                 writer.start();
                 DataInputStream in = new DataInputStream(s.getInputStream());

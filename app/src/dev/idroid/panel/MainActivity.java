@@ -30,8 +30,11 @@ public final class MainActivity extends Activity {
     private VolumeLink volume;          // iOS's volume, for the phone's media volume
     private android.media.AudioManager audio;
     private int maxVolume;
-    private float guestVolume = -1;  // iOS's, the last said
-    private float sentVolume = -1;   // what the phone last told iOS
+    private volatile float guestVolume = -1;  // iOS's, the last said
+    private volatile float sentVolume = -1;   // what the phone last told iOS
+    private volatile int volumeAtHide = -1;   // the phone's media step when iDroid went behind
+    private volatile float staleGuest = -1;   // the guest's level from before the background
+    private volatile long staleUntil;         // how long a record of it is the replay to drop
     private volatile long guestAt;   // when iOS's last came
     private PanelView panel;
     private GuestQuickActions quickActions;
@@ -462,8 +465,12 @@ public final class MainActivity extends Activity {
         }, "boot").start();
         if (!isInPictureInPictureMode()) openCameraLink();
         haptics = HapticLink.open(this);
-        volume = new VolumeLink(new java.io.File(getFilesDir(), "volume.sock").getPath(), this::onGuestVolume);
-        volume.start();
+        VolumeLink l = new VolumeLink(new java.io.File(getFilesDir(), "volume.sock").getPath(), this::onGuestVolume);
+        // On the link's own thread, before it reads the first record: a replay must not be
+        // applied before the question of whose volume is newer has been answered.
+        l.setOnConnected(this::decideReturn);
+        volume = l;
+        l.start();
         audio.registerAudioDeviceCallback(deviceCallback, volumeHandler);
         volumeHandler.postDelayed(volumePoll, 1000);
         android.content.IntentFilter ringer = new android.content.IntentFilter(android.media.AudioManager.RINGER_MODE_CHANGED_ACTION);
@@ -545,7 +552,36 @@ public final class MainActivity extends Activity {
      * iOS's volume: the phone's media volume follows it, so the sound heard is the volume the
      * iOS HUD shows (the keys are iOS's, and its HUD is the one that appears).
      */
+    /**
+     * A link came up after iDroid was behind: whose volume is the latest? The phone's, if it
+     * was changed outside (the guest replays the level it last knew, and that is older);
+     * otherwise iOS's, which a player may have changed while it played on.
+     */
+    private void decideReturn() {
+        int saved = volumeAtHide;
+        if (saved < 0) return;
+        int now = audio.getStreamVolume(android.media.AudioManager.STREAM_MUSIC);
+        if (now == saved) {
+            volumeAtHide = -1;  // nothing was changed outside: the guest's replay stands
+            return;
+        }
+        // The phone's level is the newer one, and it is the one a route change re-applies
+        // from here on. The guard stays up until the answer is whole: an audio-device
+        // callback in between must not put the level from before the background back.
+        staleGuest = guestVolume;  // what the guest still has, and what its replay will say
+        staleUntil = android.os.SystemClock.uptimeMillis() + 3000;
+        guestVolume = now / (float) maxVolume;
+        sentVolume = guestVolume;
+        volumeAtHide = -1;
+        if (volume != null) volume.set(sentVolume);
+    }
+
     private void onGuestVolume(float v) {
+        if (staleGuest >= 0 && android.os.SystemClock.uptimeMillis() < staleUntil
+                && Math.abs(v - staleGuest) <= 0.5f / maxVolume) {
+            return;  // the replay of the level the guest last knew, older than the phone's
+        }
+        staleGuest = -1;
         guestVolume = v;
         guestAt = android.os.SystemClock.uptimeMillis();
         sentVolume = v;  // what the phone has now came from iOS
@@ -555,6 +591,7 @@ public final class MainActivity extends Activity {
     /** iOS's volume on the media stream; applied again as the output changes (a route, a
      *  device of its own volume), which Android does without telling this app. */
     private void applyGuestVolume() {
+        if (volumeAtHide >= 0) return;  // coming back: whose level is newer is not answered yet
         float v = guestVolume;
         if (v < 0) return;
         int step = Math.round(v * maxVolume);
@@ -569,6 +606,7 @@ public final class MainActivity extends Activity {
         if (camera != null) { camera.close(); camera = null; }
         if (haptics != null) { haptics.close(); haptics = null; }
         volumeHandler.removeCallbacks(volumePoll);
+        volumeAtHide = audio.getStreamVolume(android.media.AudioManager.STREAM_MUSIC);
         panel.sampleFrames();
         audio.unregisterAudioDeviceCallback(deviceCallback);
         unregisterReceiver(ringerMode);
