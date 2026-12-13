@@ -133,26 +133,72 @@ EOF
     chmod 0755 "$JB/usr/bin/uicache"
 fi
 
-# 5a. Replace stock Procursus launchctl with an iOS 27-compatible shim.
-#     Stock Procursus launchctl links _launch_active_user_switch which was removed from
-#     libSystem.B.dylib on iOS 27, causing dyld aborts on Sileo's "Reboot Device" action
-#     and maintainer scripts. Hold and epoch-pin the launchctl package so apt upgrades do not
-#     overwrite the shim.
+# 5a. Replace stock Procursus launchctl, sbreload, ldrestart, and reboot with iOS 27-compatible shims.
+#     Stock Procursus launchctl links _launch_active_user_switch (removed on iOS 27), and stock
+#     sbreload/ldrestart/reboot fail on iOS 27 xpc_pipe_routine / launchd, leaving Sileo stuck on
+#     its black transition screen after installing tweaks like Choicy. Hold and epoch-pin launchctl
+#     so apt upgrades do not overwrite the shim.
+cat > "$JB/usr/bin/sbreload" << 'EOF'
+#!/var/jb/bin/sh
+export PATH="/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:$PATH"
+kill_proc() {
+  name="$1"
+  hit=0
+  if command -v killall >/dev/null 2>&1; then
+    killall -9 "$name" 2>/dev/null && hit=1 || true
+  fi
+  if [ "$hit" = "0" ] && command -v pkill >/dev/null 2>&1; then
+    pkill -9 -x "$name" 2>/dev/null && hit=1 || true
+  fi
+  if [ "$hit" = "0" ]; then
+    for pid in $(ps -ax -o pid=,comm= 2>/dev/null | awk -v n="$name" '$2 == n || $2 ~ ("/" n "$") { print $1 }'); do
+      kill -9 "$pid" 2>/dev/null || true
+    done
+  fi
+}
+kill_proc SpringBoard
+exit 0
+EOF
+chmod 0755 "$JB/usr/bin/sbreload"
+
+cat > "$JB/usr/bin/ldrestart" << 'EOF'
+#!/var/jb/bin/sh
+export PATH="/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:$PATH"
+kill_proc() {
+  name="$1"
+  hit=0
+  if command -v killall >/dev/null 2>&1; then
+    killall -9 "$name" 2>/dev/null && hit=1 || true
+  fi
+  if [ "$hit" = "0" ] && command -v pkill >/dev/null 2>&1; then
+    pkill -9 -x "$name" 2>/dev/null && hit=1 || true
+  fi
+  if [ "$hit" = "0" ]; then
+    for pid in $(ps -ax -o pid=,comm= 2>/dev/null | awk -v n="$name" '$2 == n || $2 ~ ("/" n "$") { print $1 }'); do
+      kill -9 "$pid" 2>/dev/null || true
+    done
+  fi
+}
+kill_proc Preferences
+kill_proc SpringBoard
+kill_proc Sileo
+exit 0
+EOF
+chmod 0755 "$JB/usr/bin/ldrestart"
+mkdir -p "$JB/sbin"
+cp "$JB/usr/bin/ldrestart" "$JB/sbin/reboot"
+chmod 0755 "$JB/sbin/reboot"
+
 cat > "$JB/usr/bin/launchctl" << 'EOF'
 #!/var/jb/bin/sh
 export PATH="/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:$PATH"
 case "${1:-}" in
-  reboot|kickstart|stop)
-    if [ "${1:-}" = "reboot" ] || printf '%s' "$*" | grep -qi "SpringBoard"; then
-      if command -v killall >/dev/null 2>&1; then
-        killall -9 SpringBoard 2>/dev/null || true
-      elif command -v pkill >/dev/null 2>&1; then
-        pkill -9 SpringBoard 2>/dev/null || true
-      else
-        for pid in $(ps -ax -o pid=,comm= 2>/dev/null | awk '$2 == "SpringBoard" || $2 ~ /\/SpringBoard$/ { print $1 }'); do
-          kill -9 "$pid" 2>/dev/null || true
-        done
-      fi
+  reboot)
+    exec /var/jb/usr/bin/ldrestart
+    ;;
+  kickstart|stop)
+    if printf '%s' "$*" | grep -qi "SpringBoard"; then
+      exec /var/jb/usr/bin/sbreload
     fi
     exit 0
     ;;

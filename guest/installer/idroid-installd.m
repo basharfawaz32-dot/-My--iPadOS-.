@@ -789,7 +789,7 @@ static BOOL pkgIsValidChmodMode(const char* m) {
   return YES;
 }
 
-static void pkgRestartSpringBoard(void) {
+static void pkgKillByExactPath(const char* const* targets, size_t nTargets) {
   int bytes = proc_listpids(1 /* PROC_ALL_PIDS */, 0, NULL, 0);
   if (bytes <= 0) return;
   size_t count = (size_t)bytes / sizeof(int32_t) + 32;
@@ -797,15 +797,37 @@ static void pkgRestartSpringBoard(void) {
   if (!pids) return;
   int got = proc_listpids(1, 0, pids, (int)(count * sizeof(int32_t)));
   size_t n = got > 0 ? (size_t)got / sizeof(int32_t) : 0;
-  for (size_t i = 0; i < n; ++i) {
-    if (pids[i] <= 1) continue;
-    char p[PATH_MAX];
-    if (proc_pidpath(pids[i], p, (uint32_t)sizeof p) > 0 &&
-        strcmp(p, "/System/Library/CoreServices/SpringBoard.app/SpringBoard") == 0) {
-      kill(pids[i], SIGKILL);
+  for (size_t t = 0; t < nTargets; ++t) {
+    for (size_t i = 0; i < n; ++i) {
+      if (pids[i] <= 1) continue;
+      char p[PATH_MAX];
+      if (proc_pidpath(pids[i], p, (uint32_t)sizeof p) > 0) {
+        if (strcmp(p, targets[t]) == 0 ||
+            (strcmp(targets[t], "Sileo") == 0 && strstr(p, "/Sileo.app/Sileo") != NULL)) {
+          kill(pids[i], SIGKILL);
+        }
+      }
     }
   }
   free(pids);
+}
+
+static void pkgRestartSpringBoard(void) {
+  static const char* const kTargets[] = {
+      "/System/Library/CoreServices/SpringBoard.app/SpringBoard",
+  };
+  pkgKillByExactPath(kTargets, 1);
+}
+
+static void pkgRestartUserspace(void) {
+  // Restart Preferences (so newly installed PreferenceLoader / Choicy bundles load),
+  // SpringBoard, and Sileo (clearing Sileo's blackout transition window cleanly).
+  static const char* const kTargets[] = {
+      "/Applications/Preferences.app/Preferences",
+      "/System/Library/CoreServices/SpringBoard.app/SpringBoard",
+      "Sileo",
+  };
+  pkgKillByExactPath(kTargets, 3);
 }
 
 static int pkgRunAllowedBinary(int cfd, const char* binPath, char* const* argv) {
@@ -897,8 +919,14 @@ static const char* pkgResolveCommandName(const char* raw) {
       "/private/var/jb/usr/bin/",
       "/var/jb/bin/",
       "/private/var/jb/bin/",
+      "/var/jb/usr/sbin/",
+      "/private/var/jb/usr/sbin/",
+      "/var/jb/sbin/",
+      "/private/var/jb/sbin/",
       "/usr/bin/",
       "/bin/",
+      "/usr/sbin/",
+      "/sbin/",
   };
   for (size_t i = 0; i < sizeof(kPrefixes) / sizeof(kPrefixes[0]); ++i) {
     size_t plen = strlen(kPrefixes[i]);
@@ -985,10 +1013,24 @@ static void handlePkgClient(int cfd) {
     goto done;
   }
 
+  if (strcmp(cmd, "ldrestart") == 0 || strcmp(cmd, "reboot") == 0 ||
+      strcmp(cmd, "userspace_reboot") == 0) {
+    BOOL argsOk = (argc == 1) || (argc == 2 && strcmp(cmd, "reboot") == 0 && strcmp(argv[1], "-q") == 0);
+    if (!argsOk) {
+      pkgSendError(cfd, "idroid-pkgd: invalid reboot arguments\n");
+    } else {
+      pkgRestartUserspace();
+      pkgSendExit(cfd, 0);
+    }
+    goto done;
+  }
+
   if (strcmp(cmd, "launchctl") == 0) {
     BOOL allowReload = NO;
+    BOOL userspace = NO;
     if (argc >= 2 && strcmp(argv[1], "reboot") == 0) {
       allowReload = YES;
+      userspace = YES;
     } else if (argc >= 3 && (strcmp(argv[1], "kickstart") == 0 || strcmp(argv[1], "stop") == 0)) {
       for (uint32_t i = 2; i < argc; ++i) {
         if (strcasestr(argv[i], "SpringBoard") != NULL) { allowReload = YES; break; }
@@ -997,7 +1039,8 @@ static void handlePkgClient(int cfd) {
     if (!allowReload) {
       pkgSendError(cfd, "idroid-pkgd: launchctl action not permitted\n");
     } else {
-      pkgRestartSpringBoard();
+      if (userspace) pkgRestartUserspace();
+      else pkgRestartSpringBoard();
       pkgSendExit(cfd, 0);
     }
     goto done;
