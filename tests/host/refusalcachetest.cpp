@@ -207,10 +207,12 @@ void test_repeated_expired_batches_stay_bounded() {
   }
   // Keys from the first batch were evicted by later batches. Their history is gone:
   // a new refusal starts the wait again at 30 s, not at the 60 s their old count
-  // would have given. Probe key 1 (evicted long ago): refused at `now`, still
-  // cached at now+29s, and made with capacity back at now+30s.
+  // would have given. Use key 2, a first-batch key that expired without a
+  // successful retry: key 1 (each batch's probe) was erased by its success, so
+  // its fresh 30 s wait would prove nothing about eviction. Key 2 is refused at
+  // `now`, still cached at now+29s, and made with capacity back at now+30s.
   now += 400 * kSecond;  // everything left in the cache expires
-  const uint64_t evicted = 1;
+  const uint64_t evicted = 2;
   check(!attempt(cache, device, evicted, now), "a key evicted by later batches is refused anew");
   device.capacity_free = true;
   check(!attempt(cache, device, evicted, now + 29 * kSecond), "cached 29 s into its fresh wait");
