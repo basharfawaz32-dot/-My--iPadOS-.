@@ -7,7 +7,9 @@
 // The cache must replay the refusal while capacity is gone, must post the create again
 // when its retry is due, and must forget the refusal once the create succeeds. A
 // refusal that never succeeds must back off instead of being re-translated on a fixed
-// short cycle.
+// short cycle. And repeated batches of distinct refused pipelines that expire unused
+// must stay within the entry cap: retry history lives in the same bounded map, so
+// expired entries still occupy their slots until a newer refusal evicts them.
 //   scripts/test-host.sh
 #include <cstdint>
 #include <cstdio>
@@ -145,6 +147,40 @@ void test_full_cache_makes_room() {
   check(!cache.lookup(9999, t0, &reply) == false, "and it is the one cached");
 }
 
+void test_repeated_expired_batches_stay_bounded() {
+  RefusalCache cache;
+  FakeDevice device;  // never succeeds: every key ends as expired history
+  uint64_t now = 100000 * kSecond;
+  uint64_t next_key = 1;
+  // Batch after batch of distinct keys, each left to expire by advancing the clock
+  // past its retry. Expired entries keep their slot as history, so the cache must
+  // evict them for room and size() must never pass the 4096 cap, however many
+  // batches arrive. A separate unbounded history map would fail the size checks.
+  for (int batch = 0; batch < 3; ++batch) {
+    for (int i = 0; i < 4096; ++i) {
+      attempt(cache, device, next_key++, now);
+      check(cache.size() <= 4096, "size stays within the cap while a batch arrives");
+      if (cache.size() > 4096) return;
+    }
+    check(cache.size() == 4096, "a full batch fills the cache to the cap");
+    now += 31 * kSecond;  // every refusal in the batch expires
+    for (uint64_t key = next_key - 4096; key < next_key; ++key) {
+      std::vector<uint8_t> reply;
+      cache.lookup(key, now, &reply);  // drop replies, keep counts (where still held)
+    }
+    check(cache.size() <= 4096, "expiring a batch keeps the size within the cap");
+  }
+  check(cache.size() <= 4096, "after several expired batches the cache is still bounded");
+  // History kept while there is room still backs a key off: its second refusal
+  // waits 60 s, not 30 s.
+  const uint64_t key = next_key;
+  check(!attempt(cache, device, key, now), "a fresh key is refused");
+  check(!attempt(cache, device, key, now + 30 * kSecond), "and refused again at its retry");
+  device.capacity_free = true;
+  check(!attempt(cache, device, key, now + 89 * kSecond), "still cached 59 s into the longer wait");
+  check(attempt(cache, device, key, now + 90 * kSecond), "and made when the longer wait is due");
+}
+
 }  // namespace
 
 int main() {
@@ -154,6 +190,7 @@ int main() {
   test_keys_are_independent();
   test_success_forgets_the_wait();
   test_full_cache_makes_room();
+  test_repeated_expired_batches_stay_bounded();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
     return 1;

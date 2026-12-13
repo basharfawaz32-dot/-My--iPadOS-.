@@ -4,8 +4,8 @@
 //
 // A pipeline create the device refused is answered from this cache, with a fresh seqno
 // and the current pipeline's obj_id, instead of being posted for translation again.
-// The refusal expires: when its retry is due the entry is dropped and the create is
-// posted again. No entry is kept for the host's life.
+// The refusal expires: when its retry is due the entry's reply is dropped and the
+// create is posted again. No entry is kept for the host's life.
 //
 // That is forced by the wire. A reflection's status is RGFX_PIPELINE_REFUSED (1) for
 // every unsuccessful create alike (reims-vgpu's refused_reflection sets the status and
@@ -27,6 +27,17 @@
 // succeeds forgets its entry (erase), so a recovered pipeline is never held to the
 // old wait again.
 //
+// The retry count lives in the entry itself, and entries_ is the only map: when a
+// retry falls due, lookup drops the reply but keeps the entry (count and due time
+// only, no bytes) until the key is stored again, succeeds, or is evicted. Total
+// retained metadata is therefore bounded by the entry cap, history included: batches
+// of distinct refused pipelines that expire unused cannot grow the cache without
+// limit, because an expired entry still occupies its slot until a newer refusal
+// needs the room. When the map is full, room comes first from history-only entries
+// (expired, reply already dropped), then from any expired entry, then from all.
+// Evicting a key forgets its count, so its next refusal starts the wait again at
+// 30 s; that is the price of a bounded cache, and it only ever makes a retry sooner.
+//
 // Times are a monotonic clock in nanoseconds, the caller's to pass (the host passes
 // CLOCK_MONOTONIC; the test passes its own). The map is not thread-safe: the host
 // holds its lock around it, as it held its lock around the map this replaces.
@@ -40,55 +51,52 @@
 class RefusalCache {
  public:
   // The reply cached for `key`, if one is still unexpired at `now_ns`. An expired
-  // entry is dropped, so the caller posts the create again; false then, and never
-  // for a key with no entry.
+  // entry loses its reply here -- the caller posts the create again -- but stays in
+  // the map as history (its retry count) until it is stored again, erased by a
+  // success, or evicted for room. False then, and never for a key with no entry.
   bool lookup(uint64_t key, uint64_t now_ns, std::vector<uint8_t>* reply) {
     auto it = entries_.find(key);
     if (it == entries_.end()) return false;
     if (now_ns < it->second.retry_at_ns) {
+      if (it->second.reply.empty()) return false;  // history only: retry not due, nothing to replay
       *reply = it->second.reply;
       return true;
     }
-    entries_.erase(it);
+    std::vector<uint8_t>().swap(it->second.reply);  // free the bytes, keep the count
     return false;
   }
 
   // Cache `reply` as `key`'s refusal at `now_ns`: its retry is due after the wait
-  // for how many times this create has been refused in a row without a success.
-  // lookup drops an expired entry but keeps that count in `attempts_`, so a create
-  // refused again at its retry waits longer than at its first refusal; erase (a
-  // success) forgets both together.
+  // for how many times this create has been refused in a row without a success. A
+  // key nothing has seen starts at the first wait; a key whose entry expired keeps
+  // its count in the entry lookup left behind, so a create refused again at its
+  // retry waits longer than at its first refusal; erase (a success) forgets both.
   void store(uint64_t key, const std::vector<uint8_t>& reply, uint64_t now_ns) {
     uint32_t attempts = 0;
     auto prior = entries_.find(key);
     if (prior != entries_.end()) {
       attempts = prior->second.attempts + 1;
-    } else {
-      auto counted = attempts_.find(key);
-      if (counted != attempts_.end()) attempts = counted->second + 1;
-      if (entries_.size() >= kMaxEntries) {
-        // Room first from entries whose retry is already due, then, if the map is
-        // still full of live refusals, from all of them: a full cache must not
-        // refuse the new entry, and a cleared entry's next retry simply reposts.
+    } else if (entries_.size() >= kMaxEntries) {
+      // Room first from history-only entries (expired, reply dropped), then from
+      // any expired entry, then, if the map is still full of live refusals, from
+      // all of them: a full cache must not refuse the new entry, and a cleared
+      // entry's next retry simply reposts.
+      for (auto it = entries_.begin(); it != entries_.end();)
+        it = (it->second.reply.empty() && it->second.retry_at_ns <= now_ns) ? entries_.erase(it) : ++it;
+      if (entries_.size() >= kMaxEntries)
         for (auto it = entries_.begin(); it != entries_.end();)
           it = (it->second.retry_at_ns <= now_ns) ? entries_.erase(it) : ++it;
-        if (entries_.size() >= kMaxEntries) {
-          entries_.clear();
-          attempts_.clear();
-        }
-      }
+      if (entries_.size() >= kMaxEntries) entries_.clear();
     }
     if (attempts > 20) attempts = 20;
-    attempts_[key] = attempts;
     entries_[key] = Entry{reply, now_ns + backoff_ns(attempts), attempts};
   }
 
   // Forget `key`: its create succeeded, so no wait applies to it again.
-  void erase(uint64_t key) {
-    entries_.erase(key);
-    attempts_.erase(key);
-  }
+  void erase(uint64_t key) { entries_.erase(key); }
 
+  // Entries retained, history-only ones included: the whole of the cache's memory
+  // in keys, never more than the cap.
   size_t size() const { return entries_.size(); }
 
   // The wait after the `attempts`-th refusal in a row (0: the first): 30 s, doubling
@@ -101,11 +109,10 @@ class RefusalCache {
 
  private:
   struct Entry {
-    std::vector<uint8_t> reply;
+    std::vector<uint8_t> reply;  // empty once the retry fell due: history only
     uint64_t retry_at_ns;
     uint32_t attempts;
   };
   static constexpr size_t kMaxEntries = 4096;
   std::unordered_map<uint64_t, Entry> entries_;
-  std::unordered_map<uint64_t, uint32_t> attempts_;  // refusals in a row, kept past a drop
 };

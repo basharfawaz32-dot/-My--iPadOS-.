@@ -297,6 +297,7 @@ struct GpuPerf {
   // Under lock: each thread already given render priority, by the name it had: a thread whose
   // TID the kernel gives to another is not mistaken for the one that had it.
   std::unordered_map<int32_t, std::string> boosted_;
+  std::unordered_map<int32_t, std::string> lowered_;  // background threads given the low placement
   std::chrono::steady_clock::time_point placed_at_{};  // under lock: the last full scan
 
   void init() {
@@ -374,9 +375,18 @@ struct GpuPerf {
   }
 
   // Each thread of this process whose work is a frame's: its window draw, its submissions and
-  // their completions, its service thread and its display relay. Never "reims-vgpu.grap": Linux
-  // truncates a thread's comm to 15 bytes, so the background shader compile pool
-  // ("reims-vgpu.graphics-compile-0..3") shares that prefix and is no part of a frame.
+  // their completions, its service thread and its display relay, at render priority on the
+  // performance cores. And the reverse for the library's background work: the shader-compile
+  // pool and its other helpers get a low priority and stay off the performance cores, so a
+  // burst of pipeline translations cannot take those cores and the nice-0 threads from the
+  // threads that carry a frame. Measured on a POCO F4 GT (SM8450) under scroll: the ADPF hint
+  // session is refused there, so nothing but this placement keeps each frame's stages out of
+  // the governor's slow state; m2v-complete alone took ~45% of a core while dozens of
+  // nice-0 compile workers ran anywhere, and frames arrived in bursts (0 dropped by the
+  // host, but presented in clumps), which reads as stutter in the iOS side panel and in
+  // scrolling. Never "reims-vgpu.grap" at render priority: Linux truncates a thread's comm
+  // to 15 bytes, so the background shader compile pool ("reims-vgpu.graphics-compile-0..3")
+  // shares that prefix and is no part of a frame; it is lowered instead.
   // QueueCreate bursts call this often: a full scan waits 500 ms after the last (the first
   // always scans), and a thread it has placed is not placed again unless its TID now names
   // another thread.
@@ -400,18 +410,37 @@ struct GpuPerf {
         ssize_t n = read(fd, comm, sizeof comm - 1);
         close(fd);
         if (n <= 0) continue;
-        if (strncmp(comm, "reims-vgpu.wind", 15) == 0 || strncmp(comm, "m2v-submit", 10) == 0 ||
-            strncmp(comm, "m2v-complete", 12) == 0 || strncmp(comm, "gpu-service", 11) == 0 ||
-            strncmp(comm, "display-link", 12) == 0) {
+        const bool frame_thread = strncmp(comm, "reims-vgpu.wind", 15) == 0 ||
+                                  strncmp(comm, "m2v-submit", 10) == 0 ||
+                                  strncmp(comm, "m2v-complete", 12) == 0 ||
+                                  strncmp(comm, "gpu-service", 11) == 0 ||
+                                  strncmp(comm, "display-link", 12) == 0;
+        // Background library work: the compile pool and the runtime's helpers. Their comm
+        // starts "reims-vgpu" but is not the window thread's; the name check above keeps
+        // the pool out of the frame set, and this branch keeps it off the fast cores.
+        const bool background = !frame_thread && (strncmp(comm, "reims-vgpu", 10) == 0 ||
+                                                  strncmp(comm, "m2v-reaper", 10) == 0 ||
+                                                  strncmp(comm, "m2v-blocks", 10) == 0);
+        if (frame_thread) {
           auto it = boosted_.find(tid);
-          if (it != boosted_.end() && it->second == comm) continue;
-          if (boost_tid(tid, -8, true)) boosted_[tid] = comm;
+          if (it == boosted_.end() || it->second != comm) {
+            if (boost_tid(tid, -12, true)) boosted_[tid] = comm;
+          }
+          lowered_.erase(tid);
+        } else if (background) {
+          auto it = lowered_.find(tid);
+          if (it == lowered_.end() || it->second != comm) {
+            if (boost_tid(tid, 10, false)) lowered_[tid] = comm;
+          }
+          boosted_.erase(tid);
         }
       }
       closedir(d);
     }
     for (auto it = boosted_.begin(); it != boosted_.end();)
       if (live.count(it->first)) ++it; else it = boosted_.erase(it);
+    for (auto it = lowered_.begin(); it != lowered_.end();)
+      if (live.count(it->first)) ++it; else it = lowered_.erase(it);
   }
 };
 
@@ -946,7 +975,7 @@ class Host {
     pthread_setname_np(pthread_self(), "gpu-service");
     {
       int32_t tid = static_cast<int32_t>(syscall(SYS_gettid));
-      perf_.boost_tid(tid, -8, true);
+      perf_.boost_tid(tid, -12, true);
       perf_.apply_placement();
     }
     const uint64_t data = RGFX_CONTROL_RING_DATA_SIZE;
