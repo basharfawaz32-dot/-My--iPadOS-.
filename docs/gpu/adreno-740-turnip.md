@@ -131,9 +131,16 @@ modifier only for CPU-readable native swapchain buffers whose modifier is unknow
 and IOSurface allocations keep their usual layouts. Known gralloc modifiers are used as reported.
 The native buffer still reaches SurfaceFlinger through the display link. This mode tries Turnip
 first and leaves the remembered automatic driver selection available when the mode is turned off.
-On the Poco F5, the patched driver reported linear swapchain images at the same row pitch. The
-Home Screen and Control Center were clear, and during repeated Home Screen swipes the display link
-delivered up to 107 frames in 1.01 seconds, with zero drops in the measured windows.
+The app offers this mode for the iPhone guest on `marble` and `marblein` with SM7475 on Android 17.
+
+On the Poco F5, the patched driver reported linear swapchain images at the same row pitch. Leaving
+UBWC available for Turnip's internal images improved full-resolution Home Screen drags. The
+CPU-readable swapchain remained linear and uncompressed in SurfaceFlinger, and the Home Screen and
+Control Center stayed clear. Two runs of twelve alternating 600 ms swipes produced 90.9 and 91.8
+presented frames per second at the panel's 120 Hz via `SurfaceFlinger --latency`, compared with
+80.1 and 80.8 with UBWC disabled globally. The host delivered up to 119 frames in a one-second
+window. The sampled median GPU clock fell from 580 to 515 MHz. Forcing GMEM with UBWC disabled gave
+76.0 and 82.4 presented frames per second.
 
 The Qualcomm `0800.70` driver also showed rainbow artifacts and heap placement refusals with both
 display paths on this device. The layout change applies to the Turnip scanlines.

@@ -15,6 +15,7 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.io.RandomAccessFile;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -61,7 +62,8 @@ final class Gpu {
         UBWC_HINT(R.string.settings_turnip_ubwc_hint, "TU_DEBUG=", "FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1"),
         UBWC(R.string.settings_turnip_ubwc, "TU_DEBUG="),
         SYSMEM(R.string.settings_turnip_sysmem, "TU_DEBUG=sysmem,noubwc"),
-        LINEAR_DISPLAY(R.string.settings_turnip_linear_display, "TU_DEBUG=noubwc");
+        // The CPU-readable swapchain is linear. Turnip can still compress its internal images.
+        LINEAR_DISPLAY(R.string.settings_turnip_linear_display, "TU_DEBUG=");
 
         private static final String PREF = "turnip_mode";
         final int label;
@@ -74,13 +76,32 @@ final class Gpu {
 
         static TurnipMode current(Context c) {
             String saved = c.getSharedPreferences("panel", Context.MODE_PRIVATE).getString(PREF, SAFE.name());
-            try { return valueOf(saved); }
+            try {
+                TurnipMode mode = valueOf(saved);
+                return mode == LINEAR_DISPLAY && !linearDisplayAvailable(c) ? SAFE : mode;
+            }
             catch (IllegalArgumentException e) { return SAFE; }
+        }
+
+        static TurnipMode[] available(Context c) {
+            TurnipMode[] modes = values();
+            return linearDisplayAvailable(c) ? modes : Arrays.copyOf(modes, LINEAR_DISPLAY.ordinal());
         }
 
         void save(Context c) {
             c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit().putString(PREF, name()).apply();
         }
+    }
+
+    private static boolean linearDisplayAvailable(Context c) {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                && supportsLinearDisplay(Device.current(c), Build.DEVICE, Build.SOC_MODEL, Build.VERSION.SDK_INT);
+    }
+
+    static boolean supportsLinearDisplay(Device guest, String board, String soc, int sdk) {
+        // The mismatch was measured on the Poco F5's Android 17 gralloc stack.
+        return guest == Device.PHONE && sdk == 37 && "SM7475".equals(soc)
+                && ("marble".equals(board) || "marblein".equals(board));
     }
 
     /**

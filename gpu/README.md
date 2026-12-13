@@ -95,7 +95,7 @@ bison, glslangValidator and CMake; `TURNIP=FILE` takes a `libvulkan_freedreno.so
 with `TURNIP_NOTICES=FILE`, its notices (its Mesa, and the copyright notices and terms of what is
 built into it).
 
-On a Poco F5 with full-screen Turnip scanlines, **Settings → Turnip GPU Mode → Prefer Turnip
+On a Poco F5 running Android 17 with full-screen Turnip scanlines, **Settings → Turnip GPU Mode → Prefer Turnip
 (linear display buffers)** selects Turnip at the next boot and requests CPU-readable gralloc
 swapchain buffers. The patched Turnip uses a linear layout when the allocator metadata supplies no
 modifier. The display link still sends buffer handles and fences. See the [Adreno 725

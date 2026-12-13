@@ -8,6 +8,16 @@ import java.util.Arrays;
 
 public class GpuDriverTest {
     public static void main(String[] args) throws Exception {
+        if (!Gpu.supportsLinearDisplay(Device.PHONE, "marblein", "SM7475", 37)
+                || !Gpu.supportsLinearDisplay(Device.PHONE, "marble", "SM7475", 37)) {
+            throw new AssertionError("Poco F5 linear display mode");
+        }
+        if (Gpu.supportsLinearDisplay(Device.MAC, "marblein", "SM7475", 37)
+                || Gpu.supportsLinearDisplay(Device.PHONE, "other", "SM7475", 37)
+                || Gpu.supportsLinearDisplay(Device.PHONE, "marblein", "SM8550", 37)
+                || Gpu.supportsLinearDisplay(Device.PHONE, "marblein", "SM7475", 36)) {
+            throw new AssertionError("linear display mode escaped the tested scope");
+        }
         File home = Files.createTempDirectory("gpu-driver").toFile();
         File driver = new File(home, "gpu-driver"), log = new File(home, "gpu-host.log");
         try {
