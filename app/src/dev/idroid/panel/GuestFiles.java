@@ -91,7 +91,7 @@ final class GuestFiles {
                 Log.w(TAG, "cannot create " + jb);
                 return;
             }
-            chmod(jb, 0755);
+            chmodBestEffort(jb, 0755);
             boolean hasUserDpkg = new File(jb, "Library/dpkg/status").isFile();
             try (InputStream raw = apk.getInputStream(entry);
                  GZIPInputStream gz = new GZIPInputStream(new BufferedInputStream(raw, 65536))) {
@@ -120,7 +120,7 @@ final class GuestFiles {
         if (dir == null) return;
         dir.mkdirs();
         for (File d = dir; d != null; d = d.getParentFile()) {
-            chmod(d, 0755);
+            chmodBestEffort(d, 0755);
             if (d.equals(stopAt)) break;
         }
     }
@@ -171,6 +171,13 @@ final class GuestFiles {
                 skipTarPayload(in, size);
                 continue;
             }
+            // On upgrades over an existing user dpkg database, never overwrite already-present
+            // files or symlinks (which may have been upgraded via apt/dpkg); only populate missing
+            // entries. Compatibility shims and giveMeRoot are updated explicitly afterwards.
+            if (preserveUserState && type != '5' && Files.exists(dst.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                skipTarPayload(in, size);
+                continue;
+            }
             boolean isAptOrSileoUserFile = name.equals("etc/apt/sources.list")
                     || name.startsWith("etc/apt/sources.list.d/")
                     || name.startsWith("etc/apt/sileo.list.d/")
@@ -185,7 +192,7 @@ final class GuestFiles {
 
             if (type == '5') {
                 mkdirs0755(dst, destRoot);
-                chmod(dst, (int) mode);
+                chmodBestEffort(dst, (int) mode);
                 skipTarPayload(in, size);
             } else if (type == '2') {
                 mkdirs0755(dst.getParentFile(), destRoot);
@@ -212,7 +219,7 @@ final class GuestFiles {
                             // Android SELinux denies hard links in app data dirs; copy regular files.
                             if (target.isFile()) {
                                 copyFile(target, dst, buf);
-                                chmod(dst, (int) mode);
+                                chmodBestEffort(dst, (int) mode);
                             } else {
                                 Log.w(TAG, "tar hardlink " + name + " -> " + link + ": " + e.getMessage());
                             }
@@ -236,7 +243,7 @@ final class GuestFiles {
                         rem -= n;
                     }
                 }
-                chmod(tmp, (int) mode);
+                chmodBestEffort(tmp, (int) mode);
                 if (!tmp.renameTo(dst)) {
                     tmp.delete();
                     throw new IOException("cannot place " + dst);
@@ -267,7 +274,7 @@ final class GuestFiles {
         }
     }
 
-    private static void chmod(File f, int mode) {
+    private static void chmodBestEffort(File f, int mode) {
         if (mode <= 0) return;
         try {
             Os.chmod(f.getPath(), mode & 07777);
@@ -396,7 +403,7 @@ final class GuestFiles {
         for (String rel : rootOwnedDirs) {
             File dir = new File(jb, rel);
             dir.mkdirs();
-            chmod(dir, 0755);
+            chmodBestEffort(dir, 0755);
         }
         String[] mobileCacheDirs = {
             "var/lib/apt/sileolists",
@@ -406,13 +413,13 @@ final class GuestFiles {
         for (String rel : mobileCacheDirs) {
             File dir = new File(jb, rel);
             dir.mkdirs();
-            chmod(dir, 0777);
+            chmodBestEffort(dir, 0777);
         }
         File marker = new File(jb, ".installed_dopamine");
         if (!marker.exists()) {
             try {
                 marker.createNewFile();
-                chmod(marker, 0644);
+                chmodBestEffort(marker, 0644);
             } catch (IOException ignored) {
             }
         }
@@ -515,7 +522,7 @@ final class GuestFiles {
         if (new File(jb, "bin/sh").exists()) {
             File rootBin = new File(root, "bin");
             rootBin.mkdirs();
-            chmod(rootBin, 0755);
+            chmodBestEffort(rootBin, 0755);
             File binSh = new File(rootBin, "sh");
             if (!Files.exists(binSh.toPath(), LinkOption.NOFOLLOW_LINKS)) {
                 try {
@@ -577,7 +584,7 @@ final class GuestFiles {
             try (OutputStream out = new FileOutputStream(file)) {
                 out.write(wrapper);
             }
-            chmod(file, 0755);
+            chmodBestEffort(file, 0755);
         } catch (IOException ignored) {
         }
     }
