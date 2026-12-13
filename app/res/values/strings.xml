@@ -75,6 +75,23 @@
     <string name="battery_allow">Allow running in the background</string>
     <string name="vendor_hint">On some phones (Xiaomi, Huawei, OPPO, vivo…) also allow iDroid to auto-start and to run in the background in the system\'s app settings.</string>
 
+    <string name="firmware_library">Firmware downloads</string>
+    <string name="firmware_library_detail">Download images for multiple devices</string>
+    <string name="firmware_library_intro">Choose one or more devices. iDroid downloads the files it needs from Apple and keeps them ready for setup.</string>
+    <string name="firmware_images">Available firmware</string>
+    <string name="firmware_image_detail">%1$s %2$s (%3$s) · %4$s</string>
+    <string name="firmware_download_selected">Download selected</string>
+    <string name="firmware_pause_batch">Pause downloads</string>
+    <string name="firmware_queued">Queued</string>
+    <string name="firmware_storage_free">%1$s free</string>
+    <string name="firmware_storage_selection">%1$s to download · %2$s free</string>
+    <string name="firmware_options">Download settings</string>
+    <string name="firmware_connections">Parallel connections</string>
+    <string name="firmware_connections_detail">Applies when the next firmware download starts.</string>
+    <string name="firmware_batch_metered">You’re on a metered connection.</string>
+    <string name="firmware_setup_busy">Setup is downloading or installing firmware.</string>
+    <string name="firmware_batch_busy">Firmware downloads are running. Pause them or let them finish to continue setup.</string>
+    <string name="firmware_device_title">%1$s firmware download</string>
     <string name="firmware_title">iOS firmware</string>
     <string name="firmware_body">%5$s %1$s (%2$s) for %3$s, from Apple\'s servers: %4$s to download, only the parts iDroid uses.</string>
     <string name="firmware_installed">The firmware is installed.</string>

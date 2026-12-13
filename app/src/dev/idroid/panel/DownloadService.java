@@ -20,17 +20,26 @@ import android.os.Looper;
 import android.os.PowerManager;
 import android.util.Log;
 
+import java.util.ArrayList;
+import java.util.EnumMap;
+import java.util.List;
+import java.util.Set;
+
 /**
- * The firmware's download (FirmwareDownload) and then its install (FirmwareInstall), in the
- * foreground with a notification, so that they go on while the user is elsewhere and the
- * screen is off: they take a while.
+ * Downloads firmware in the foreground with a notification. Setup installs its download;
+ * the Settings queue keeps each download for later installation.
  */
 public final class DownloadService extends Service {
     static final String START = "dev.idroid.panel.download.START", PAUSE = "dev.idroid.panel.download.PAUSE";
     private static final String CHANNEL = "download";
     private static final int NOTIFICATION = 1;
 
-    private static FirmwareDownload running;  // main thread; also while the install runs
+    private static final String BATCH = "devices";
+    private static volatile FirmwareDownload active;
+    private static boolean running;  // main thread; includes time between downloads
+    private static boolean batch;    // main thread
+    private static final EnumMap<Device, FirmwareDownload.Status> batchStatus = new EnumMap<>(Device.class);
+    private volatile Device notificationDevice;
     private static volatile FirmwareInstall installing;
     private static volatile boolean localRun;
     private static volatile boolean cancelled;
@@ -48,12 +57,26 @@ public final class DownloadService extends Service {
         c.startService(new Intent(c, DownloadService.class).setAction(START));
     }
 
+    static void startBatch(Context c, Set<Device> devices) {
+        List<String> names = new ArrayList<>();
+        for (Device device : Device.listed())
+            if (devices.contains(device)) names.add(device.name());
+        c.startService(new Intent(c, DownloadService.class).setAction(START)
+                .putExtra(BATCH, names.toArray(new String[0])));
+    }
+
+    static boolean batchRunning() { return running && batch; }
+
+    static boolean setupRunning() { return running && !batch; }
+
+    static FirmwareDownload.Status batchStatus(Device d) { return batchStatus.get(d); }
+
     static void pause(Context c) {
         c.startService(new Intent(c, DownloadService.class).setAction(PAUSE));
     }
 
     static boolean running() {
-        return running != null;
+        return running;
     }
 
     static boolean installing() {
@@ -66,10 +89,41 @@ public final class DownloadService extends Service {
         if (PAUSE.equals(action)) {
             if (localRun) { cancelled = true; if (installing != null) installing.stop(); return START_NOT_STICKY; }
             if (installing != null) return START_NOT_STICKY;  // it would start over: it goes on
-            if (running != null) running.stop();
-            else stopSelf();
+            cancelled = true;
+            FirmwareDownload download = active;
+            if (download != null) download.stop();
+            if (!running) stopSelf();
             return START_NOT_STICKY;
         }
+        if (running || !START.equals(action)) {
+            if (!running) stopSelf();
+            return START_NOT_STICKY;
+        }
+        final Uri local = intent.getData();
+        final String[] names = intent.getStringArrayExtra(BATCH);
+        final List<Device> queue = new ArrayList<>();
+        final EnumMap<Device, FirmwareDownload.Status> jobs = new EnumMap<>(Device.class);
+        batch = names != null;
+        if (batch) {
+            for (String name : names) {
+                Device device = Device.valueOf(name);
+                if (jobs.containsKey(device) || device.installed(this) || FirmwareDownload.downloaded(this, device))
+                    continue;
+                queue.add(device);
+                jobs.put(device, new FirmwareDownload.Status());
+            }
+            if (queue.isEmpty()) {
+                stopSelf();
+                return START_NOT_STICKY;
+            }
+            batchStatus.clear();
+            batchStatus.putAll(jobs);
+        }
+        final Device current = Device.current(this);
+        notificationDevice = batch ? queue.get(0) : current;
+        running = true;
+        localRun = local != null;
+        cancelled = false;
         try {
             // Name the manifest's type: some Android 17 phones take a foreground service started
             // without one as of type "none" and refuse it (InvalidForegroundServiceTypeException).
@@ -82,32 +136,37 @@ public final class DownloadService extends Service {
             // service, so best with iDroid open.
             Log.w("iDroid", "firmware download: not let into the foreground", e);
         }
-        if (running != null) return START_NOT_STICKY;
-        final FirmwareDownload d = new FirmwareDownload(this);
-        running = d;
-        final Uri local = intent == null ? null : intent.getData();
-        localRun = local != null;
-        cancelled = false;
         wake = getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "iDroid:download");
         wake.acquire();
         wifi = getSystemService(WifiManager.class).createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "iDroid:download");
         if (local == null) wifi.acquire();
         new Thread(() -> {
             try {
-                if (local != null) {
+                if (names != null) {
+                    for (Device device : queue) {
+                        if (cancelled) break;
+                        FirmwareDownload.Status status = jobs.get(device);
+                        notificationDevice = device;
+                        download(device, status);
+                    }
+                } else if (local != null) {
                     installing = new FirmwareInstall(this, local);
                     if (!cancelled && !Kernel.hasFirmware(this)) installing.run();
                 } else {
-                    if (!FirmwareDownload.downloaded(this)) d.run();
+                    if (!FirmwareDownload.downloaded(this, current)) download(current, FirmwareDownload.status);
                     else FirmwareDownload.status.phase = FirmwareDownload.Phase.DONE;
-                    if (FirmwareDownload.status.phase == FirmwareDownload.Phase.DONE && !Kernel.hasFirmware(this)) {
+                    if (!cancelled && FirmwareDownload.status.phase == FirmwareDownload.Phase.DONE
+                            && !Kernel.hasFirmware(this)) {
                         installing = new FirmwareInstall(this);
                         installing.run();
                     }
                 }
             } finally {
                 main.post(() -> {
-                    running = null;
+                    active = null;
+                    running = false;
+                    batch = false;
+                    main.removeCallbacks(update);
                     installing = null;
                     localRun = false;
                     if (wake.isHeld()) wake.release();
@@ -123,10 +182,18 @@ public final class DownloadService extends Service {
         return START_NOT_STICKY;
     }
 
+    private void download(Device device, FirmwareDownload.Status status) {
+        FirmwareDownload download = new FirmwareDownload(this, device, status);
+        active = download;
+        if (cancelled) download.stop();
+        download.run();
+        active = null;
+    }
+
     private final Runnable update = new Runnable() {
         @Override
         public void run() {
-            if (running == null) return;
+            if (!running) return;
             getSystemService(NotificationManager.class).notify(NOTIFICATION, notification());
             main.postDelayed(this, 1000);
         }
@@ -136,7 +203,8 @@ public final class DownloadService extends Service {
         NotificationManager nm = getSystemService(NotificationManager.class);
         nm.createNotificationChannel(new NotificationChannel(CHANNEL, getString(R.string.notification_channel),
                 NotificationManager.IMPORTANCE_LOW));
-        FirmwareDownload.Status s = FirmwareDownload.status;
+        Device device = notificationDevice;
+        FirmwareDownload.Status s = batch ? batchStatus.get(device) : FirmwareDownload.status;
         boolean install = installing != null;
         String text;
         int permille;
@@ -145,20 +213,21 @@ public final class DownloadService extends Service {
             permille = (int) (i.done * 1000 / FirmwareInstall.total());
             text = SetupActivity.installStep(this) + " · " + permille / 10 + " % · " + FirmwareInstall.progressDetail(this);
         } else {
-            permille = (int) (s.done * 1000 / FirmwareDownload.total(this));
-            text = getString(R.string.firmware_progress, Setup.bytes(s.done), Setup.bytes(FirmwareDownload.total(this)));
+            permille = (int) (s.done * 1000 / device.downloadTotal());
+            text = getString(R.string.firmware_progress, Setup.bytes(s.done), Setup.bytes(device.downloadTotal()));
             if (s.phase == FirmwareDownload.Phase.DOWNLOADING && s.speed > 0)
                 text += " · " + getString(R.string.firmware_speed, Setup.bytes((long) s.speed),
-                        Setup.duration(this, (long) ((FirmwareDownload.total(this) - s.done) / s.speed)));
+                        Setup.duration(this, (long) ((device.downloadTotal() - s.done) / s.speed)));
         }
-        PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, SetupActivity.class)
-                        .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP),
-                PendingIntent.FLAG_IMMUTABLE);
+        Intent destination = batch ? SettingsActivity.firmwareIntent(this)
+                : new Intent(this, SetupActivity.class).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        PendingIntent open = PendingIntent.getActivity(this, 0, destination, PendingIntent.FLAG_IMMUTABLE);
         PendingIntent pause = PendingIntent.getService(this, 1,
                 new Intent(this, DownloadService.class).setAction(PAUSE), PendingIntent.FLAG_IMMUTABLE);
         Notification.Builder b = new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(R.drawable.ic_launcher_monochrome)
-                .setContentTitle(Device.current(this).words(getString(install ? R.string.notification_title_install : R.string.notification_title)))
+                .setContentTitle(batch ? getString(R.string.firmware_device_title, device.name)
+                        : device.words(getString(install ? R.string.notification_title_install : R.string.notification_title)))
                 .setContentText(text)
                 .setProgress(1000, permille, false)
                 .setOngoing(true)

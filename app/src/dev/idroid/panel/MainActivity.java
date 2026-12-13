@@ -3,13 +3,18 @@
 package dev.idroid.panel;
 
 import android.app.Activity;
+import android.content.Intent;
 import android.os.Build;
 import android.os.Bundle;
+import android.view.DisplayCutout;
+import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
+import android.widget.FrameLayout;
+import android.widget.ImageButton;
 import android.window.BackEvent;
 import android.window.OnBackAnimationCallback;
 import android.window.OnBackInvokedDispatcher;
@@ -34,6 +39,7 @@ public final class MainActivity extends Activity {
     private float sentVolume = -1;   // what the phone last told iOS
     private volatile long guestAt;   // when iOS's last came
     private PanelView panel;
+    private ImageButton settingsButton;
     private GuestQuickActions quickActions;
     private HomeReady homeReady;
     private boolean watch;
@@ -59,6 +65,58 @@ public final class MainActivity extends Activity {
         macControls = new MacControls(this, () -> link);
         all.addView(macControls);
         return all;
+    }
+
+    private View withSettingsButton(View guest) {
+        FrameLayout root = new FrameLayout(this);
+        // Keep guest gestures routed to the view that received the first finger.
+        root.setMotionEventSplittingEnabled(false);
+        root.addView(guest);
+
+        Ui ui = new Ui(this);
+        int size = ui.dp(48);
+        int margin = ui.dp(12);
+        settingsButton = new ImageButton(this);
+        settingsButton.setImageResource(R.drawable.ic_shortcut_settings);
+        settingsButton.setBackground(null);
+        settingsButton.setPadding(0, 0, 0, 0);
+        settingsButton.setContentDescription(getString(R.string.settings_title));
+        settingsButton.setTooltipText(getString(R.string.settings_title));
+        settingsButton.setOnClickListener(v -> openSettings());
+        settingsButton.setVisibility(isInPictureInPictureMode() ? View.GONE : View.VISIBLE);
+        FrameLayout.LayoutParams position = new FrameLayout.LayoutParams(size, size, Gravity.TOP | Gravity.END);
+        position.topMargin = margin;
+        position.setMarginEnd(margin);
+        root.addView(settingsButton, position);
+        if (Build.VERSION.SDK_INT >= 28) insetSettingsButton(root, position, margin);
+        return root;
+    }
+
+    @android.annotation.TargetApi(28)
+    private void insetSettingsButton(FrameLayout root, FrameLayout.LayoutParams position, int margin) {
+        root.setOnApplyWindowInsetsListener((view, insets) -> {
+            DisplayCutout cutout = insets.getDisplayCutout();
+            int top = margin;
+            int end = margin;
+            if (cutout != null) {
+                top += cutout.getSafeInsetTop();
+                end += view.getLayoutDirection() == View.LAYOUT_DIRECTION_RTL
+                        ? cutout.getSafeInsetLeft() : cutout.getSafeInsetRight();
+            }
+            if (position.topMargin != top || position.getMarginEnd() != end) {
+                position.topMargin = top;
+                position.setMarginEnd(end);
+                settingsButton.setLayoutParams(position);
+            }
+            return insets;
+        });
+    }
+
+    void openSettings() {
+        if (Build.VERSION.SDK_INT >= 31 && Device.current(this) == Device.PHONE && hasPip(this)
+                && wantsPip()) setPipParams(false);
+        startActivity(new Intent(this, SettingsActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_USER_ACTION));
     }
 
     private final Runnable reapplyImmersive = () -> {
@@ -95,13 +153,12 @@ public final class MainActivity extends Activity {
         link = new PanelLink(panel, this);
         panel.setLink(link);
         if (device.ios()) homeReady = new HomeReady(this, panel);
-        if (watch) setContentView(withWatchCase(panel));
-        else if (mac) setContentView(withMacControls(panel));
-        else if (device == Device.PAD) setContentView(panel.withZoomButton());
-        else {
-            setContentView(panel);
-            if (hasPip(this)) panel.onLayout(this::updatePip);
-        }
+        View guest = panel;
+        if (watch) guest = withWatchCase(panel);
+        else if (mac) guest = withMacControls(panel);
+        else if (device == Device.PAD) guest = panel.withZoomButton();
+        else if (hasPip(this)) panel.onLayout(this::updatePip);
+        setContentView(withSettingsButton(guest));
         if (Build.VERSION.SDK_INT >= 30) installImmersiveInsetsListener();
         applyImmersiveMode();
         if (Build.VERSION.SDK_INT >= 34) followBackGestures();
@@ -329,7 +386,7 @@ public final class MainActivity extends Activity {
     }
 
     // Use the displayed panel, excluding any letterboxing. The guest keeps its boot geometry.
-    private android.app.PictureInPictureParams pipParams() {
+    private android.app.PictureInPictureParams pipParams(boolean autoEnter) {
         android.app.PictureInPictureParams.Builder b = new android.app.PictureInPictureParams.Builder();
         android.graphics.RectF bounds = new android.graphics.RectF();
         panel.screen(bounds);
@@ -347,14 +404,18 @@ public final class MainActivity extends Activity {
             b.setAspectRatio(new android.util.Rational(Math.max(4200, Math.min(23800, ratio)), 10000));
             if (!source.isEmpty()) b.setSourceRectHint(source);
         }
-        if (Build.VERSION.SDK_INT >= 31) b.setAutoEnterEnabled(wantsPip());
+        if (Build.VERSION.SDK_INT >= 31) b.setAutoEnterEnabled(autoEnter);
         return b.build();
     }
 
     private void updatePip() {
         if (Build.VERSION.SDK_INT < 31 || !resumed || panel == null || watch || !hasPip(this)
                 || isFinishing() || isDestroyed() || isInPictureInPictureMode()) return;
-        try { setPictureInPictureParams(pipParams()); }
+        setPipParams(wantsPip());
+    }
+
+    private void setPipParams(boolean autoEnter) {
+        try { setPictureInPictureParams(pipParams(autoEnter)); }
         catch (IllegalStateException | IllegalArgumentException e) { android.util.Log.w("iDroid", "PiP unavailable", e); }
     }
 
@@ -363,7 +424,7 @@ public final class MainActivity extends Activity {
         super.onUserLeaveHint();
         if (Build.VERSION.SDK_INT >= 31 || panel == null || watch || isFinishing()
                 || isInPictureInPictureMode() || !hasPip(this) || !wantsPip()) return;
-        try { enterPictureInPictureMode(pipParams()); }
+        try { enterPictureInPictureMode(pipParams(false)); }
         catch (IllegalStateException | IllegalArgumentException e) { android.util.Log.w("iDroid", "PiP unavailable", e); }
     }
 
@@ -377,6 +438,7 @@ public final class MainActivity extends Activity {
     public void onPictureInPictureModeChanged(boolean small, android.content.res.Configuration config) {
         super.onPictureInPictureModeChanged(small, config);
         if (panel == null) return;
+        settingsButton.setVisibility(small ? View.GONE : View.VISIBLE);
         // The panel and audio stay connected until onStop. Release capture while minimized.
         if (small) {
             panel.cancelTouches();

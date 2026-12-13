@@ -4,12 +4,19 @@ package dev.idroid.panel;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Context;
+import android.content.Intent;
+import android.net.ConnectivityManager;
+import android.os.Handler;
+import android.os.Looper;
 import android.graphics.Typeface;
 import android.os.Build;
 import android.os.Bundle;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
+import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -19,15 +26,40 @@ import android.window.OnBackInvokedDispatcher;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.util.EnumMap;
+import java.util.EnumSet;
 
 /**
  * The app's settings: what the launcher's shortcut opens (a long press on the app's icon,
- * res/xml/shortcuts.xml). Checking for a new version (UpdateCheck), reporting a problem on
- * GitHub, about the app, and the licenses. A task of its
+ * res/xml/shortcuts.xml), the setup guide and the guest controls. A task of its
  * own (AndroidManifest.xml), so that opening it leaves iOS's where it is.
  */
 public final class SettingsActivity extends Activity {
-    private enum Page { MAIN, ABOUT, LICENSES, TEXT }
+    private enum Page { MAIN, FIRMWARE, ABOUT, LICENSES, TEXT }
+
+    private static final String OPEN_FIRMWARE = "dev.idroid.panel.settings.FIRMWARE";
+
+    static Intent firmwareIntent(Context c) {
+        return new Intent(c, SettingsActivity.class).setAction(OPEN_FIRMWARE)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+    }
+
+    private final EnumSet<Device> selectedFirmware = EnumSet.noneOf(Device.class);
+    private final EnumMap<Device, TextView> firmwareProgress = new EnumMap<>(Device.class);
+    private final EnumMap<Device, CheckBox> firmwareChoices = new EnumMap<>(Device.class);
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private boolean firmwareBusy;
+    private Button firmwareAction;
+    private TextView storageSummary;
+    private final Runnable tick = new Runnable() {
+        @Override public void run() {
+            if (page == Page.FIRMWARE) {
+                if (firmwareBusy != DownloadService.running()) render();
+                else refreshFirmware();
+            }
+            main.postDelayed(this, 1000);
+        }
+    };
 
     private Ui ui;
     private int WHITE, GREY, GREEN, RED;  // the palette (Ui), under the names the code reads
@@ -47,6 +79,17 @@ public final class SettingsActivity extends Activity {
     @Override protected void onStart() {
         super.onStart();
         diagnostics.resume();
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        if (page == Page.FIRMWARE) render();
+        main.postDelayed(tick, 1000);
+    }
+
+    @Override protected void onPause() {
+        main.removeCallbacks(tick);
+        super.onPause();
     }
 
     @Override protected void onStop() {
@@ -108,9 +151,19 @@ public final class SettingsActivity extends Activity {
         if (saved != null) {
             page = Page.valueOf(saved.getString("page", Page.MAIN.name()));
             textAsset = saved.getString("text");
+            String[] selection = saved.getStringArray("firmware");
+            if (selection != null)
+                for (String name : selection) selectedFirmware.add(Device.valueOf(name));
+        } else if (OPEN_FIRMWARE.equals(getIntent().getAction())) {
+            page = Page.FIRMWARE;
         }
         if (Build.VERSION.SDK_INT >= 33) takeBack();
         render();
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        if (OPEN_FIRMWARE.equals(intent.getAction())) go(Page.FIRMWARE);
     }
 
     @Override
@@ -118,6 +171,10 @@ public final class SettingsActivity extends Activity {
         super.onSaveInstanceState(out);
         out.putString("page", page.name());
         out.putString("text", textAsset);
+        String[] selection = new String[selectedFirmware.size()];
+        int index = 0;
+        for (Device device : selectedFirmware) selection[index++] = device.name();
+        out.putStringArray("firmware", selection);
     }
 
     @android.annotation.TargetApi(33)
@@ -149,8 +206,13 @@ public final class SettingsActivity extends Activity {
     private void render() {
         body.removeAllViews();
         updateDetail = logsDetail = null;
+        firmwareProgress.clear();
+        firmwareChoices.clear();
+        firmwareAction = null;
+        storageSummary = null;
         switch (page) {
             case MAIN: main(); break;
+            case FIRMWARE: firmware(); break;
             case ABOUT: about(); break;
             case LICENSES: licenses(); break;
             case TEXT: text(); break;
@@ -162,6 +224,8 @@ public final class SettingsActivity extends Activity {
     private void main() {
         title.setText(R.string.settings_title);
         LinearLayout g = group(null);
+        row(g, getString(R.string.firmware_library), getString(R.string.firmware_library_detail),
+                v -> go(Page.FIRMWARE));
         updateDetail = row(g, getString(R.string.settings_update), getString(R.string.settings_version, version()), v -> checkUpdate());
         if (checking) updateDetail.setText(R.string.update_checking);
         g = group(getString(R.string.settings_device));
@@ -253,6 +317,151 @@ public final class SettingsActivity extends Activity {
         row(g, getString(R.string.settings_licenses), null, v -> go(Page.LICENSES));
     }
 
+    private void firmware() {
+        title.setText(R.string.firmware_library);
+        paragraph(getString(R.string.firmware_library_intro));
+        firmwareBusy = DownloadService.running();
+        if (DownloadService.setupRunning()) paragraph(getString(R.string.firmware_setup_busy));
+
+        LinearLayout images = group(getString(R.string.firmware_images));
+        for (Device device : Device.listed()) {
+            boolean available = !device.installed(this) && !FirmwareDownload.downloaded(this, device);
+            if (!available) selectedFirmware.remove(device);
+            CheckBox box = new CheckBox(this);
+            box.setContentDescription(device.name);
+            box.setChecked(selectedFirmware.contains(device));
+            box.setEnabled(available && !firmwareBusy);
+            box.setVisibility(available ? View.VISIBLE : View.GONE);
+            box.setOnCheckedChangeListener((button, checked) -> {
+                if (checked) selectedFirmware.add(device);
+                else selectedFirmware.remove(device);
+                refreshSelection();
+            });
+            LinearLayout words = new LinearLayout(this);
+            words.setOrientation(LinearLayout.VERTICAL);
+            label(words, device.name, 17, WHITE);
+            label(words, getString(R.string.firmware_image_detail, device.system, device.version,
+                    device.build, Setup.bytes(device.downloadTotal())), 13, GREY);
+            firmwareProgress.put(device, label(words, "", 13, GREY));
+            firmwareChoices.put(device, box);
+            ui.controlRow(images, words, box, box.isEnabled() ? v -> box.toggle() : null);
+        }
+
+        storageSummary = label(body, "", 14, GREY);
+        storageSummary.setPadding(0, dp(12), 0, 0);
+        if (getSystemService(ConnectivityManager.class).isActiveNetworkMetered())
+            paragraph(getString(R.string.firmware_batch_metered));
+
+        if (DownloadService.batchRunning()) {
+            ui.button(body, getString(R.string.firmware_pause_batch), v -> {
+                v.setEnabled(false);
+                DownloadService.pause(this);
+            });
+        } else if (!DownloadService.setupRunning()) {
+            firmwareAction = ui.button(body, getString(R.string.firmware_download_selected), v -> {
+                if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                        != android.content.pm.PackageManager.PERMISSION_GRANTED)
+                    requestPermissions(new String[] {android.Manifest.permission.POST_NOTIFICATIONS}, 1);
+                DownloadService.startBatch(this, selectedFirmware);
+                v.setEnabled(false);
+                main.postDelayed(() -> { if (page == Page.FIRMWARE) render(); }, 150);
+            });
+            ui.primary(firmwareAction);
+        }
+
+        LinearLayout options = group(getString(R.string.firmware_options));
+        int connections = FirmwareDownload.connectionCount(this);
+        row(options, getString(R.string.firmware_connections), Integer.toString(connections), v -> {
+            int[] counts = FirmwareDownload.CONNECTION_CHOICES;
+            String[] choices = new String[counts.length];
+            int checked = 0;
+            for (int i = 0; i < counts.length; i++) {
+                choices[i] = Integer.toString(counts[i]);
+                if (counts[i] == connections) checked = i;
+            }
+            ui.choose(getString(R.string.firmware_connections), choices, checked, which -> {
+                FirmwareDownload.setConnectionCount(this, counts[which]);
+                render();
+            });
+        });
+        ui.footer(options, getString(R.string.firmware_connections_detail));
+        refreshFirmware();
+    }
+
+    private void refreshFirmware() {
+        for (Device device : Device.listed()) {
+            TextView detail = firmwareProgress.get(device);
+            boolean installed = device.installed(this);
+            boolean downloaded = FirmwareDownload.downloaded(this, device);
+            String text;
+            int color = GREY;
+            if (installed || downloaded) {
+                text = getString(installed ? R.string.firmware_installed : R.string.firmware_downloaded);
+                color = GREEN;
+            } else {
+                FirmwareDownload.Status status = DownloadService.setupRunning() ? null : DownloadService.batchStatus(device);
+                long have = FirmwareDownload.have(this, device);
+                text = have == 0 ? "" : getString(R.string.firmware_progress, Setup.bytes(have),
+                        Setup.bytes(device.downloadTotal()));
+                if (status != null) {
+                    switch (status.phase) {
+                        case IDLE:
+                            if (DownloadService.batchRunning()) text = getString(R.string.firmware_queued);
+                            break;
+                        case CONNECTING: text = getString(R.string.firmware_connecting); break;
+                        case DOWNLOADING:
+                            text = getString(R.string.firmware_progress, Setup.bytes(status.done),
+                                    Setup.bytes(device.downloadTotal()));
+                            break;
+                        case WAITING: text = getString(R.string.firmware_waiting, status.retryIn); break;
+                        case VERIFYING: text = getString(R.string.firmware_verifying); break;
+                        case PAUSED:
+                            text = text.isEmpty() ? getString(R.string.firmware_paused)
+                                    : getString(R.string.firmware_paused) + " · " + text;
+                            break;
+                        case FAILED:
+                            text = getString(R.string.firmware_error,
+                                    status.noSpace ? getString(R.string.firmware_no_space) : status.error);
+                            color = RED;
+                            break;
+                        default: break;
+                    }
+                }
+            }
+            CheckBox box = firmwareChoices.get(device);
+            if (installed || downloaded) {
+                selectedFirmware.remove(device);
+                box.setVisibility(View.GONE);
+            }
+            detail.setText(text);
+            detail.setTextColor(color);
+            detail.setVisibility(text.isEmpty() ? View.GONE : View.VISIBLE);
+        }
+        refreshSelection();
+    }
+
+    private void refreshSelection() {
+        long free = Setup.freeStorage(this);
+        long remaining = 0;
+        for (Device device : selectedFirmware)
+            remaining += Math.max(0, device.downloadTotal() - FirmwareDownload.have(this, device));
+        long required = remaining + FirmwareDownload.STORAGE_RESERVE;
+        boolean fits = selectedFirmware.isEmpty() || required <= free;
+        String summary;
+        if (selectedFirmware.isEmpty())
+            summary = getString(R.string.firmware_storage_free, Setup.bytes(free));
+        else if (fits)
+            summary = getString(R.string.firmware_storage_selection, Setup.bytes(remaining), Setup.bytes(free));
+        else
+            summary = getString(R.string.device_storage_low, Setup.bytes(free), Setup.bytes(required));
+        storageSummary.setText(summary);
+        storageSummary.setTextColor(fits ? GREY : RED);
+        if (firmwareAction != null) {
+            firmwareAction.setEnabled(!selectedFirmware.isEmpty() && fits && !DownloadService.running());
+            firmwareAction.setAlpha(firmwareAction.isEnabled() ? 1f : .45f);
+        }
+    }
+
     private void chooseTurnipMode(Gpu.TurnipMode current) {
         Gpu.TurnipMode[] modes = Gpu.TurnipMode.values();
         String[] labels = new String[modes.length];
@@ -278,6 +487,10 @@ public final class SettingsActivity extends Activity {
                 .setMessage(getString(R.string.settings_device_switch_detail, Device.current(this).name))
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(android.R.string.ok, (dialog, which) -> {
+                    if (DownloadService.running()) {
+                        android.widget.Toast.makeText(this, R.string.settings_device_busy, android.widget.Toast.LENGTH_LONG).show();
+                        return;
+                    }
                     final android.content.Context app = getApplicationContext();
                     new Thread(() -> {
                         Kernel.switchTo(app, d);
