@@ -29,6 +29,7 @@ import android.widget.Toast;
 final class GuestQuickActions {
     static final String ACTION = "dev.idroid.panel.GUEST_QUICK_ACTIONS";
     private final MainActivity activity;
+    private final PanelView panel;
     private final Ui ui;
     private final SharedPreferences prefs;
     private final SharedPreferences.OnSharedPreferenceChangeListener changed = (p, key) -> {
@@ -39,7 +40,8 @@ final class GuestQuickActions {
     private Dialog dialog;
     private boolean restarting;
 
-    GuestQuickActions(MainActivity activity) {
+    GuestQuickActions(MainActivity activity, PanelView panel) {
+        this.panel = panel;
         this.activity = activity;
         ui = new Ui(activity);
         prefs = activity.getSharedPreferences("panel", Context.MODE_PRIVATE);
@@ -58,7 +60,7 @@ final class GuestQuickActions {
     private void updateButton() {
         boolean show = active && !restarting && dialog == null && prefs.getBoolean(QuickButton.ENABLED, false);
         if (show && floating == null) {
-            floating = new QuickButton(activity, prefs, background(24, 0xbc586273, 0xcc19212d), this::show);
+            floating = new QuickButton(activity, prefs, background(24, 0xbc586273, 0xcc19212d), this::show, panel::home);
             floating.attach(activity.findViewById(android.R.id.content));
         }
         if (floating != null) floating.setVisibility(show ? View.VISIBLE : View.GONE);

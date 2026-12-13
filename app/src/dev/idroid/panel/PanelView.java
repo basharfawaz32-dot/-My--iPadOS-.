@@ -1247,6 +1247,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
     }
 
+    void home() {
+        if (!showsIos()) return;
+        link.key(PanelLink.USAGE_HOME, true);
+        link.key(PanelLink.USAGE_HOME, false);
+    }
+
     /** iOS is on the panel, to take a back gesture. */
     boolean showsIos() {
         if (link == null || !panelOn || waking) return false;
