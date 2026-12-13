@@ -414,12 +414,36 @@ int main() {
     p.planes[0] = {1170, 2097, 0, 0, 10264576, 1024, 16, 16};
     p.planes[1] = {1170, 2097, 10264576, 0, 2762752, 256, 16, 16};
     p.alloc_size = 0xc6e608;
+    iosurface::Props with_base = p;
     check(iosurface::layout(p) && p.pixel_format == 0x62336138 && p.plane_count == 2 &&
               p.planes[0].bytes_per_element == 4 && p.planes[1].bytes_per_element == 1 &&
               p.planes[0].element_width == 1 && p.planes[1].element_width == 1 &&
               p.planes[0].bytes_per_row == 4736 && p.planes[1].bytes_per_row == 1216 &&
               p.alloc_size == vm::round_up(4736ull * 2097 + 1216ull * 2097),
           "&b38 strips 16x16 tile geometry and serves linear two-plane b3a8");
+
+    // The compressed allocations are disjoint, but the alpha base is inside the
+    // expanded linear color plane. Derive new bases and offsets at either alignment.
+    constexpr uint64_t color_base = 4096, color_size = 4ull << 20;
+    with_base.planes[0] = {1170, 2097, color_base, 0, color_size, 1024, 16, 16, color_base, true};
+    with_base.planes[1].base = with_base.planes[1].offset = color_base + color_size;
+    with_base.planes[1].has_base = true;
+    with_base.alloc_size = with_base.planes[1].base + with_base.planes[1].size;
+    for (uint32_t alignment : {64u, 256u}) {
+      gpu::g_rows = alignment;
+      auto q = with_base;
+      const uint64_t color_stride = alignment == 64 ? 4736 : 4864;
+      const uint64_t alpha_stride = alignment == 64 ? 1216 : 1280;
+      check(iosurface::layout(q) && q.pixel_format == 0x62336138 &&
+                !q.planes[0].has_base && !q.planes[1].has_base &&
+                !q.planes[0].base && !q.planes[1].base &&
+                q.planes[0].offset == 0 && q.planes[0].bytes_per_row == color_stride &&
+                q.planes[1].offset == color_stride * 2097 &&
+                q.planes[1].bytes_per_row == alpha_stride &&
+                q.alloc_size == vm::round_up((color_stride + alpha_stride) * 2097),
+            "&b38 with explicit compressed bases lays out disjoint linear planes");
+    }
+    gpu::g_rows = 64;
   }
   {
     // Unmapped '&8v0' with an alloc too small for generic layout: method() must answer

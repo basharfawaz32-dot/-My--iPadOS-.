@@ -352,6 +352,9 @@ void compress_normalize(Props& p) {
           Plane& pl = p.planes[i];
           if (!pl.width) pl.width = p.width;
           if (!pl.height) pl.height = p.height;
+          // Compressed allocation starts no longer describe the linear planes.
+          pl.base = 0;
+          pl.has_base = false;
           pl.offset = 0;
           pl.bytes_per_row = 0;
           pl.size = 0;
