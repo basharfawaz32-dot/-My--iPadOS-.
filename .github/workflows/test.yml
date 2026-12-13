@@ -138,6 +138,7 @@ jobs:
             build/host/stattest
             build/host/torchtest
             build/host/iokittest
+            build/host/semtest
           if-no-files-found: error
 
   fwprep:
