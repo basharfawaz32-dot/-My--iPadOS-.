@@ -175,8 +175,10 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
 `scripts/build-apk.sh`):
 
 - **Display & input (`PanelView.java`, `DisplayLink.java`, `PanelLink.java`).** Shows the
-  panel full-screen under Android's hidden system bars and around camera cutouts (sized as
-  large as fits when aspect ratios differ). There are no on-screen hardware buttons:
+  panel full-screen under Android's hidden system bars and around camera cutouts: as the home
+  app it covers the screen (scaled to cover, the excess cropped by the view's edges, so no
+  black borders), otherwise as large as fits when aspect ratios differ, with the rest black.
+  There are no on-screen hardware buttons:
   Android's volume keys map to iOS's volume keys, Android's ringer mode is the position of
   iOS's ring/silent switch (silent or vibrate is silent), and with no lock screen the side
   button does not lock (tapping wakes the panel if iOS turns it off). Edge swipes forward
@@ -190,6 +192,37 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   edge is the one the panel saw the touch come down at before Android took it. The whole
   right edge is Android's for this, so an iOS app's own swipe from that edge (Safari's
   forward) does not reach it.
+  In desktop mode the swipe up from the bottom edge is iOS's home too: Android shows its own
+  navigation bar once and takes that touch, and the panel replays it into iOS
+  (`replayHomeSwipe`) as soon as it is in front again. Outside desktop mode the bottom edge
+  stays Android's, as it always was.
+- **Desktop guard (`Guard.java`, `DesktopGuard.java`, `GuardOverlay.java`, `GuardBoot.java`,
+  `res/xml/desktop_guard.xml`).** While iDroid is the home app, keeps it on screen without
+  fixing it in place and without a device owner: an accessibility service reports which app
+  came forward, anything else that reaches the foreground is covered by a mask window that
+  cannot be touched (`GuardOverlay`), the system bars are hidden, and a boot receiver re-opens
+  the app after a restart (`GuardBoot`). The mask cannot put iDroid back by itself — asking for
+  that is a background activity start, which Android refuses — so a tap on the mask is the
+  request the system accepts, and every way back goes through a tap. The guard is off until
+  the service is granted in Settings, and its own switch gates it.
+- **Home role (`HomeRole.java`, `AndroidManifest.xml`'s `.HomeAlias`).** iDroid can be the
+  home app — what a home press and a swipe up from the bottom open — through an activity-alias
+  that starts disabled: a widget and the IPA installer open `MainActivity` by name, and a
+  component that handles HOME cannot also have that. The settings' home row offers it: the
+  alias is enabled just before the system's own role request and withdrawn again if the role
+  is not given, and the app re-enables it on launch, since an app update disables a disabled
+  alias's replacement and a granted role would otherwise be lost. The role does not put
+  Android's system bars away by itself: its status bar and shade still come down over iOS, and
+  tapping a notification or another app there leaves iDroid, with iOS running on in the
+  background — the desktop guard (below) is what keeps that from being a way out. What the
+  role buys is the gesture — a swipe up from the bottom is the launcher's rather than the
+  system navigation's, so it reaches iOS's home — and the panel covers the screen instead of
+  fitting inside it. The way out is volume down, three quick taps: it asks before it leaves,
+  and without the role the same three taps are three steps of iOS's volume. There is no
+  on-screen exit; the whole screen is iOS. Both keys held together are still its screenshot
+  (`#924`, which no tap of one key reaches).
+  Android's own status bar still comes down over iOS: opening another app from the shade
+  leaves the screen with iOS running on, which is not a way out of iOS.
 - **Motion sensors (`MotionSensors.java`).** Android's accelerometer, gyroscope and
   magnetometer, each turned on while iOS wants it (CMMotionManager's updates, through the
   sensors' HID services in `backboardd`) at the rate it asks for; samples go over the panel

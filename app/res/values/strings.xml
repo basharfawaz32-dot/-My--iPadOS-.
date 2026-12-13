@@ -5,6 +5,11 @@
     <string name="status_first_boot_detail">This takes about a minute. Later starts are faster.</string>
     <string name="status_failed">iOS did not start</string>
     <string name="status_failed_detail">Its log is files/ikernel.log</string>
+    <string name="status_leaving">Leaving iOS</string>
+    <string name="status_leaving_detail">Android\'s home takes the screen back.</string>
+    <string name="exit_confirm_title">Leave iOS?</string>
+    <string name="exit_confirm_detail">Android\'s home takes the screen back, and iOS stops until it is started again.</string>
+    <string name="exit_confirm_leave">Leave</string>
 
     <!-- The first-run guide (SetupActivity). -->
     <string name="setup_step">Step %1$d of %2$d</string>
@@ -158,6 +163,15 @@
     <string name="settings_title">Settings</string>
     <string name="settings_version">Version %1$s</string>
     <string name="settings_update">Check for updates</string>
+    <string name="settings_home">Home screen</string>
+    <string name="home_off">Off: the Android launcher is your home screen</string>
+    <string name="home_on">iDroid is your home screen</string>
+    <string name="home_detail">While iDroid is the home app, volume down three quick taps leaves iOS for the Android home app you choose; one tap, and two, are still iOS\'s volume, and both keys held together are still the screenshot. There is no on-screen exit: the whole screen is iOS. iOS still fills the screen (the panel covers it instead of fitting inside it), and a swipe up from its bottom edge is iOS\'s home, not Android\'s. Pulling Android\'s status bar down and opening another app only takes the screen: iOS keeps running in the background.</string>
+    <string name="settings_guard">Desktop guard</string>
+    <string name="guard_detail">Holds iDroid on screen while it is the home app, with nothing to fix in place and no device owner: the accessibility service watches which app came forward, anything else that reaches the screen is covered by a mask that cannot be touched, and the system bars are hidden so the top edge and the bottom stay with iOS. Grant the service by hand, in Settings, Accessibility: this app is listed there as the desktop guard. One thing it cannot do is put itself back in front, which only a tap on that mask asks the system for, so the way back is a tap anywhere. A status bar a ROM keeps above every window still slides.</string>
+    <string name="guard_service_description">iDroid\'s desktop guard: keeps iDroid in front.</string>
+    <string name="guard_notification">iDroid keeps the screen</string>
+    <string name="notification_channel_guard">Desktop guard</string>
     <string name="settings_device">Device</string>
     <string name="settings_device_current">running now</string>
     <string name="settings_device_switch">Switch to %1$s?</string>

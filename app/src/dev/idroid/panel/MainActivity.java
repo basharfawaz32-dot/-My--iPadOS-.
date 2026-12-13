@@ -3,13 +3,18 @@
 package dev.idroid.panel;
 
 import android.app.Activity;
+import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.SystemClock;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
+import android.view.Gravity;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
+import android.widget.FrameLayout;
 import android.window.BackEvent;
 import android.window.OnBackAnimationCallback;
 import android.window.OnBackInvokedDispatcher;
@@ -96,6 +101,7 @@ public final class MainActivity extends Activity {
             });
         };
         Kernel.onEnd = end;
+        HomeRole.sync(this);      // a role given before an update: the alias offers again
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         // The whole screen, under the system bars and around a camera cutout, as the
         // phone's own panel goes around its.
@@ -120,6 +126,12 @@ public final class MainActivity extends Activity {
         else {
             setContentView(Build.VERSION.SDK_INT >= 30 ? aboveNavigationBar(panel) : panel);
             if (hasPip(this)) panel.onLayout(this::updatePip);
+        }
+        // Back in the panel: what leaving paused is asked for again, and the guard's strips come
+        // back with it.
+        if (Guard.enabled(this)) {
+            Guard.setPaused(this, false);
+            GuardOverlay.start(this);
         }
         if (Build.VERSION.SDK_INT >= 30) installImmersiveInsetsListener();
         applyImmersiveMode();
@@ -243,6 +255,30 @@ public final class MainActivity extends Activity {
                 this::backUnseen);
     }
 
+    /**
+     * A shade pull starts at the very top, where the panel gets no touch because the status bar
+     * is in front there. The pull belongs to iOS, which draws its own notification centre from
+     * that edge, so nothing eats it; if the system shows its bars for it anyway, they are hidden
+     * again once the pull is over.
+     */
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent e) {
+        if (e.getActionMasked() == MotionEvent.ACTION_DOWN && e.getY() < statusBarHeightPx() * 2) {
+            panel.postDelayed(this::applyImmersiveMode, 300);
+        }
+        return super.dispatchTouchEvent(e);
+    }
+
+    /** The status bar's height; 0 where the window has no insets yet. */
+    private int statusBarHeightPx() {
+        WindowInsets i = getWindow().getDecorView().getRootWindowInsets();
+        if (i == null) return 0;
+        if (Build.VERSION.SDK_INT >= 30) {
+            return i.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars()).top;
+        }
+        return i.getSystemWindowInsetTop();
+    }
+
     @Override
     public boolean dispatchKeyEvent(KeyEvent e) {
         // Before Android 13 back is a key (from 13 on, onCreate's callback has it), with nothing
@@ -257,6 +293,10 @@ public final class MainActivity extends Activity {
             case KeyEvent.KEYCODE_VOLUME_UP:
             case KeyEvent.KEYCODE_VOLUME_DOWN:
                 if (watch) { usage = 0; break; }  // the Digital Crown, below
+                // Only while a home press is ours — the role's or the guard's: without either a
+                // tap is iOS's volume, and three of them one after another must stay three steps
+                // of it.
+                if (homeRole || Guard.active(this)) trackExit(e);
                 if (e.getRepeatCount() == 0 && (e.getAction() == KeyEvent.ACTION_DOWN || e.getAction() == KeyEvent.ACTION_UP))
                     volumeKey(e.getKeyCode() == KeyEvent.KEYCODE_VOLUME_UP, e.getAction() == KeyEvent.ACTION_DOWN);
                 return true;
@@ -471,9 +511,21 @@ public final class MainActivity extends Activity {
         super.onResume();
         resumed = true;
         if (panel != null && !isInPictureInPictureMode()) openCameraLink();
+        homeRole = HomeRole.isDefault(this);
+        // Desktop mode is the role, nothing else: the phone covering its screen and taking the
+        // bottom gesture are what being the home app is for, not what launching iOS is.
+        PanelView.desktopMode = homeRole;
         updatePip();
         WindowBrightness.apply(this);
         applyImmersiveMode();
+        // Back in front after Android took the touch that started at the bottom edge: that touch
+        // was iOS's home swipe, and the panel gets it now instead of losing it to the system.
+        // Only as the home app: outside desktop mode a swipe from the bottom is Android's, as it
+        // always was.
+        if (panel != null) {
+            boolean fromBottom = panel.takenEdge() == PanelView.EDGE_BOTTOM;
+            if (fromBottom && homeRole) panel.replayHomeSwipe();
+        }
     }
 
     @Override
@@ -492,6 +544,17 @@ public final class MainActivity extends Activity {
     // be the emergency slider) and the side button pressed; as either comes up, the side button
     // and volume up are let go, and nothing more is sent until both are up.
     private boolean volUpHeld, volDownHeld, chord, iosVolUp, iosVolDown;
+
+    // The way out, since a home press is iOS's when the role is ours: volume down, three quick
+    // taps. One tap, and two, are still iOS's volume (VolumeLink); both keys held together are
+    // the iPhone's screenshot, which no tap of this one reaches (#924).
+    private static final int EXIT_TAPS = 3;
+    private static final long EXIT_TAP_MS = 500;  // the longest between two of them
+    private int volumeDownTaps;
+    private long volumeDownTapAt;
+    private boolean exitAsked;
+    private boolean exiting;
+    private boolean homeRole;  // whether the home press is ours now (refreshed in onResume)
 
     private void volumeKey(boolean up, boolean down) {
         if (up) volUpHeld = down; else volDownHeld = down;
@@ -515,6 +578,59 @@ public final class MainActivity extends Activity {
         }
         link.key(up ? PanelLink.USAGE_VOLUME_UP : PanelLink.USAGE_VOLUME_DOWN, down);
         if (up) iosVolUp = down; else iosVolDown = down;
+    }
+
+    /**
+     * Volume down, three quick taps: the way out. The taps still reach iOS, as the phone's do
+     * (one, and two, are its volume); the third asks before it leaves.
+     */
+    private void trackExit(KeyEvent e) {
+        if (e.getAction() != KeyEvent.ACTION_DOWN || e.getRepeatCount() != 0) return;
+        if (e.getKeyCode() != KeyEvent.KEYCODE_VOLUME_DOWN) {
+            volumeDownTaps = 0;  // the count is volume down's alone
+            return;
+        }
+        long now = SystemClock.uptimeMillis();
+        volumeDownTaps = now - volumeDownTapAt <= EXIT_TAP_MS ? volumeDownTaps + 1 : 1;
+        volumeDownTapAt = now;
+        if (volumeDownTaps < EXIT_TAPS) return;
+        volumeDownTaps = 0;
+        askExit();
+    }
+
+    /** The taps ask before they leave: the dialog's Leave runs {@link #exit()}. */
+    private void askExit() {
+        if (exiting || exitAsked || isFinishing()) return;
+        exitAsked = true;
+        new android.app.AlertDialog.Builder(this)
+                .setTitle(R.string.exit_confirm_title)
+                .setMessage(R.string.exit_confirm_detail)
+                .setPositiveButton(R.string.exit_confirm_leave, (dialog, which) -> exit())
+                .setNegativeButton(android.R.string.cancel, null)
+                .setOnDismissListener(dialog -> exitAsked = false)
+                .show();
+    }
+
+    /** Out of iOS: its processes end, and Android's home gets the screen back. */
+    private void exit() {
+        if (exiting) return;
+        exiting = true;
+        // The guard exists to keep this panel in front; it must not drag it back now that the
+        // whole point is to hand the screen to Android's desktop.
+        Guard.setPaused(this, true);
+        GuardOverlay.stop(this);
+        final boolean home = HomeRole.isDefault(this);
+        panel.setStatus(getString(R.string.status_leaving), getString(R.string.status_leaving_detail));
+        new Thread(() -> {
+            Kernel.shutdown();
+            runOnUiThread(() -> {
+                // Not the role request (HomeRole.ask): that asks for the role for iDroid, which is
+                // what a leave would be asking for a second time. The alias stops offering and the
+                // page opens where another home app is chosen.
+                if (home) HomeRole.release(this);
+                finishAndRemoveTask();
+            });
+        }, "exit").start();
     }
 
     @Override

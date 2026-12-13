@@ -85,6 +85,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      */
     private final boolean watch;
     private final boolean mac;
+    /**
+     * The app is Android's home app: the phone is a phone running iOS, and the panel covers the
+     * whole screen (cropping the excess of a panel that is not this screen's shape) rather than
+     * sitting in it, so the black borders a launcher would show are not there. Off, the panel is
+     * what it always was: as large as fits, with the rest of the screen left black.
+     */
+    static volatile boolean desktopMode;
     private static final float WATCH_FILL = 0.70f;
     static final float WATCH_CORNER = 0.2f;
     private volatile float pixelScale;  // this screen's pixels for one of the panel's
@@ -442,7 +449,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 hostSize = 0;
             }
         }
-        float w = Math.min(width, height * aspect), h;
+        // Cover: in desktop mode, scale proportionally to cover the whole view (max), the excess
+        // cropped by the view's own edges, so the screen has no black borders. Otherwise, and on a
+        // watch (its case is cut around the panel, and a larger panel would spill out of it), fit.
+        boolean cover = desktopMode && !watch;
+        float w = (cover ? Math.max(width, height * aspect) : Math.min(width, height * aspect)), h;
         if (watch) {
             w *= WATCH_FILL;
             if (panelWidth == 0) panelWidth = Device.WATCH.panelWidth;
@@ -1218,10 +1229,15 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
     }
 
-    static final int EDGE_NONE = 0, EDGE_LEFT = 1, EDGE_RIGHT = 2;
+    static final int EDGE_NONE = 0, EDGE_LEFT = 1, EDGE_RIGHT = 2, EDGE_BOTTOM = 3;
     /** How far from a side edge a finger comes down for Android's back gesture, at most. */
     private static final float BACK_EDGE_DP = 64f;
+    /** How far from the bottom edge a finger comes down for the system's home gesture, at most. */
+    private static final float HOME_EDGE_DP = 96f;
+    /** The finger index a replayed home swipe uses: the last one, so a real finger never has it. */
+    private static final int REPLAY_FINGER = MAX_FINGERS - 1;
     private float downX = -1;  // main thread: where the touch under way came down, -1: none
+    private float downY = -1;  // main thread: and how far up the screen it did
     private int takenEdge;     // main thread: see takenEdge()
 
     /**
@@ -1233,13 +1249,20 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         int action = e.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) {
             downX = e.getX();
+            downY = e.getY();
             takenEdge = EDGE_NONE;
         } else if (action == MotionEvent.ACTION_UP) {
             downX = -1;
+            downY = -1;
         } else if (action == MotionEvent.ACTION_CANCEL && downX >= 0) {
-            float edge = Math.min(getWidth() / 4f, BACK_EDGE_DP * getResources().getDisplayMetrics().density);
-            takenEdge = downX <= edge ? EDGE_LEFT : downX >= getWidth() - edge ? EDGE_RIGHT : EDGE_NONE;
+            float density = getResources().getDisplayMetrics().density;
+            float edge = Math.min(getWidth() / 4f, BACK_EDGE_DP * density);
+            float home = HOME_EDGE_DP * density;
+            takenEdge = downX <= edge ? EDGE_LEFT
+                    : downX >= getWidth() - edge ? EDGE_RIGHT
+                    : downY >= getHeight() - home ? EDGE_BOTTOM : EDGE_NONE;
             downX = -1;
+            downY = -1;
         }
     }
 
@@ -1252,6 +1275,24 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         int edge = takenEdge;
         takenEdge = EDGE_NONE;
         return edge;
+    }
+
+    /**
+     * Gives iOS the swipe up from the bottom edge that Android took for its own home gesture:
+     * the same finger, in the same place, once the panel is back in front. Android owns that
+     * edge and no app can take it back, so this is the swipe the panel would have had.
+     */
+    void replayHomeSwipe() {
+        if (link == null || getWidth() <= 0 || getHeight() <= 0) return;
+        float density = getResources().getDisplayMetrics().density;
+        float x = getWidth() / 2f;
+        float from = getHeight() - 2 * density;
+        float to = getHeight() * 0.8f;
+        long t = SystemClock.uptimeMillis() * 1000000L;
+        send(t, REPLAY_FINGER, PanelLink.DOWN, x, from);
+        postDelayed(() -> send(t + 16_000_000L, REPLAY_FINGER, PanelLink.MOVE, x, from - (from - to) * 0.45f), 16);
+        postDelayed(() -> send(t + 32_000_000L, REPLAY_FINGER, PanelLink.MOVE, x, to), 32);
+        postDelayed(() -> send(t + 48_000_000L, REPLAY_FINGER, PanelLink.UP, x, to), 48);
     }
 
     static boolean isMouseEvent(MotionEvent e) {
