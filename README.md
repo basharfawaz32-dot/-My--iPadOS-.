@@ -127,11 +127,17 @@ interactive web viewer. See [Dockerfile](Dockerfile) and
 [docker-compose.yml](docker-compose.yml) to build locally or mount optional guest
 components.
 
-#### macOS (experiment)
+#### macOS (experiment, does not boot to the desktop yet)
 
-The same image can boot the macOS 27.2.1 guest (MacBook Air M1, as in the app's macOS
-experiment) by choosing its device. It needs ~14 GB of downloads and ~65 GB of free disk, and
-keeps its own root in `/data/mac`, so the iPhone's files in the same volume stay as they are:
+> **Limitation:** macOS's WindowServer needs a Metal device and, unlike iOS, has no CPU
+> fallback. In the app that device is `reims-graphics.bundle` (built with Xcode) plus `gpu-host`
+> (Android-only, Metal on Vulkan). This image has neither, so macOS installs and starts but
+> `SkyLight` aborts with `No suitable Metal devices present after 30 seconds` and no desktop
+> appears. Use the Android app for macOS; the iPhone device works in Docker.
+
+The image can install and start the macOS 27.2.1 guest (MacBook Air M1) by choosing its
+device. It needs ~14 GB of downloads and ~65 GB of free disk, and keeps its own root in
+`/data/mac`, so the iPhone's files in the same volume stay as they are:
 
 ```sh
 docker run --rm -it \

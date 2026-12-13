@@ -94,6 +94,14 @@ fi
 DEVICE_ARGS=()
 WEB_MODE=ios
 if [ "$DEVICE" = "$MAC_DEVICE" ]; then
+  # macOS's WindowServer (SkyLight) aborts after 30 s without a Metal device, and unlike iOS
+  # it has no CPU fallback. The device comes from reims-graphics.bundle (built with Xcode)
+  # and gpu-host (Android-only), neither of which this image has.
+  if [ ! -e "$ROOT_DIR/System/Library/Extensions/reims-graphics.bundle/Contents/MacOS/reims-graphics" ]; then
+    echo "[idroid] WARNING: no Metal driver (reims-graphics.bundle) in the macOS root, and this image" >&2
+    echo "[idroid] has no GPU host: expect 'No suitable Metal devices present' and no desktop." >&2
+    echo "[idroid] macOS is supported through the Android app; iOS (the default device) works here." >&2
+  fi
   DEVICE_ARGS=(--panel "${IDROID_MAC_PANEL:-1920x1080@166}" --touch-rotate 0)
   WEB_MODE=mac
 fi

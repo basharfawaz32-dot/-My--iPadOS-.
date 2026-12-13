@@ -14,7 +14,9 @@
 # Then open http://127.0.0.1:8080 (set -p 127.0.0.1:27042:27042 for tools/panel.py).
 #
 # Run macOS 27.2.1 (experimental, MacBook Air M1; ~14 GB download, ~65 GB disk) instead of
-# the iPhone by choosing its device. It lives in /data/mac, beside the phone's files in /data:
+# the iPhone by choosing its device. NOTE: it does not reach the desktop in this image: macOS
+# needs a Metal device (reims-graphics.bundle + gpu-host, which this image lacks) and has no CPU
+# fallback, so WindowServer aborts. The files live in /data/mac, beside the phone's in /data:
 #   docker run ... -e IDROID_DEVICE=MacBookAir10,1 ...
 # The web viewer then shows a landscape desktop with a real mouse, the keyboard and scrolling.
 # IDROID_MAC_PANEL=WxH[@PPI] sets its size (default 1920x1080@166).
