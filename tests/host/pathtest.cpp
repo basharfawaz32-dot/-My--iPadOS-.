@@ -116,6 +116,14 @@ int main() {
   // A path through directories: "." and ".." take back what they follow.
   at("/dir/file", want);
   expect("/dir/sub/../file", 0, want);
+  expect("/.nofollow/dir/file", 0, want, false);
+  expect("/.nofollow//dir/file", 0, want);
+  expect("/.nofollow/link/file", darwin::ELOOP_, nullptr, false);
+  expect("/.nofollow/link", darwin::ELOOP_);
+  at("/link", want);
+  expect("/.nofollow/link", 0, want, false);
+  at("/.nofollow-other", want);
+  expect("/.nofollow-other", 0, want);
   at("/dir", want);
   expect("/dir/../dir", 0, want);
   expect("/dir/sub/../../dir", 0, want);
@@ -146,19 +154,18 @@ int main() {
     expect("..", 0, want);
   }
 
-  // "/.nofollow/" is the guest's way of saying the last component is not a link: the path
-  // under it is the path, and a link there is what the caller wanted to see, not to follow.
+  // "/.nofollow/" is the guest's way of saying no link is to be followed on the path: a
+  // link anywhere on it, the last component included, is ELOOP, as XNU answers it.
   // The resolver also says so, because the host call has to be told too - open(2) with
-  // O_NOFOLLOW, stat(2)'s lstat - or it would follow the link itself. The two lines below
-  // are the same call with and without the prefix: only one of them follows the link.
+  // O_NOFOLLOW, stat(2)'s lstat - or it would follow the link itself.
   at("/dir/file", want);
   expect("/.nofollow/dir/file", 0, want, true, 1);
   at("/dir", want);  // a link followed is the file it names
   expect("/link", 0, want, true, 0);
-  at("/link", want);  // and one left alone is the link itself
-  expect("/.nofollow/link", 0, want, true, 1);
-  at("/dir", want);
-  expect("/.nofollow/link/../dir", 0, want, true, 1);  // ".." is the link's target's
+  // The prefix forbids a link anywhere, the last component included: what the caller
+  // wanted to see is not there for it to see. XNU answers ELOOP (main's case above).
+  expect("/.nofollow/link", darwin::ELOOP_, nullptr, true, 1);
+  expect("/.nofollow/link/../dir", darwin::ELOOP_, nullptr, true, 1);
   at("/dir/file", want);
   expect("/.nofollow/dir/../dir/file", 0, want);
   expect("/.nofollow/missing", 0, nullptr);  // resolve does not look: the host call reports it

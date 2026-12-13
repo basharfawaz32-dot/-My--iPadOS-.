@@ -4,6 +4,7 @@ package dev.idroid.panel;
 
 import android.content.Context;
 import android.hardware.display.DisplayManager;
+import android.os.Build;
 import android.provider.Settings;
 import android.util.Log;
 import android.view.Display;
@@ -42,6 +43,11 @@ final class Gpu {
     static final String[] PROGRAMS = {HOST, "libreims_vgpu_compile.so", "libidroidrelay.so"};
 
     private Gpu() { }
+
+    // The host and its Vulkan library need pthread_cond_clockwait and memfd_create.
+    static boolean supportsHost() {
+        return Build.VERSION.SDK_INT >= 30;
+    }
 
     /**
      * Mesa's Turnip and what loads it (scripts/build-gpu.sh driver; gpu/README.md), where the
@@ -92,6 +98,7 @@ final class Gpu {
      * two-plane blends it composites with).
      */
     static List<String> start(Context c, File home, PhoneDisplay display) {
+        if (!supportsHost()) return Collections.emptyList();
         String libs = c.getApplicationInfo().nativeLibraryDir;
         File host = new File(libs, HOST);
         if (!host.exists() || new File(home, "no-gpu").exists()) return Collections.emptyList();
@@ -169,6 +176,7 @@ final class Gpu {
      * carries it. A few seconds; not on the main thread.
      */
     static Probe probe(Context c) {
+        if (!supportsHost()) return Probe.NO_HOST;
         File host = new File(c.getApplicationInfo().nativeLibraryDir, HOST);
         if (!host.exists()) return Probe.NO_HOST;
         File home = Kernel.home(c);
