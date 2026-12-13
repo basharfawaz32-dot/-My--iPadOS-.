@@ -97,7 +97,7 @@ final class Gpu {
      * server compositing on the CPU (`--gpu-not backboardd`; the translator refuses the
      * two-plane blends it composites with).
      */
-    static List<String> start(Context c, File home, PhoneDisplay display) {
+    static List<String> start(Context c, File home, PhoneDisplay display, int uiCpus) {
         if (!supportsHost()) return Collections.emptyList();
         String libs = c.getApplicationInfo().nativeLibraryDir;
         File host = new File(libs, HOST);
@@ -113,7 +113,8 @@ final class Gpu {
                         && new File(bundleDst, "Contents/MacOS/reims-graphics").exists();
                 if (!hasMacBundle) return Collections.emptyList();
             }
-            List<Boolean> order = drivers(c, home);
+            // A profile never replaces the last known driver of a normal boot.
+            List<Boolean> order = uiCpus != 0 ? java.util.Arrays.asList(true, false) : drivers(c, home);
             log.delete();
             boolean watch = device == Device.WATCH;
             boolean stuck = false;
@@ -126,6 +127,8 @@ final class Gpu {
                 // host's options in place of -v (--trace: a line for each command buffer), after
                 // the driver's, so that they can change them.
                 List<String> cmd = new ArrayList<>();
+                if (uiCpus != 0 && turnip)
+                    Collections.addAll(cmd, "/system/bin/taskset", Integer.toHexString(uiCpus));
                 cmd.add(host.getPath());
                 cmd.addAll(driver(c, turnip));
                 List<String> flags = Kernel.lines(new File(home, "gpu-host.args"));
@@ -150,7 +153,7 @@ final class Gpu {
                 if (listens(p, log, from, SOCKET)) {
                     Log.i(TAG, "the GPU's host is up (" + (turnip ? "Turnip" : "the device's driver")
                             + (small ? ", for the apps alone" : "") + ")");
-                    remember(c, home, turnip);
+                    if (uiCpus == 0) remember(c, home, turnip);
                     List<String> o = options(c, home);
                     if (small) Collections.addAll(o, "--gpu-not", "backboardd");
                     return o;
@@ -233,6 +236,12 @@ final class Gpu {
         // login frame. Check the previous boot's first 64 KiB before clearing it.
         return device == Device.MAC && record.equals(java.util.Arrays.asList("system", stamp))
                 && says(new File(home, "gpu-host.log"), 0, "(rt-device-lost)");
+    }
+
+    static int phonePerformanceCpus(Context c) {
+        if (Build.VERSION.SDK_INT < 31 || !carriesTurnip(c) || !new File("/system/bin/taskset").canExecute())
+            return 0;
+        return PhoneProfile.detect(Build.SOC_MODEL);
     }
 
     static boolean carriesTurnip(Context c) {
