@@ -60,6 +60,7 @@ final class MacControls extends FrameLayout {
     private TextView ctrlBtn, altBtn, cmdBtn, swapAltCmdBtn;
     private boolean ctrlLatched, altLatched, cmdLatched, swapAltCmd;
     private boolean keyboardOpen;
+    private int pressedModifiers;
     private Runnable onExternalToggle;
 
     MacControls(Context context, Supplier<PanelLink> linkSupplier) {
@@ -180,6 +181,16 @@ final class MacControls extends FrameLayout {
         }
     }
 
+    /** Releases all latched and physically held modifier keys (e.g. on focus loss). */
+    void releaseAllModifiers() {
+        releaseLatchedModifiers();
+        int mask = pressedModifiers;
+        pressedModifiers = 0;
+        for (int i = 0; i < 8; i++) {
+            if ((mask & (1 << i)) != 0) sendHid(HID_LCTRL + i, false);
+        }
+    }
+
     /** Handles physical USB/Bluetooth keyboard KeyEvents. Returns true if consumed. */
     boolean handleKeyEvent(KeyEvent e) {
         int code = e.getKeyCode();
@@ -201,9 +212,15 @@ final class MacControls extends FrameLayout {
         int usage = androidKeyToHid(code);
         if (usage != 0) {
             if (swapAltCmd) usage = swapAltCmdUsage(usage);
-            if (down && e.getRepeatCount() > 0 && isModifier(usage)) return true;
+            boolean mod = isModifier(usage);
+            if (down && e.getRepeatCount() > 0 && mod) return true;
+            if (mod) {
+                int bit = 1 << (usage - HID_LCTRL);
+                if (down) pressedModifiers |= bit;
+                else pressedModifiers &= ~bit;
+            }
             sendHid(usage, down);
-            if (!down && !isModifier(usage)) releaseLatchedModifiers();
+            if (!down && !mod) releaseLatchedModifiers();
             return true;
         }
         if (down) {
@@ -233,7 +250,7 @@ final class MacControls extends FrameLayout {
     }
 
     private void toggleSwapAltCmd() {
-        releaseLatchedModifiers();
+        releaseAllModifiers();
         sendHid(HID_LALT, false);
         sendHid(HID_LGUI, false);
         sendHid(HID_RALT, false);

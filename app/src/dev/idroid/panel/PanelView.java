@@ -1321,7 +1321,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     static boolean isMouseEvent(MotionEvent e) {
-        if (e.isFromSource(InputDevice.SOURCE_MOUSE)) return true;
+        if (e.isFromSource(InputDevice.SOURCE_MOUSE)
+                || e.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)
+                || e.isFromSource(InputDevice.SOURCE_TOUCHPAD)) return true;
         return e.getPointerCount() > 0 && e.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE;
     }
 
@@ -1331,6 +1333,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if ((s & MotionEvent.BUTTON_PRIMARY) != 0) mask |= 1;
         if ((s & MotionEvent.BUTTON_SECONDARY) != 0) mask |= 2;
         if ((s & MotionEvent.BUTTON_TERTIARY) != 0) mask |= 4;
+        if ((s & MotionEvent.BUTTON_BACK) != 0) mask |= 8;
+        if ((s & MotionEvent.BUTTON_FORWARD) != 0) mask |= 16;
         return mask;
     }
 
@@ -1383,8 +1387,18 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             }
             return true;
         }
-        float x = e.getX(), y = e.getY();
         int buttons = mouseButtonMask(e);
+        if (e.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)) {
+            float dx = e.getAxisValue(MotionEvent.AXIS_RELATIVE_X);
+            float dy = e.getAxisValue(MotionEvent.AXIS_RELATIVE_Y);
+            mouseHasLast = false;
+            if (dx != 0f || dy != 0f || buttons != mouseButtons) {
+                mouseButtons = buttons;
+                link.pointer(timeOf(e), buttons, 0, dx, dy);
+            }
+            return true;
+        }
+        float x = e.getX(), y = e.getY();
         float nx, ny;
         synchronized (lock) {
             if (!screen.isEmpty() && screen.width() > 0 && screen.height() > 0) {
@@ -1415,7 +1429,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (action == MotionEvent.ACTION_SCROLL
                 || action == MotionEvent.ACTION_HOVER_ENTER
                 || action == MotionEvent.ACTION_HOVER_MOVE
-                || action == MotionEvent.ACTION_HOVER_EXIT) {
+                || action == MotionEvent.ACTION_HOVER_EXIT
+                || action == MotionEvent.ACTION_BUTTON_PRESS
+                || action == MotionEvent.ACTION_BUTTON_RELEASE
+                || (action == MotionEvent.ACTION_MOVE && e.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE))) {
             if (handleMouseEvent(e, getWidth(), getHeight())) return true;
         }
         return super.onGenericMotionEvent(e);

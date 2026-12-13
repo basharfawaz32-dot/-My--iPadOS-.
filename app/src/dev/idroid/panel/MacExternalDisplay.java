@@ -16,6 +16,8 @@ import android.os.Looper;
 import android.util.DisplayMetrics;
 import android.view.Display;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
+import android.view.PointerIcon;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
@@ -240,6 +242,7 @@ final class MacExternalDisplay implements DisplayManager.DisplayListener {
             surfaceView = new SurfaceView(getContext());
             surfaceView.setFocusable(true);
             surfaceView.setFocusableInTouchMode(true);
+            surfaceView.setPointerIcon(PointerIcon.getSystemIcon(getContext(), PointerIcon.TYPE_NULL));
             surfaceView.getHolder().addCallback(this);
         }
 
@@ -294,6 +297,21 @@ final class MacExternalDisplay implements DisplayManager.DisplayListener {
         public boolean dispatchKeyEvent(KeyEvent event) {
             if (keyHandler != null && keyHandler.test(event)) return true;
             return super.dispatchKeyEvent(event);
+        }
+
+        @Override
+        public boolean dispatchGenericMotionEvent(MotionEvent event) {
+            if (panel.handleMouseEvent(event, surfaceView.getWidth(), surfaceView.getHeight())) return true;
+            return super.dispatchGenericMotionEvent(event);
+        }
+
+        @Override
+        public boolean dispatchTouchEvent(MotionEvent event) {
+            if (PanelView.isMouseEvent(event)
+                    && panel.handleMouseEvent(event, surfaceView.getWidth(), surfaceView.getHeight())) {
+                return true;
+            }
+            return super.dispatchTouchEvent(event);
         }
 
         @SuppressWarnings("deprecation")
