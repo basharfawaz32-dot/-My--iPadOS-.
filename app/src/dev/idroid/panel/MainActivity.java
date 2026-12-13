@@ -46,6 +46,7 @@ public final class MainActivity extends Activity {
     private boolean watch;
     private boolean mac;
     private MacControls macControls;
+    private MacExternalDisplay macExternal;
     private Thread bootWatch;  // the boot's end, if this app process started it (watchBoot)
     private int bootWatched = -1;  // the boot that watcher belongs to: a new boot gets its own
 
@@ -72,6 +73,9 @@ public final class MainActivity extends Activity {
         android.widget.FrameLayout all = new android.widget.FrameLayout(this);
         all.addView(panel);
         macControls = new MacControls(this, () -> link);
+        macExternal = new MacExternalDisplay(this, panel, macControls::setExternalDisplay,
+                macControls::handleKeyEvent);
+        macControls.setOnExternalToggle(macExternal::toggle);
         all.addView(macControls);
         return all;
     }
@@ -600,6 +604,7 @@ public final class MainActivity extends Activity {
                 homeReady = null;
                 watchCase = null;
                 macControls = null;
+                macExternal = null;
                 updatePip();
                 showPowerPage(state);
             }
@@ -667,6 +672,7 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(ringerMode, ringer, android.content.Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(ringerMode, ringer);
         ringerRegistered = true;
+        if (macExternal != null) macExternal.start();
     }
 
     /**
@@ -782,6 +788,7 @@ public final class MainActivity extends Activity {
             link = null;
         }
         if (homeReady != null) homeReady.stop();
+        if (macExternal != null) macExternal.stop();
         volUpHeld = volDownHeld = chord = iosVolUp = iosVolDown = false;  // the new link's server has none down
         if (panel != null) panel.setLink(null);
     }
