@@ -448,12 +448,26 @@ struct GpuPerf {
                                   strncmp(comm, "gpu-service", 11) == 0 ||
                                   strncmp(comm, "ImageReader-", 12) == 0 ||
                                   strncmp(comm, "display-link", 12) == 0;
-        // Background library work: the compile pool and the runtime's helpers. Their comm
-        // starts "reims-vgpu" but is not the window thread's; the name check above keeps
-        // the pool out of the frame set, and this branch keeps it off the fast cores.
+        // Background library work: threads that are not the window thread. They get
+        // the low priority. Only a name already complete within the 15 bytes Linux
+        // keeps also proves the thread does no frame work, and only those are pinned
+        // off the fast cores below.
         const bool background = !frame_thread && (strncmp(comm, "reims-vgpu", 10) == 0 ||
                                                   strncmp(comm, "m2v-reaper", 10) == 0 ||
                                                   strncmp(comm, "m2v-blocks", 10) == 0);
+        // Pinning every background thread to the efficiency cores measured slower on
+        // a POCO F4 GT: the display fell from a median of 20.4 to 11.9 frames/s and
+        // Submit (selector 0x105) rose from 1.46 to 2.59 ms a call. The reason is
+        // the truncated name: "reims-vgpu.grap" is the compile pool
+        // ("reims-vgpu.graphics-compile-*") and the frame-carrying lanes alike
+        // ("reims-vgpu.graphics-lane-*", "-queue-*"), whose work a submit inlines
+        // or waits for. Off the fast cores they held the submit up. So the pinned
+        // set is only what the kept name identifies on its own: the runtime's
+        // reaper and block threads and the gauge thread. The rest keep every CPU
+        // and lose only on priority, as before.
+        const bool background_pinned = strncmp(comm, "m2v-reaper", 10) == 0 ||
+                                       strncmp(comm, "m2v-blocks", 10) == 0 ||
+                                       strncmp(comm, "reims-vgpu-gaug", 15) == 0;
         if (frame_thread) {
           auto it = boosted_.find(tid);
           if (it == boosted_.end() || it->second != comm) {
@@ -463,7 +477,7 @@ struct GpuPerf {
         } else if (background) {
           auto it = lowered_.find(tid);
           if (it == lowered_.end() || it->second != comm) {
-            if (boost_tid(tid, 10, false, true)) lowered_[tid] = comm;
+            if (boost_tid(tid, 10, false, background_pinned)) lowered_[tid] = comm;
           }
           boosted_.erase(tid);
         }
