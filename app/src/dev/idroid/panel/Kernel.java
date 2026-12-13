@@ -128,6 +128,11 @@ final class Kernel {
             cmd.add(String.valueOf(port));
         }
         cmd.addAll(extra);
+        // The settings' debug switch: the trap log the app's own screen cannot turn on.
+        android.content.SharedPreferences panel = c.getSharedPreferences("panel", Context.MODE_PRIVATE);
+        boolean logOn = panel.getBoolean(KernelLog.KEY, false);
+        String logScope = KernelLog.scope(panel.getString(KernelLog.KEY_SCOPE, null));
+        for (String a : KernelLog.forBoot(logOn, extra, logScope)) cmd.add(a);
         boolean requestsGpu = BootStats.requestsGpu(cmd);
         if (device.ios()) Locales.apply(c, new File(home, "root"));  // Android's languages, region, clock format
         java.util.List<String> program = lines(new File(home, "ikernel.run"));
