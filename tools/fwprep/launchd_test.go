@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -630,6 +631,7 @@ func TestPrepareMacOSDataUmaskAndLaunchAgents(t *testing.T) {
 		{"Library/Preferences/com.apple.windowserver.plist", 0o644},
 		{"Library/Application Support/iDroid/desktop-init.rb", 0o755},
 		{"private/var/db/dslocal/nodes/Default/users/darwin.plist", 0o600},
+		{"Library/Preferences/com.apple.loginwindow.plist", 0o644},
 	} {
 		st, err := os.Stat(filepath.Join(root, check.rel))
 		if err != nil {
@@ -884,4 +886,270 @@ func TestRefreshMacLaunchdPrunesOnce(t *testing.T) {
 	if string(got) != string(sentinel) {
 		t.Errorf("second jobCmd rewrote launchd.plist despite current stamp")
 	}
+}
+
+func TestRefreshMacLoginHint(t *testing.T) {
+	mkMacRoot := func(t *testing.T) string {
+		t.Helper()
+		root := t.TempDir()
+		cs := filepath.Join(root, "System/Library/CoreServices")
+		if err := os.MkdirAll(cs, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		b, err := plist.Marshal(map[string]any{"ProductName": "macOS"}, plist.XMLFormat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cs, "SystemVersion.plist"), b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return root
+	}
+	writeDarwinUser := func(t *testing.T, root, pw string, salt []byte, iter int, withHint bool) string {
+		t.Helper()
+		entropy := pbkdf2SHA512([]byte(pw), salt, iter, 128)
+		shadowBytes, err := plist.Marshal(map[string]any{
+			"SALTED-SHA512-PBKDF2": map[string]any{
+				"entropy":    entropy,
+				"iterations": iter,
+				"salt":       salt,
+			},
+			"SRP-RFC5054-4096-SHA512-PBKDF2": map[string]any{
+				"salt": salt,
+			},
+		}, plist.BinaryFormat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := map[string]any{
+			"name":           []string{"darwin"},
+			"ShadowHashData": [][]byte{shadowBytes},
+		}
+		if withHint {
+			rec["hint"] = []string{"custom hint"}
+		}
+		p := filepath.Join(root, "private/var/db/dslocal/nodes/Default/users/darwin.plist")
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := writePlist(p, rec); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(p, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	// 1. Existing root with re-salted "darwin" hash and prior loginwindow keys upgrades once under umask 0077.
+	t.Run("upgrades default password once and respects later opt-out", func(t *testing.T) {
+		root := mkMacRoot(t)
+		userPath := writeDarwinUser(t, root, "darwin", []byte("resalted-by-opendirectoryd-32byt"), 1024, false)
+		lwPath := filepath.Join(root, "Library/Preferences/com.apple.loginwindow.plist")
+		if err := os.MkdirAll(filepath.Dir(lwPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := writePlist(lwPath, map[string]any{
+			"lastUserName": "darwin",
+			"RecentUsers":  []string{"darwin"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		oldMask := syscall.Umask(0o077)
+		defer syscall.Umask(oldMask)
+
+		if err := refreshMacLoginHint(root); err != nil {
+			t.Fatalf("refreshMacLoginHint: %v", err)
+		}
+
+		rawLW, err := os.ReadFile(lwPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var lw map[string]any
+		if _, err := plist.Unmarshal(rawLW, &lw); err != nil {
+			t.Fatal(err)
+		}
+		if lw["LoginwindowText"] != macPasswordHint || lw["lastUserName"] != "darwin" {
+			t.Errorf("com.apple.loginwindow.plist = %#v", lw)
+		}
+		if st, err := os.Stat(lwPath); err != nil || st.Mode().Perm() != 0o644 {
+			t.Errorf("com.apple.loginwindow.plist mode = %v (%v), want 0644", st, err)
+		}
+
+		rawUser, err := os.ReadFile(userPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var user map[string]any
+		if _, err := plist.Unmarshal(rawUser, &user); err != nil {
+			t.Fatal(err)
+		}
+		if !plistNonEmptyStringSlice(user["hint"]) {
+			t.Errorf("darwin.plist hint not set: %#v", user)
+		}
+		if st, err := os.Stat(userPath); err != nil || st.Mode().Perm() != 0o600 {
+			t.Errorf("darwin.plist mode = %v (%v), want 0600", st, err)
+		}
+		if b, _ := os.ReadFile(filepath.Join(root, macLoginHintStamp)); string(b) != macLoginHintVersion {
+			t.Errorf("stamp = %q, want %q", b, macLoginHintVersion)
+		}
+
+		// User clears the lock-screen banner: subsequent boots must not re-add it.
+		delete(lw, "LoginwindowText")
+		if err := writePlist(lwPath, lw); err != nil {
+			t.Fatal(err)
+		}
+		if err := refreshMacLoginHint(root); err != nil {
+			t.Fatalf("repeat refreshMacLoginHint: %v", err)
+		}
+		rawLW, _ = os.ReadFile(lwPath)
+		lw = nil
+		_, _ = plist.Unmarshal(rawLW, &lw)
+		if _, exists := lw["LoginwindowText"]; exists {
+			t.Errorf("LoginwindowText was re-added after opt-out: %#v", lw)
+		}
+	})
+
+	// 2. Changed password is left untouched and stamped.
+	t.Run("skips custom password", func(t *testing.T) {
+		root := mkMacRoot(t)
+		userPath := writeDarwinUser(t, root, "custom-secret", []byte("custom-salt-1234"), 1024, false)
+		if err := refreshMacLoginHint(root); err != nil {
+			t.Fatalf("refreshMacLoginHint: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(root, "Library/Preferences/com.apple.loginwindow.plist")); !os.IsNotExist(err) {
+			t.Errorf("com.apple.loginwindow.plist written for custom password")
+		}
+		rawUser, _ := os.ReadFile(userPath)
+		var user map[string]any
+		_, _ = plist.Unmarshal(rawUser, &user)
+		if plistNonEmptyStringSlice(user["hint"]) {
+			t.Errorf("hint added for custom password: %#v", user)
+		}
+		if b, _ := os.ReadFile(filepath.Join(root, macLoginHintStamp)); string(b) != macLoginHintVersion {
+			t.Errorf("stamp = %q, want %q", b, macLoginHintVersion)
+		}
+	})
+
+	// 3. Existing custom LoginwindowText is preserved.
+	t.Run("preserves custom LoginwindowText", func(t *testing.T) {
+		root := mkMacRoot(t)
+		writeDarwinUser(t, root, "darwin", []byte("salt-12345678901"), 1024, true)
+		lwPath := filepath.Join(root, "Library/Preferences/com.apple.loginwindow.plist")
+		if err := os.MkdirAll(filepath.Dir(lwPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := writePlist(lwPath, map[string]any{"LoginwindowText": "Custom Banner"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := refreshMacLoginHint(root); err != nil {
+			t.Fatalf("refreshMacLoginHint: %v", err)
+		}
+		rawLW, _ := os.ReadFile(lwPath)
+		var lw map[string]any
+		_, _ = plist.Unmarshal(rawLW, &lw)
+		if lw["LoginwindowText"] != "Custom Banner" {
+			t.Errorf("LoginwindowText = %#v, want Custom Banner", lw["LoginwindowText"])
+		}
+	})
+
+	// 4. Corrupt loginwindow plist returns an error without clobbering or stamping.
+	t.Run("corrupt loginwindow plist fails without mutating", func(t *testing.T) {
+		root := mkMacRoot(t)
+		userPath := writeDarwinUser(t, root, "darwin", []byte("salt-12345678901"), 1024, false)
+		lwPath := filepath.Join(root, "Library/Preferences/com.apple.loginwindow.plist")
+		if err := os.MkdirAll(filepath.Dir(lwPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		corrupt := []byte("not a plist")
+		if err := os.WriteFile(lwPath, corrupt, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := refreshMacLoginHint(root); err == nil {
+			t.Fatal("expected error for corrupt com.apple.loginwindow.plist")
+		}
+		if got, _ := os.ReadFile(lwPath); !bytes.Equal(got, corrupt) {
+			t.Errorf("corrupt plist was modified: %q", got)
+		}
+		rawUser, _ := os.ReadFile(userPath)
+		var user map[string]any
+		_, _ = plist.Unmarshal(rawUser, &user)
+		if plistNonEmptyStringSlice(user["hint"]) {
+			t.Errorf("darwin.plist was mutated before loginwindow validation failed")
+		}
+		if _, err := os.Stat(filepath.Join(root, macLoginHintStamp)); !os.IsNotExist(err) {
+			t.Errorf("stamp created despite error")
+		}
+	})
+
+	// 5. Uninitialized root without darwin.plist is a no-op and does not stamp.
+	t.Run("missing darwin.plist does not stamp", func(t *testing.T) {
+		root := mkMacRoot(t)
+		if err := refreshMacLoginHint(root); err != nil {
+			t.Fatalf("refreshMacLoginHint: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(root, macLoginHintStamp)); !os.IsNotExist(err) {
+			t.Errorf("stamp created before darwin.plist exists")
+		}
+	})
+
+	// 6. Existing explicitly empty LoginwindowText is preserved (not replaced).
+	t.Run("preserves explicitly empty LoginwindowText", func(t *testing.T) {
+		root := mkMacRoot(t)
+		writeDarwinUser(t, root, "darwin", []byte("salt-12345678901"), 1024, true)
+		lwPath := filepath.Join(root, "Library/Preferences/com.apple.loginwindow.plist")
+		if err := os.MkdirAll(filepath.Dir(lwPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := writePlist(lwPath, map[string]any{"LoginwindowText": ""}); err != nil {
+			t.Fatal(err)
+		}
+		if err := refreshMacLoginHint(root); err != nil {
+			t.Fatalf("refreshMacLoginHint: %v", err)
+		}
+		rawLW, _ := os.ReadFile(lwPath)
+		var lw map[string]any
+		_, _ = plist.Unmarshal(rawLW, &lw)
+		got, exists := lw["LoginwindowText"]
+		if !exists || got != "" {
+			t.Errorf("LoginwindowText = %#v (exists=%v), want empty string", got, exists)
+		}
+	})
+
+	// 7. A corrupt loginwindow plist must not block refreshMacCachePatches / repairMacOSData in jobCmd.
+	t.Run("jobCmd runs cache repairs before failing on corrupt loginwindow plist", func(t *testing.T) {
+		root := mkMacRoot(t)
+		writeDarwinUser(t, root, "darwin", []byte("salt-12345678901"), 1024, false)
+		lwPath := filepath.Join(root, "Library/Preferences/com.apple.loginwindow.plist")
+		if err := os.MkdirAll(filepath.Dir(lwPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(lwPath, []byte("not a plist"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// Seed a dummy cache file + outdated stamp so refreshMacCachePatches runs repairMacOSData.
+		dyldDir := filepath.Join(root, "System/Library/dyld")
+		if err := os.MkdirAll(dyldDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dyldDir, "dyld_shared_cache_arm64e"), []byte("not-a-cache"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		stampPath := filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version")
+		if err := os.MkdirAll(filepath.Dir(stampPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(stampPath, []byte("old\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := jobCmd([]string{"-root", root}); err == nil {
+			t.Fatal("expected jobCmd error for corrupt com.apple.loginwindow.plist")
+		}
+		if b, err := os.ReadFile(stampPath); err != nil || string(b) != macCachePatchVersion {
+			t.Errorf("cache-patches.version = %q (%v), want %q (repairMacOSData should have run)", b, err, macCachePatchVersion)
+		}
+	})
 }

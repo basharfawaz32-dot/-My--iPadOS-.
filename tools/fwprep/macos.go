@@ -6,6 +6,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/sha512"
+	"crypto/subtle"
 	"encoding/binary"
 	"fmt"
 	"hash/fnv"
@@ -1242,6 +1243,168 @@ func installMacDesktopAgent(root string) error {
 	return os.Chmod(sysAgentPath, 0o444)
 }
 
+const (
+	macDefaultUser      = "darwin"
+	macDefaultPassword  = "darwin"
+	macPasswordHint     = "Password: darwin"
+	macLoginHintStamp   = "System/Library/Caches/idroid/login-hint.version"
+	macLoginHintVersion = "1\n"
+)
+
+func plistInt(v any) (int, bool) {
+	switch n := v.(type) {
+	case int:
+		return n, true
+	case int64:
+		return int(n), true
+	case uint64:
+		if n > math.MaxInt {
+			return 0, false
+		}
+		return int(n), true
+	default:
+		return 0, false
+	}
+}
+
+func plistNonEmptyStringSlice(v any) bool {
+	switch s := v.(type) {
+	case []string:
+		for _, item := range s {
+			if item != "" {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range s {
+			if str, ok := item.(string); ok && str != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// macUserMatchesPassword reports whether an OpenDirectory local user plist's
+// SALTED-SHA512-PBKDF2 ShadowHashData matches password.
+func macUserMatchesPassword(userRec map[string]any, password string) bool {
+	var blobs [][]byte
+	switch raw := userRec["ShadowHashData"].(type) {
+	case [][]byte:
+		blobs = raw
+	case []any:
+		for _, item := range raw {
+			if b, ok := item.([]byte); ok {
+				blobs = append(blobs, b)
+			}
+		}
+	}
+	for _, blob := range blobs {
+		var shadow map[string]any
+		if _, err := plist.Unmarshal(blob, &shadow); err != nil || shadow == nil {
+			continue
+		}
+		pbkdf, _ := shadow["SALTED-SHA512-PBKDF2"].(map[string]any)
+		if pbkdf == nil {
+			continue
+		}
+		salt, _ := pbkdf["salt"].([]byte)
+		entropy, _ := pbkdf["entropy"].([]byte)
+		iter, ok := plistInt(pbkdf["iterations"])
+		if !ok || iter <= 0 || iter > 1_000_000 || len(salt) == 0 || len(entropy) == 0 || len(entropy) > 256 {
+			continue
+		}
+		got := pbkdf2SHA512([]byte(password), salt, iter, len(entropy))
+		if subtle.ConstantTimeCompare(got, entropy) == 1 {
+			return true
+		}
+	}
+	return false
+}
+
+// applyMacLoginHint sets a visible LoginWindow banner (LoginwindowText) and an
+// OpenDirectory password hint for the seeded "darwin" account once per root. It verifies
+// that darwin's password is still "darwin" before touching either file and stamps
+// login-hint.version so changing or clearing the banner later is respected.
+func applyMacLoginHint(root string) error {
+	stampPath := filepath.Join(root, macLoginHintStamp)
+	if b, err := os.ReadFile(stampPath); err == nil && string(b) == macLoginHintVersion {
+		return nil
+	}
+
+	oldMask := syscall.Umask(0)
+	defer syscall.Umask(oldMask)
+
+	darwinPlist := filepath.Join(root, "private/var/db/dslocal/nodes/Default/users/darwin.plist")
+	rawUser, err := os.ReadFile(darwinPlist)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("read darwin.plist: %w", err)
+	}
+	var userRec map[string]any
+	if _, err := plist.Unmarshal(rawUser, &userRec); err != nil || userRec == nil {
+		return fmt.Errorf("decode darwin.plist: %w", err)
+	}
+
+	if macUserMatchesPassword(userRec, macDefaultPassword) {
+		lwPath := filepath.Join(root, "Library/Preferences/com.apple.loginwindow.plist")
+		lwDict := map[string]any{}
+		if rawLW, err := os.ReadFile(lwPath); err != nil {
+			if !os.IsNotExist(err) {
+				return fmt.Errorf("read com.apple.loginwindow.plist: %w", err)
+			}
+		} else {
+			var existing map[string]any
+			if _, err := plist.Unmarshal(rawLW, &existing); err != nil {
+				return fmt.Errorf("decode com.apple.loginwindow.plist: %w", err)
+			}
+			if existing != nil {
+				lwDict = existing
+			}
+		}
+
+		if !plistNonEmptyStringSlice(userRec["hint"]) {
+			userRec["hint"] = []string{macPasswordHint}
+			b, err := plist.Marshal(userRec, plist.BinaryFormat)
+			if err != nil {
+				return err
+			}
+			if err := writeFileAtomicMode(darwinPlist, b, 0o600); err != nil {
+				return err
+			}
+		}
+
+		if _, hasText := lwDict["LoginwindowText"]; !hasText {
+			lwDict["LoginwindowText"] = macPasswordHint
+			if err := os.MkdirAll(filepath.Dir(lwPath), 0o755); err != nil {
+				return err
+			}
+			b, err := plist.Marshal(lwDict, plist.BinaryFormat)
+			if err != nil {
+				return err
+			}
+			if err := writeFileAtomicMode(lwPath, b, 0o644); err != nil {
+				return err
+			}
+		}
+	}
+
+	if err := os.MkdirAll(filepath.Dir(stampPath), 0o755); err != nil {
+		return err
+	}
+	return writeFileAtomic(stampPath, []byte(macLoginHintVersion))
+}
+
+// refreshMacLoginHint applies the default LoginWindow password hint once to an existing macOS root.
+func refreshMacLoginHint(root string) error {
+	if !isMac(root) {
+		return nil
+	}
+	return applyMacLoginHint(root)
+}
+
 // ensureMacFramebufferPrefs sets software cursor + 8-bit BGRA framebuffer keys without
 // discarding unrelated preferences already present in each dictionary.
 func ensureMacFramebufferPrefs(root string) error {
@@ -1451,13 +1614,14 @@ func prepareMacOSData(root string) error {
 		"\t<key>failedLoginTimestamp</key>\n\t<integer>0</integer>\n" +
 		"</dict>\n</plist>\n")
 	userRec := map[string]any{
-		"name":                  []string{"darwin"},
+		"name":                  []string{macDefaultUser},
 		"realname":              []string{"Darwin"},
 		"uid":                   []string{"501"},
 		"gid":                   []string{"20"},
 		"home":                  []string{"/Users/darwin"},
 		"shell":                 []string{"/bin/zsh"},
 		"passwd":                []string{"********"},
+		"hint":                  []string{macPasswordHint},
 		"generateduid":          []string{"DAC00501-0000-4000-8000-000000000501"},
 		"record_daemon_version": []string{"10070000"},
 		"authentication_authority": []string{
@@ -1471,6 +1635,9 @@ func prepareMacOSData(root string) error {
 		return err
 	}
 	_ = os.Chmod(darwinPlist, 0o600)
+	if err := applyMacLoginHint(root); err != nil {
+		return err
+	}
 
 	// 4. First-login preferences (seeded only when absent so re-running fwprep data preserves
 	// user password, login settings, and Dock customizations), plus repeatable system flags.
