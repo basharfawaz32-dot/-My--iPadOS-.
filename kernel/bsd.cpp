@@ -33,6 +33,7 @@
 #include "torch.h"
 #include "darwin.h"
 #include "loader.h"
+#include "lock.h"
 #include "log.h"
 #include "memobj.h"
 #include "path.h"
@@ -760,12 +761,10 @@ struct RwQueue {
 constexpr int kRwQueues = 512;
 constexpr int64_t kRwIdleSeconds = 10;  // XNU frees a queue nobody used for this long
 RwQueue g_rw_queues[kRwQueues];
-std::atomic<int> g_rw_lock{0};
+idroid::Lock g_rw_lock;
 
-void rw_table_lock() {
-  while (g_rw_lock.exchange(1, std::memory_order_acquire)) sched_yield();
-}
-void rw_table_unlock() { g_rw_lock.store(0, std::memory_order_release); }
+void rw_table_lock() { g_rw_lock.lock(); }
+void rw_table_unlock() { g_rw_lock.unlock(); }
 
 // The lock's queue, made if it has none. Null when every queue has waiters.
 RwQueue* rw_queue(uint64_t addr) {
@@ -982,20 +981,20 @@ struct UlockWaiters {
 };
 constexpr int kUlockSlots = 512;
 UlockWaiters g_ulock_waiters[kUlockSlots];
-std::atomic<int> g_ulock_waiters_lock{0};
+idroid::Lock g_ulock_waiters_lock;
 
 }  // namespace
 
 void reset_sync_after_fork() {
   memobj::reset_lock_after_fork();
   for (auto& w : g_ulock_waiters) w = {0, 0};
-  g_ulock_waiters_lock.store(0);
+  g_ulock_waiters_lock.reset_after_fork();
   for (auto& g : g_mutex_grants) {
     g.addr.store(0);
     g.grants.store(0);
   }
   for (auto& q : g_rw_queues) q = RwQueue{};
-  g_rw_lock.store(0);
+  g_rw_lock.reset_after_fork();
 }
 
 namespace {
@@ -1021,10 +1020,8 @@ Sys psynch_mutexdrop(uint64_t m) {
   return Sys::ok(0);
 }
 
-void ulock_waiters_lock() {
-  while (g_ulock_waiters_lock.exchange(1, std::memory_order_acquire)) sched_yield();
-}
-void ulock_waiters_unlock() { g_ulock_waiters_lock.store(0, std::memory_order_release); }
+void ulock_waiters_lock() { g_ulock_waiters_lock.lock(); }
+void ulock_waiters_unlock() { g_ulock_waiters_lock.unlock(); }
 
 void ulock_waiter_enter(uint64_t addr) {
   ulock_waiters_lock();

@@ -239,13 +239,14 @@ bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink
   if (n != static_cast<ssize_t>(sizeof rq + rq.struct_in_size)) return false;
   const bool small_reply = rq.op != gpulink::kHello && rq.struct_out_max <= 256;
   alignas(gpulink::Reply) uint8_t small_buf[sizeof rp + 256];
-  std::vector<uint8_t> large_buf;
   uint8_t* recv_buf = small_buf;
   size_t recv_cap = sizeof small_buf;
   if (!small_reply) {
-    large_buf.resize(sizeof rp + gpulink::kStructMax);
+    static thread_local std::vector<uint8_t> large_buf;
+    const size_t want = sizeof rp + gpulink::kStructMax;
+    if (large_buf.size() < want) large_buf.resize(want);
     recv_buf = large_buf.data();
-    recv_cap = large_buf.size();
+    recv_cap = want;
   }
   iovec in = {recv_buf, recv_cap};
   alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))];

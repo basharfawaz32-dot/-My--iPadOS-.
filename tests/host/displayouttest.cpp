@@ -304,12 +304,45 @@ void test_lru_cache_eviction() {
   check(evicted2 == 3, "LRU eviction chooses least-recently-used non-active slot instead of id % kBuffers");
 }
 
+void test_display_hint_helpers() {
+  // Both valid: uses min(requested, display) so 60 Hz request on 120 Hz panel targets 16.67 ms.
+  check(display_hint_target_ns(60.0f, 120.0f) == 16666666LL,
+        "60 Hz request on 120 Hz display targets 16.67 ms");
+  check(display_hint_target_ns(120.0f, 120.0f) == 8333333LL,
+        "120 Hz request on 120 Hz display targets 8.33 ms");
+  check(display_hint_target_ns(120.0f, 60.0f) == 16666666LL,
+        "120 Hz request on 60 Hz display clamps to 60 Hz");
+
+  // Single valid rate uses whichever is valid; invalid/zero falls back to 60 Hz.
+  check(display_hint_target_ns(0.0f, 120.0f) == 8333333LL,
+        "unset requested rate falls back to display refresh rate");
+  check(display_hint_target_ns(90.0f, 0.0f) == 11111111LL,
+        "unset display rate falls back to requested refresh rate");
+  check(display_hint_target_ns(0.0f, 0.0f) == 16666666LL,
+        "both unset falls back to 60 Hz");
+  check(display_hint_target_ns(-10.0f, 500.0f) == 16666666LL,
+        "out-of-range rates fall back to 60 Hz");
+
+  // Idle wake-up boost: normal frames pass through; >250 ms idle gap boosts to at least 1.5x target.
+  check(display_hint_effective_work_ns(4000000LL, 16666666LL, 16000000LL) == 4000000LL,
+        "normal frame duration passes through unchanged");
+  check(display_hint_effective_work_ns(4000000LL, 16666666LL, 250000000LL) == 4000000LL,
+        "exact 250 ms gap does not trigger idle boost");
+  check(display_hint_effective_work_ns(4000000LL, 16666666LL, 300000000LL) == 24999999LL,
+        "idle gap > 250 ms boosts work duration to 1.5x target");
+  check(display_hint_effective_work_ns(30000000LL, 16666666LL, 300000000LL) == 30000000LL,
+        "idle gap preserves actual work duration when already above 1.5x target");
+  check(display_hint_effective_work_ns(0LL, 16666666LL, 300000000LL) == 0LL,
+        "zero work duration remains zero");
+}
+
 }  // namespace
 
 int main() {
   test_display_out_usage_and_timeout_recovery();
   test_display_out_refresh_rate_plumbing();
   test_lru_cache_eviction();
+  test_display_hint_helpers();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
     return 1;

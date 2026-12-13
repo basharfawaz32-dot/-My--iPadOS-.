@@ -8,8 +8,9 @@ import android.net.LocalSocketAddress;
 import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.concurrent.LinkedBlockingQueue;
-import java.util.concurrent.TimeUnit;
 
 /**
  * The speaker's volume, from the driver in the guest: 8-byte records, u32 'IDVL' and f32,
@@ -31,6 +32,7 @@ final class VolumeLink {
     private volatile boolean running = true;
     private volatile LocalSocket socket;
     private Thread thread;
+    private volatile Thread writer;
 
     VolumeLink(String socketPath, Listener listener) {
         this.path = socketPath;
@@ -53,29 +55,38 @@ final class VolumeLink {
         if (s != null) {
             try { s.close(); } catch (IOException ignored) { }
         }
-        thread.interrupt();
+        Thread w = writer;
+        if (w != null) w.interrupt();
+        if (thread != null) thread.interrupt();
     }
 
     private void run() {
         byte[] record = new byte[8];
+        ByteBuffer inBuf = ByteBuffer.wrap(record).order(ByteOrder.LITTLE_ENDIAN);
         while (running) {
             LocalSocket s = new LocalSocket();
+            Thread w = null;
             try {
                 s.connect(new LocalSocketAddress(path, LocalSocketAddress.Namespace.FILESYSTEM));
                 socket = s;
                 outgoing.clear();  // a step of a link that went is not this link's
-                Thread writer = new Thread(() -> write(s), "volume-link-out");
-                writer.start();
+                w = new Thread(() -> write(s), "volume-link-out");
+                writer = w;
+                w.start();
                 DataInputStream in = new DataInputStream(s.getInputStream());
                 while (running) {
                     in.readFully(record);
-                    java.nio.ByteBuffer b = java.nio.ByteBuffer.wrap(record).order(java.nio.ByteOrder.LITTLE_ENDIAN);
-                    if (b.getInt() == MAGIC) listener.onVolume(b.getFloat());
+                    inBuf.clear();
+                    if (inBuf.getInt() == MAGIC) listener.onVolume(inBuf.getFloat());
                 }
             } catch (IOException e) {
                 // Not up yet, or gone: try again.
             } finally {
                 socket = null;
+                if (w != null) {
+                    w.interrupt();
+                    if (writer == w) writer = null;
+                }
                 try { s.close(); } catch (IOException ignored) { }
             }
             try {
@@ -87,14 +98,16 @@ final class VolumeLink {
     }
 
     private void write(LocalSocket s) {
+        byte[] packet = new byte[8];
+        ByteBuffer outBuf = ByteBuffer.wrap(packet).order(ByteOrder.LITTLE_ENDIAN);
         try {
             OutputStream out = s.getOutputStream();
             while (running && socket == s) {
-                Float v = outgoing.poll(200, TimeUnit.MILLISECONDS);
-                if (v == null) continue;
-                java.nio.ByteBuffer b = java.nio.ByteBuffer.allocate(8).order(java.nio.ByteOrder.LITTLE_ENDIAN);
-                b.putInt(MAGIC).putFloat(v);
-                out.write(b.array());
+                Float v = outgoing.take();
+                if (!running || socket != s) break;
+                outBuf.clear();
+                outBuf.putInt(MAGIC).putFloat(v);
+                out.write(packet);
                 out.flush();
             }
         } catch (IOException | InterruptedException e) {

@@ -4,12 +4,15 @@ package dev.idroid.panel;
 
 import android.content.ContentResolver;
 import android.content.Context;
+import android.database.ContentObserver;
 import android.hardware.Sensor;
 import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
+import android.net.Uri;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.Process;
 import android.os.SystemClock;
 import android.provider.Settings;
 
@@ -37,8 +40,11 @@ final class MotionSensors implements SensorEventListener {
     private final PanelLink link;
     private final Sensor[] sensors = new Sensor[4];
     private final int[] micros = new int[6];  // what each is on at; 0: off
-    private final HandlerThread thread = new HandlerThread("motion-sensors");
+    private final HandlerThread thread = new HandlerThread("motion-sensors", Process.THREAD_PRIORITY_BACKGROUND);
     private final Handler handler;
+    private volatile boolean autoRotate;
+    private final ContentObserver rotateObserver;
+    private boolean rotateObserved;
 
     MotionSensors(Context context, PanelLink link) {
         this.link = link;
@@ -53,6 +59,24 @@ final class MotionSensors implements SensorEventListener {
         gravity = sensors[ACCELEROMETER];
         thread.start();
         handler = new Handler(thread.getLooper());
+        autoRotate = readAutoRotate();
+        rotateObserver = new ContentObserver(handler) {
+            @Override
+            public void onChange(boolean selfChange, Uri uri) {
+                autoRotate = readAutoRotate();
+            }
+        };
+        try {
+            resolver.registerContentObserver(
+                    Settings.System.getUriFor(Settings.System.ACCELEROMETER_ROTATION), false, rotateObserver);
+            rotateObserved = true;
+        } catch (SecurityException ignored) {
+            rotateObserved = false;
+        }
+    }
+
+    private boolean readAutoRotate() {
+        return Settings.System.getInt(resolver, Settings.System.ACCELEROMETER_ROTATION, 0) != 0;
     }
 
     private Sensor first(int type, int otherwise) {
@@ -96,6 +120,10 @@ final class MotionSensors implements SensorEventListener {
 
     void quit() {
         off();
+        if (rotateObserved) {
+            rotateObserved = false;
+            resolver.unregisterContentObserver(rotateObserver);
+        }
         thread.quitSafely();
     }
 
@@ -121,6 +149,7 @@ final class MotionSensors implements SensorEventListener {
     private final float[] lastRate = new float[3], lastAcceleration = new float[3];
     private long rateTime, accelerationTime;
     private final float[] quaternion = new float[4];
+    private final float[] motionSample = new float[10];
     private final SensorEventListener motion = new SensorEventListener() {
         @Override
         public void onSensorChanged(SensorEvent e) {
@@ -136,13 +165,21 @@ final class MotionSensors implements SensorEventListener {
                 return;
             }
             SensorManager.getQuaternionFromVector(quaternion, e.values);  // w, x, y, z
-            float[] m = new float[10];
+            float[] m = motionSample;
             m[0] = quaternion[1];
             m[1] = quaternion[2];
             m[2] = quaternion[3];
             m[3] = quaternion[0];
-            if (Math.abs(e.timestamp - rateTime) < 100_000_000L) System.arraycopy(lastRate, 0, m, 4, 3);
-            if (Math.abs(e.timestamp - accelerationTime) < 100_000_000L) System.arraycopy(lastAcceleration, 0, m, 7, 3);
+            if (Math.abs(e.timestamp - rateTime) < 100_000_000L) {
+                System.arraycopy(lastRate, 0, m, 4, 3);
+            } else {
+                m[4] = m[5] = m[6] = 0f;
+            }
+            if (Math.abs(e.timestamp - accelerationTime) < 100_000_000L) {
+                System.arraycopy(lastAcceleration, 0, m, 7, 3);
+            } else {
+                m[7] = m[8] = m[9] = 0f;
+            }
             link.deviceMotion(e.timestamp - (SystemClock.elapsedRealtimeNanos() - System.nanoTime()), m);
         }
 
@@ -162,8 +199,8 @@ final class MotionSensors implements SensorEventListener {
     private final SensorEventListener orientation = new SensorEventListener() {
         @Override
         public void onSensorChanged(SensorEvent e) {
-            int now = Settings.System.getInt(resolver, Settings.System.ACCELEROMETER_ROTATION, 0) == 0
-                    ? 1 : fromGravity(e.values);
+            boolean rotate = rotateObserved ? autoRotate : readAutoRotate();
+            int now = !rotate ? 1 : fromGravity(e.values);
             if (now == held) return;
             held = now;
             link.sensor(e.timestamp - (SystemClock.elapsedRealtimeNanos() - System.nanoTime()), ORIENTATION, now, 0, 0);
