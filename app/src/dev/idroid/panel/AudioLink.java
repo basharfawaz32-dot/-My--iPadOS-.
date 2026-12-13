@@ -133,6 +133,7 @@ final class AudioLink {
                 int playing = rate;
                 boolean rateAdjustable = true;
                 boolean trackActive = false;
+                long drainDeadline = 0;
                 int halLatencyMs = DEFAULT_HAL_MS;
                 while (running) {
                     if (trackActive && carry == 0) {
@@ -169,8 +170,18 @@ final class AudioLink {
                                     written += pad;
                                 }
                             }
-                            // stop() drains any remaining buffered frames cleanly before halting,
-                            // avoiding both clipped tails and idle underrun accumulation.
+                            // Keep the track running until the tail has played. A new burst
+                            // during this wait appends to the same stream. Bound the wait
+                            // in case a route change stalls the playback head.
+                            long now = android.os.SystemClock.uptimeMillis();
+                            if (drainDeadline == 0) drainDeadline = now + MAX_SYNC_MS;
+                            int delta = track.getPlaybackHeadPosition() - lastHead;
+                            long remaining = written - played - Math.max(0, delta);
+                            if (remaining > 0 && now < drainDeadline) {
+                                int waitMs = (int) Math.min(IDLE_MS, (remaining * 1000 + rate - 1) / rate);
+                                s.setSoTimeout(Math.max(1, waitMs));
+                                continue;
+                            }
                             track.stop();
                             if (rateAdjustable && playing != rate) {
                                 track.setPlaybackRate(rate);
@@ -185,6 +196,10 @@ final class AudioLink {
                         continue;
                     }
                     if (n < 0) break;
+                    if (drainDeadline != 0) {
+                        drainDeadline = 0;
+                        if (trackActive) s.setSoTimeout(IDLE_MS);
+                    }
                     int total = carry + n;
                     int usable = total - (total % frame);
                     int rem = total - usable;
@@ -193,7 +208,6 @@ final class AudioLink {
                         continue;
                     }
                     if (!trackActive) {
-                        track.flush();
                         lastHead = track.getPlaybackHeadPosition();
                         written = 0;
                         played = 0;

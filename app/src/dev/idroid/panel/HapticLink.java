@@ -159,6 +159,7 @@ final class HapticLink implements Closeable {
         private final HandlerThread thread = new HandlerThread("haptic-sync");
         private final Handler handler;
         private long lastDeadline;
+        private long sustainDelay = -1;
         private boolean closed;
 
         DelayedSink(HapticDetector.Sink target, IntSupplier delayMs) {
@@ -168,9 +169,14 @@ final class HapticLink implements Closeable {
             handler = new Handler(thread.getLooper());
         }
 
-        private synchronized void dispatch(Runnable action) {
+        private synchronized void dispatch(Runnable action, boolean sustain) {
             if (closed) return;
-            lastDeadline = Math.max(lastDeadline, SystemClock.uptimeMillis() + delayMs.getAsInt());
+            long now = SystemClock.uptimeMillis();
+            long delay = sustain && sustainDelay >= 0 ? sustainDelay : delayMs.getAsInt();
+            lastDeadline = Math.max(lastDeadline, now + delay);
+            // A vibration can outlast its sound. Keep the start's effective offset
+            // through all strength changes and the end, even when audio goes idle.
+            if (sustain && sustainDelay < 0) sustainDelay = lastDeadline - now;
             handler.postAtTime(() -> {
                 synchronized (this) {
                     if (!closed) action.run();
@@ -180,17 +186,18 @@ final class HapticLink implements Closeable {
 
         @Override
         public void tap(float strength, float hz) {
-            dispatch(() -> target.tap(strength, hz));
+            dispatch(() -> target.tap(strength, hz), false);
         }
 
         @Override
         public void sustain(float strength, float hz) {
-            dispatch(() -> target.sustain(strength, hz));
+            dispatch(() -> target.sustain(strength, hz), true);
         }
 
         @Override
-        public void sustainEnd() {
-            dispatch(target::sustainEnd);
+        public synchronized void sustainEnd() {
+            dispatch(target::sustainEnd, true);
+            sustainDelay = -1;
         }
 
         @Override
