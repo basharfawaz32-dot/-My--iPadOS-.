@@ -71,6 +71,7 @@ static int64_t g_frames;                      // frames the host has sent, all t
 static int g_client = -1;                     // the host's connection
 static uint32_t g_generation;                 // of g_client
 static int g_on_screen;                       // a frame of this client's is the layer's buffer
+static int g_hidden;                          // the host hid the layer until its next frame
 static uint32_t g_on_screen_seq;
 static uint32_t g_frame_width, g_frame_height;  // of the frame on the screen
 static int g_size_changed;                     // the frames' size is not the one last told
@@ -382,7 +383,7 @@ static int superseded(int fd) {
 
 // Shows or hides the layer, and how much (g_lock held, g_layer there).
 static void set_shown(ASurfaceTransaction* t) {
-  int visible = g_shown && g_on_screen && g_alpha > 0;
+  int visible = g_shown && g_on_screen && !g_hidden && g_alpha > 0;
   ASurfaceTransaction_setVisibility(t, g_layer->control,
                                     visible ? ASURFACE_TRANSACTION_VISIBILITY_SHOW : ASURFACE_TRANSACTION_VISIBILITY_HIDE);
   if (visible) ASurfaceTransaction_setBufferAlpha(t, g_layer->control, g_alpha);
@@ -421,6 +422,7 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
     if (g_width > 0 && g_height > 0)
       ASurfaceTransaction_setGeometry(t, g_layer->control, &source, &dest, ANATIVEWINDOW_TRANSFORM_IDENTITY);
     g_on_screen = 1;
+    g_hidden = 0;
     g_on_screen_seq = seq;
     if (width != g_frame_width || height != g_frame_height) g_size_changed = 1;
     g_frame_width = width, g_frame_height = height;
@@ -460,6 +462,7 @@ static void serve(int fd) {
   ++g_generation;
   pthread_mutex_unlock(&g_client_lock);
   g_on_screen = 0;
+  g_hidden = 0;
   send_showing();
   pthread_mutex_unlock(&g_lock);
   LOGI("display link: the host is here");
@@ -519,6 +522,16 @@ static void serve(int fd) {
       if (descriptors != ((p.d & kDisplayAcquireFence) != 0)) {
         if (fence >= 0) close(fence);
         break;
+      }
+      if (id == 0) {
+        // The host hides the layer: the panel link's pictures under it show. Its frame stays,
+        // released when the next one replaces it.
+        if (fence >= 0) close(fence);
+        pthread_mutex_lock(&g_lock);
+        g_hidden = 1;
+        apply(NULL, 0, 0, -1, 0, 0);
+        pthread_mutex_unlock(&g_lock);
+        continue;
       }
       int skip = superseded(fd);
       int64_t t0 = mono_ns();
