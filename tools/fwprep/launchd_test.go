@@ -384,8 +384,8 @@ func TestDisableDaemonsPreservesExistingOnFailure(t *testing.T) {
 	}
 }
 
-// A watch's root gets its cache's patches of this version once; a phone's root is left alone,
-// and so is a watch's root that has no cache yet.
+// A root gets its cache's patches of this version once, in the OS cryptex on a phone and on the
+// System volume on a watch; a root without a cache is left alone.
 func TestCachePatchesAreRefreshedOnce(t *testing.T) {
 	mk := func(product string, cache bool) string {
 		root := t.TempDir()
@@ -401,7 +401,12 @@ func TestCachePatchesAreRefreshedOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 		if cache {
-			dir := filepath.Join(root, "System/Library/Caches/com.apple.dyld")
+			// A phone keeps the cache in the OS cryptex; watchOS keeps it on the System volume.
+			rel := "System/Library/Caches/com.apple.dyld"
+			if product == "iPhone OS" {
+				rel = "private/preboot/Cryptexes/OS/" + rel
+			}
+			dir := filepath.Join(root, rel)
 			if err := os.MkdirAll(dir, 0o755); err != nil {
 				t.Fatal(err)
 			}

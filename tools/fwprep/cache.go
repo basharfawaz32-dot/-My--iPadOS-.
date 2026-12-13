@@ -869,8 +869,19 @@ func refreshCachePatches(root string) error {
 	if isMac(root) {
 		return nil
 	}
-	dir := filepath.Join(root, "System/Library/Caches/com.apple.dyld")
-	if _, err := os.Stat(filepath.Join(dir, "dyld_shared_cache_arm64e")); err != nil {
+	// A phone keeps the cache in the OS cryptex; watchOS keeps it on the System volume.
+	var dir string
+	for _, rel := range []string{
+		"private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
+		"System/Library/Caches/com.apple.dyld",
+	} {
+		cand := filepath.Join(root, rel)
+		if _, err := os.Stat(filepath.Join(cand, "dyld_shared_cache_arm64e")); err == nil {
+			dir = cand
+			break
+		}
+	}
+	if dir == "" {
 		return nil // no cache yet: an install prepares it with this list
 	}
 	stamp := filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version")
