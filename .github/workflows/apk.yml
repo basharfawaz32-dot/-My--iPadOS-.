@@ -43,6 +43,19 @@ jobs:
         with:
           fetch-depth: 0   # all of the history and its tags: the app's version (scripts/build-apk.sh)
 
+      # A fork that pushes the branch carries no tags (actions/checkout drops them, and a fork
+      # has none of the project's), and without a tag the app's version is "0.0-unknown" — a
+      # warning that the guard below would fail the run for, hours into the build. The base the
+      # series sits on (gpu/sources.lock pins it) stands in for the last tag where git names no
+      # tag, so the version says what the tree is (v0.6-8-g26549eb) on a fork as in the project.
+      - name: The fork's tags
+        run: |
+          git config user.name tagbot && git config user.email tagbot@localhost
+          git rev-parse -q --verify --no-revs bb5e85dde574eee6d9bfb25d044f6c4ae754efa7 \
+            && ! git describe --tags --match 'v[0-9]*' >/dev/null 2>&1 \
+            && git tag v0.6 bb5e85dde574eee6d9bfb25d044f6c4ae754efa7 \
+            || true
+
       - name: Toolchains
         run: |
           echo "ANDROID_NDK=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
@@ -160,8 +173,9 @@ jobs:
       - name: APK
         run: |
           scripts/build-apk.sh | tee build/apk.log
-          # Every part is in it: build-apk.sh only warns about a missing one.
-          if grep '^build-apk.sh: no' build/apk.log; then exit 1; fi
+          # Every part is in it: build-apk.sh only warns about a missing one. The version's
+          # warning is not a missing part (the tag step above keeps it from being given at all).
+          if grep '^build-apk.sh: no' build/apk.log | grep -v '^build-apk.sh: no git tag'; then exit 1; fi
           NAME=iDroid-${GITHUB_REF_NAME//\//-}
           [[ "$GITHUB_REF" == refs/tags/* ]] || NAME=iDroid-$(git rev-parse --short HEAD)
           mkdir -p out && cp build/apk/idroid.apk "out/$NAME.apk"
