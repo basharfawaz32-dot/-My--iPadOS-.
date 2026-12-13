@@ -3,6 +3,8 @@
 // proc_info: the queries about this process that libSystem, libdispatch and Foundation
 // make about themselves.
 #include <dirent.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -14,6 +16,7 @@
 
 #include "commpage.h"
 #include "darwin.h"
+#include "fileport.h"
 #include "identity.h"
 #include "loader.h"
 #include "log.h"
@@ -65,8 +68,9 @@ void task_counters(int hp, uint8_t (&b)[96]) {
   if (threads < 0) threads = 0;
   const uint64_t hz = static_cast<uint64_t>(clk_tck);
   const uint64_t freq = commpage::frequency();
-  uint64_t values[] = {size, static_cast<uint64_t>(pages) * static_cast<uint64_t>(page_size),
-                       user * freq / hz, system * freq / hz};
+  uint64_t rsz = static_cast<uint64_t>(pages) * static_cast<uint64_t>(page_size);
+  uint64_t gv = proc::guest_vsize(hp);
+  uint64_t values[] = {gv ? gv : rsz, rsz, user * freq / hz, system * freq / hz};
   memcpy(b, values, sizeof values);
   uint32_t faults[] = {static_cast<uint32_t>(minor + major), static_cast<uint32_t>(major)};
   memcpy(b + 52, faults, sizeof faults);
@@ -253,10 +257,12 @@ Sys proc_info(Ctx&, const uint64_t* a) {
           if (!dir) return Sys::ok(0);
           struct FdEnt { int32_t fd; uint32_t type; };
           std::vector<FdEnt> fds;
+          const int self_dir_fd = (pid == caller) ? dirfd(dir) : -1;
           while (dirent* ent = readdir(dir)) {
             if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
             int fd = atoi(ent->d_name);
-            if (fd < 0 || fd >= 512) continue;  // skip internal kernel fds
+            if (fd < 0 || fd == self_dir_fd || fd == kLogFd || fd >= 900) continue;
+            if (pid == caller && fileport::is_endpoint(fd)) continue;
             char fpath[96];
             snprintf(fpath, sizeof fpath, "/proc/%d/fd/%d", hp, fd);
             struct stat st{};
@@ -272,6 +278,7 @@ Sys proc_info(Ctx&, const uint64_t* a) {
           return Sys::ok(fit);
         }
         case 2: {  // PROC_PIDTASKALLINFO: proc_bsdinfo, then proc_taskinfo
+          if (!can_inspect(pid, caller)) return Sys::fail(d::EPERM_);
           uint8_t b[136 + 96] = {};
           bsdinfo(b);
           taskinfo(b + 136);
@@ -321,11 +328,14 @@ Sys proc_info(Ctx&, const uint64_t* a) {
           return copy_out(buf, cap, b, sizeof b);
         }
         case 4: {  // PROC_PIDTASKINFO
+          if (!can_inspect(pid, caller)) return Sys::fail(d::EPERM_);
           uint8_t b[96] = {};
           taskinfo(b);
           return copy_out(buf, cap, b, sizeof b);
         }
         case 8: case 22: case 23: {  // PROC_PIDREGIONPATHINFO[2|3]: proc_regioninfo (96) + vnode_info_path (1176)
+          // bsd/sys/proc_info.h: flavors 8/22 take a starting guest address in arg; flavor 23
+          // searches mapped vnodes matching the guest filesystem identifier (dev_t) in arg.
           int hp = proc::host_pid_of(pid);
           if (hp <= 0) return Sys::fail(d::ESRCH_);
           if (!can_inspect(pid, caller)) return Sys::fail(d::EPERM_);
@@ -342,7 +352,8 @@ Sys proc_info(Ctx&, const uint64_t* a) {
             char perm[8] = {};
             int consumed = 0;
             if (sscanf(line, "%llx-%llx %7s %llx %*x:%*x %*u%n", &lo, &hi, perm, &off, &consumed) != 4) continue;
-            if (hi <= want || hi <= vm::kGuestLo || lo >= vm::kGuestHi) continue;
+            if (hi <= vm::kGuestLo || lo >= vm::kGuestHi) continue;
+            if (flavor != 23 && hi <= want) continue;
             if (perm[0] == '-' && perm[1] == '-' && perm[2] == '-') continue;
             const char* p = line + consumed;
             while (*p == ' ' || *p == '\t') ++p;
@@ -354,24 +365,28 @@ Sys proc_info(Ctx&, const uint64_t* a) {
               fpath[len] = 0;
             }
             if (!fpath[0] && (flavor == 22 || flavor == 23)) continue;
+            struct stat st{};
+            bool have_stat = fpath[0] && stat(fpath, &st) == 0;
+            if (flavor == 23) {
+              if (!have_stat) continue;
+              int32_t dev = volume_dev(fpath);
+              if (dev < 0 || static_cast<uint64_t>(static_cast<uint32_t>(dev)) != want) continue;
+            }
             uint32_t prot = (perm[0] == 'r' ? 1 : 0) | (perm[1] == 'w' ? 2 : 0) | (perm[2] == 'x' ? 4 : 0);
             uint32_t max_prot = 7, inh = 1;
             uint32_t flags = perm[3] == 's' ? 1u : 0u;
             uint64_t sz = hi - lo;
             uint32_t share_mode = perm[3] == 's' ? 4u : 2u;
-            uint32_t pages = static_cast<uint32_t>((sz / 16384) > 65536 ? 65536 : (sz / 16384));
             memcpy(b + 0, &prot, 4);
             memcpy(b + 4, &max_prot, 4);
             memcpy(b + 8, &inh, 4);
             memcpy(b + 12, &flags, 4);
             memcpy(b + 16, &off, 8);
-            memcpy(b + 36, &pages, 4);       // pri_pages_resident
             memcpy(b + 60, &share_mode, 4);  // pri_share_mode
             memcpy(b + 80, &lo, 8);          // pri_address
             memcpy(b + 88, &sz, 8);          // pri_size
             if (fpath[0]) {
-              struct stat st{};
-              if (stat(fpath, &st) == 0) {
+              if (have_stat) {
                 fill_vinfo_stat(b + 96, st);
                 int vtype = vnode_type_of(st.st_mode);
                 memcpy(b + 96 + 136, &vtype, 4);
@@ -398,28 +413,16 @@ Sys proc_info(Ctx&, const uint64_t* a) {
               memcpy(dst + 136, &vtype, 4);
             }
           };
+          char gcwd[512] = "/";
           if (pid == caller) {
-            // Guest cwd is tracked virtually in path::cwd() rather than host chdir().
-            const char* gcwd = path::cwd();
-            snprintf(reinterpret_cast<char*>(b + 152), 1024, "%s", gcwd);
-            char hcwd[path::kMax];
-            if (path::resolve(gcwd, true, hcwd) == 0) fill_stat(b, hcwd);
-            else fill_stat(b, path::root());
+            snprintf(gcwd, sizeof gcwd, "%s", path::cwd());
           } else {
-            char lpath[64], target[path::kMax];
-            snprintf(lpath, sizeof lpath, "/proc/%d/cwd", hp);
-            ssize_t n = readlink(lpath, target, sizeof target - 1);
-            if (n > 0) {
-              target[n] = 0;
-              if (host_to_guest_path(target, reinterpret_cast<char*>(b + 152), 1024))
-                fill_stat(b, target);
-              else
-                fill_stat(b, path::root());
-            } else {
-              snprintf(reinterpret_cast<char*>(b + 152), 1024, "/");
-              fill_stat(b, path::root());
-            }
+            proc::cwd_of(pid, gcwd, sizeof gcwd);
           }
+          snprintf(reinterpret_cast<char*>(b + 152), 1024, "%s", gcwd);
+          char hcwd[path::kMax];
+          if (path::resolve(gcwd, true, hcwd) == 0) fill_stat(b, hcwd);
+          else fill_stat(b, path::root());
           snprintf(reinterpret_cast<char*>(b + 1176 + 152), 1024, "/");
           fill_stat(b + 1176, path::root());
           return copy_out(buf, cap, b, sizeof b);
@@ -446,15 +449,17 @@ Sys proc_info(Ctx&, const uint64_t* a) {
       if (hp <= 0) return Sys::fail(d::ESRCH_);
       if (!can_inspect(t, caller)) return Sys::fail(d::EPERM_);
       int fd = static_cast<int>(a[3]);
-      if (fd < 0) return Sys::fail(d::EBADF_);
+      if (fd < 0 || fd == kLogFd || fd >= 900 || (t == caller && fileport::is_endpoint(fd)))
+        return Sys::fail(d::EBADF_);
       char fpath[96];
       snprintf(fpath, sizeof fpath, "/proc/%d/fd/%d", hp, fd);
       struct stat st{};
       if (stat(fpath, &st) != 0) return Sys::fail(d::EBADF_);
+      uint32_t actual_type = fd_type_of(st);
       if (flavor == 1 || flavor == 2) {  // PROC_PIDFDVNODEINFO / PROC_PIDFDVNODEPATHINFO
+        if (actual_type != 1) return Sys::fail(d::EBADF_);
         uint8_t b[24 + 152 + 1024] = {};
-        uint32_t ftype = fd_type_of(st);
-        memcpy(b + 16, &ftype, 4);
+        memcpy(b + 16, &actual_type, 4);
         fill_vinfo_stat(b + 24, st);
         int vtype = vnode_type_of(st.st_mode);
         memcpy(b + 24 + 136, &vtype, 4);
@@ -469,20 +474,38 @@ Sys proc_info(Ctx&, const uint64_t* a) {
         size_t sz = flavor == 1 ? (24 + 152) : (24 + 152 + 1024);
         return copy_out(buf, cap, b, sz);
       }
-      if (flavor == 3) {  // PROC_PIDFDSOCKETINFO: proc_fileinfo (24) + socket_info (768) = 792
+      if (flavor == 3) {  // PROC_PIDFDSOCKETINFO: proc_fileinfo (24) + socket_info (768) = 792 (bsd/sys/proc_info.h)
+        if (!S_ISSOCK(st.st_mode)) return Sys::fail(d::ENOTSOCK_);
         uint8_t b[24 + 768] = {};
         uint32_t ftype = 2;
         memcpy(b + 16, &ftype, 4);
         fill_vinfo_stat(b + 24, st);
         uint64_t handle = static_cast<uint64_t>(st.st_ino);
         memcpy(b + 24 + 136, &handle, 8);  // soi_so
-        int family = 1;                    // AF_UNIX fallback
-        int kind = 0;                      // SOCKINFO_GENERIC
+        int family = 0;                    // AF_UNSPEC when remote metadata is unavailable
+        int stype = 0, proto = 0, kind = 0;  // SOCKINFO_GENERIC
+        if (t == caller) {
+          int hdom = 0;
+          socklen_t slen = sizeof hdom;
+          if (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &hdom, &slen) == 0) {
+            if (hdom == AF_UNIX) { family = 1; kind = 4 /*SOCKINFO_UN*/; }
+            else if (hdom == AF_INET) { family = 2; kind = 2 /*SOCKINFO_IN*/; }
+            else if (hdom == AF_INET6) { family = 30; kind = 2 /*SOCKINFO_IN*/; }
+          }
+          slen = sizeof stype;
+          if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &slen) != 0) stype = 0;
+          slen = sizeof proto;
+          if (getsockopt(fd, SOL_SOCKET, SO_PROTOCOL, &proto, &slen) != 0) proto = 0;
+          if (kind == 2 && stype == SOCK_STREAM) kind = 3;  // SOCKINFO_TCP
+        }
+        memcpy(b + 24 + 152, &stype, 4);   // soi_type
+        memcpy(b + 24 + 156, &proto, 4);   // soi_protocol
         memcpy(b + 24 + 160, &family, 4);  // soi_family
         memcpy(b + 24 + 232, &kind, 4);    // soi_kind
         return copy_out(buf, cap, b, sizeof b);
       }
       if (flavor == 6) {  // PROC_PIDFDPIPEINFO: proc_fileinfo (24) + pipe_info (160)
+        if (!S_ISFIFO(st.st_mode)) return Sys::fail(d::EBADF_);
         uint8_t b[24 + 160] = {};
         uint32_t ftype = 6;
         memcpy(b + 16, &ftype, 4);
@@ -492,6 +515,7 @@ Sys proc_info(Ctx&, const uint64_t* a) {
         return copy_out(buf, cap, b, sizeof b);
       }
       if (flavor == 7) {  // PROC_PIDFDKQUEUEINFO: proc_fileinfo (24) + kqueue_info (144)
+        if (actual_type != 5) return Sys::fail(d::EBADF_);
         uint8_t b[24 + 144] = {};
         uint32_t ftype = 5;
         memcpy(b + 16, &ftype, 4);

@@ -298,7 +298,7 @@ uint32_t task_info(int task, int32_t flavor, int32_t* out, uint32_t cap) {
       }
       return count;
     }
-    case 20: case 22: case 23: {  // MACH_TASK_BASIC_INFO, TASK_VM_INFO[_PURGEABLE]
+    case 20: case 22: case 23: {  // MACH_TASK_BASIC_INFO, TASK_VM_INFO[_PURGEABLE] (osfmk/mach/task_info.h)
       proc::Memory m{};
       if (!proc::memory(proc::host_pid_of(ipc::pid_of_task(task)), m)) {
         if (flavor != 20) return 0;
@@ -308,7 +308,7 @@ uint32_t task_info(int task, int32_t flavor, int32_t* out, uint32_t cap) {
         if (n >= 11) out[10] = 1;  // policy
         return n;
       }
-      uint64_t v[20] = {};
+      uint64_t v[19] = {};
       v[0] = m.size;
       if (flavor == 20) {
         v[1] = m.resident;
@@ -316,13 +316,14 @@ uint32_t task_info(int task, int32_t flavor, int32_t* out, uint32_t cap) {
         v[5] = 1;  // policy
         if (cap > 12) cap = 12;
       } else {
+        // task_vm_info_data_t rev1 (38 natural_t = 152 bytes): phys_footprint sits at byte 144 (v[18]).
         v[1] = 16384ull << 32;  // region_count, page_size
         v[2] = m.resident;
         v[3] = m.peak;
         v[6] = m.anon;
         v[8] = m.file;
-        v[19] = m.footprint();
-        if (cap > 40) cap = 40;  // TASK_VM_INFO_REV1
+        v[18] = m.footprint();
+        if (cap > 38) cap = 38;  // TASK_VM_INFO_REV1_COUNT
       }
       memcpy(out, v, cap * 4);
       return cap;

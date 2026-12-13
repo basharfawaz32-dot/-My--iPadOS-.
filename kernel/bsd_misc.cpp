@@ -535,7 +535,9 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       }
       if (flavor == 2 || flavor == 3) {  // COALITION_INFO_SET_NAME / SET_EFFICIENCY
         if (euid != 0) { *out = Sys::fail(d::EPERM_); return true; }
-        *out = Sys::ok(0);
+        bool exists_any = false;
+        proc::coalition_pids(cid, false, 0, nullptr, 0, &exists_any);
+        *out = Sys::fail(exists_any ? d::ENOTSUP_ : d::ESRCH_);
         return true;
       }
       if (flavor != 1) {  // COALITION_INFO_RESOURCE_USAGE

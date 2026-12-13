@@ -75,11 +75,17 @@ struct Memory {
   uint64_t size, resident, peak, anon, file, swap, locked, csw;
   uint64_t footprint() const { return anon + swap; }
 };
+// Sum of non-PROT_NONE mappings within the guest address range (excludes ikernel's reservation).
+uint64_t guest_vsize(int host_pid);
 bool memory(int host_pid, Memory& out);
 struct DiskIO {
   uint64_t read, written;
 };
 DiskIO disk_io(int host_pid);
+
+// Track the process-wide virtual working directory in the shared process table for cross-process queries.
+void set_cwd(const char* guest_cwd);
+bool cwd_of(int32_t pid, char* out, size_t cap);
 
 bool coalition_of_pid(int32_t pid, uint64_t (&ids)[2]);
 uint64_t start_abstime_of(int32_t pid);

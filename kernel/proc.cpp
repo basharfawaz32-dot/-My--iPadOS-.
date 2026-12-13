@@ -96,6 +96,7 @@ struct Proc {
   uint32_t child_exited;          // nonzero when a child exited (for lock-free SIGCHLD autoreap)
   char container[512];            // sandbox data container path, if containerized
   char pending_container[512];    // issued to this pid, not inherited on fork or spawn
+  char cwd[512];                  // process-wide virtual guest working directory (inherited)
   uint64_t coalition_id[2];       // resource (0) and jetsam (1) coalition ids (inherited)
   uint64_t start_abstime;         // mach_absolute_time when this process started
 };
@@ -278,6 +279,7 @@ void init_first(int32_t pid) {
   p.task = 0;
   p.persona = kNoPersona;
   p.asid = 100000;
+  snprintf(p.cwd, sizeof p.cwd, "/");
   p.coalition_id[0] = 1;
   p.coalition_id[1] = 2;
   p.start_abstime = commpage::absolute_time();
@@ -771,6 +773,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     p.coalition_id[0] = spawn_coal[0] ? spawn_coal[0] : (self().coalition_id[0] ? self().coalition_id[0] : 1);
     p.coalition_id[1] = spawn_coal[1] ? spawn_coal[1] : (self().coalition_id[1] ? self().coalition_id[1] : 2);
     p.start_abstime = commpage::absolute_time();
+    snprintf(p.cwd, sizeof p.cwd, "%s", self().cwd[0] ? self().cwd : "/");
     p.sandboxed = self().sandboxed || spawn_sandbox;
     if (spawn_container[0]) snprintf(p.container, sizeof p.container, "%s", spawn_container);
     else memcpy(p.container, self().container, sizeof p.container);
@@ -976,6 +979,7 @@ trap::Sys fork() {
     p.coalition_id[0] = self().coalition_id[0] ? self().coalition_id[0] : 1;
     p.coalition_id[1] = self().coalition_id[1] ? self().coalition_id[1] : 2;
     p.start_abstime = commpage::absolute_time();
+    snprintf(p.cwd, sizeof p.cwd, "%s", self().cwd[0] ? self().cwd : "/");
     p.sandboxed = self().sandboxed;
     memcpy(p.container, self().container, sizeof p.container);
     p.task = slot;
@@ -1178,6 +1182,29 @@ int filter_pids(int type, uint32_t arg, int32_t (&out)[kMaxProcs]) {
   return n;
 }
 
+// Sum non-PROT_NONE mappings inside [vm::kGuestLo, vm::kGuestHi) so virtual memory
+// metrics reflect guest allocations rather than ikernel's 92 GiB PROT_NONE reservation.
+uint64_t guest_vsize(int host_pid) {
+  if (host_pid <= 0) return 0;
+  char path[64], line[512];
+  snprintf(path, sizeof path, "/proc/%d/maps", host_pid);
+  FILE* f = fopen(path, "re");
+  if (!f) return 0;
+  uint64_t total = 0;
+  while (fgets(line, sizeof line, f)) {
+    unsigned long long lo = 0, hi = 0;
+    char perm[8] = {};
+    if (sscanf(line, "%llx-%llx %7s", &lo, &hi, perm) != 3) continue;
+    if (perm[0] == '-' && perm[1] == '-' && perm[2] == '-') continue;
+    if (hi <= vm::kGuestLo || lo >= vm::kGuestHi) continue;
+    uint64_t a = lo < vm::kGuestLo ? vm::kGuestLo : lo;
+    uint64_t b = hi > vm::kGuestHi ? vm::kGuestHi : hi;
+    if (b > a) total += b - a;
+  }
+  fclose(f);
+  return total;
+}
+
 // Host page sizes vary. /proc reports KiB, while Mach and libproc use bytes.
 // Charge anonymous memory (including swapped pages) to the task, excluding
 // shared file mappings such as the dyld cache from its footprint.
@@ -1188,11 +1215,12 @@ bool memory(int host_pid, Memory& out) {
   FILE* f = fopen(path, "re");
   if (!f) return false;
   out = {};
+  uint64_t host_vmsize = 0;
   while (fgets(line, sizeof line, f)) {
     char key[40];
     unsigned long long val;
     if (sscanf(line, "%39s %llu", key, &val) != 2) continue;
-    if (!strcmp(key, "VmSize:")) out.size = val * 1024;
+    if (!strcmp(key, "VmSize:")) host_vmsize = val * 1024;
     else if (!strcmp(key, "VmRSS:")) out.resident = val * 1024;
     else if (!strcmp(key, "VmHWM:")) out.peak = val * 1024;
     else if (!strcmp(key, "RssAnon:")) out.anon = val * 1024;
@@ -1203,7 +1231,25 @@ bool memory(int host_pid, Memory& out) {
       out.csw += val;
   }
   fclose(f);
-  return out.size != 0;
+  if (!host_vmsize && !out.resident) return false;
+  uint64_t gv = guest_vsize(host_pid);
+  out.size = gv ? gv : out.resident;
+  return true;
+}
+
+void set_cwd(const char* guest_cwd) {
+  if (!g || !guest_cwd || !guest_cwd[0]) return;
+  shm::Hold h(g->lock);
+  snprintf(self().cwd, sizeof self().cwd, "%s", guest_cwd);
+}
+
+bool cwd_of(int32_t pid, char* out, size_t cap) {
+  if (!g || !out || !cap) return false;
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (!p || p->exited) return false;
+  snprintf(out, cap, "%s", p->cwd[0] ? p->cwd : "/");
+  return true;
 }
 
 DiskIO disk_io(int host_pid) {
