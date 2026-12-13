@@ -57,6 +57,14 @@ final class PanelControls {
         card.setBackground(shape(c,SHEET,24));
         pad(card,18,18,18,18);
 
+        ScrollView scroll = new ScrollView(c);
+        scroll.setFillViewport(false);
+        LinearLayout message = new LinearLayout(c);
+        message.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(message);
+        // The confirmation buttons keep their space when the message wraps or the window is short.
+        card.addView(scroll,new LinearLayout.LayoutParams(-1,-2,1f));
+
         LinearLayout heading = new LinearLayout(c);
         heading.setGravity(Gravity.CENTER_VERTICAL);
         ImageView badge = icon(c,R.drawable.nav_restart,RED);
@@ -67,10 +75,10 @@ final class PanelControls {
         medium(title); title.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(0,-2,1);
         titleLp.setMarginStart(dp(c,12)); heading.addView(title,titleLp);
-        card.addView(heading);
+        message.addView(heading);
 
         TextView detail = text(c,R.string.nav_restart_detail,14,MUTED);
-        detail.setGravity(Gravity.START); pad(detail,0,12,0,18); card.addView(detail);
+        detail.setGravity(Gravity.START); pad(detail,0,12,0,0); message.addView(detail);
 
         LinearLayout buttons = new LinearLayout(c);
         buttons.setBaselineAligned(false);
@@ -79,7 +87,9 @@ final class PanelControls {
         buttons.addView(cancel,new LinearLayout.LayoutParams(0,-1,1));
         LinearLayout.LayoutParams positive = new LinearLayout.LayoutParams(0,-1,1);
         positive.setMarginStart(dp(c,8)); buttons.addView(restart,positive);
-        card.addView(buttons,new LinearLayout.LayoutParams(-1,-2));
+        LinearLayout.LayoutParams actions = new LinearLayout.LayoutParams(-1,-2);
+        actions.topMargin = dp(c,18);
+        card.addView(buttons,actions);
         cancel.setOnClickListener(v -> dialog.dismiss());
         restart.setOnClickListener(v -> { dialog.dismiss(); confirmed.run(); });
 
