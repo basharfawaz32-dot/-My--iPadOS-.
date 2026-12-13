@@ -190,18 +190,17 @@ void* alloc(size_t n) {
     }
     if (!b) {
       const int batch = (size <= 1024) ? 4 : 1;
-      Block* extra_head = nullptr;
-      Block* extra_tail = nullptr;
-      {
-        Hold h(g_hdr->lock);
-        uint64_t total = size * static_cast<uint64_t>(batch);
-        if (g_hdr->bump + total > kArenaSize) total = size;
-        if (g_hdr->bump + total > kArenaSize) fatal("shared arena exhausted");
+      Hold h(g_hdr->lock);
+      uint64_t total = size * static_cast<uint64_t>(batch);
+      if (g_hdr->bump + total > kArenaSize) total = size;
+      if (g_hdr->bump + total <= kArenaSize) {
         uint64_t off = g_hdr->bump;
         g_hdr->bump += total;
         b = reinterpret_cast<Block*>(g_base + off);
         b->size = size;
         fresh = true;
+        Block* extra_head = nullptr;
+        Block* extra_tail = nullptr;
         for (uint64_t cur = off + size; cur < off + total; cur += size) {
           Block* e = reinterpret_cast<Block*>(g_base + cur);
           e->size = size;
@@ -209,15 +208,22 @@ void* alloc(size_t n) {
           if (!extra_tail) extra_tail = e;
           extra_head = e;
         }
+        if (extra_head) {
+          // Publish spares before dropping g_hdr->lock so a concurrent refiller seeing
+          // bump exhausted is guaranteed to find any spares already on the class list.
+          Hold ch(g_hdr->classes[c].lock);
+          extra_tail->next = g_hdr->classes[c].head;
+          g_hdr->classes[c].head = extra_head;
+        }
+      } else {
+        Hold ch(g_hdr->classes[c].lock);
+        if ((b = g_hdr->classes[c].head)) {
+          g_hdr->classes[c].head = b->next;
+        }
       }
-      if (extra_head) {
-        Hold h(g_hdr->classes[c].lock);
-        extra_tail->next = g_hdr->classes[c].head;
-        g_hdr->classes[c].head = extra_head;
-      }
-    } else {
-      b->size = size;
+      if (!b) fatal("shared arena exhausted");
     }
+    b->size = size;
   } else {
     Hold h(g_hdr->lock);
     uint64_t size = (n + sizeof(Block) + 4095) & ~4095ull;
