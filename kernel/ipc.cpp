@@ -1460,7 +1460,23 @@ void futex_private_wake(std::atomic<uint32_t>* w) { futex_call(w, FUTEX_WAKE_PRI
 
 bool g_timer_started = false;
 uint64_t g_timer_next_deadline = UINT64_MAX;
+uint64_t g_timer_wake_mono_ns = UINT64_MAX;
 std::atomic<uint32_t> g_timer_seq{0};
+
+uint64_t mono_now_ns() {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+}
+
+uint64_t abs_to_ns(uint64_t ticks) {
+  return static_cast<uint64_t>((static_cast<__uint128_t>(ticks) * commpage::kTimebaseNumer) /
+                               commpage::kTimebaseDenom);
+}
+
+uint64_t saturating_add(uint64_t a, uint64_t b) {
+  return b > UINT64_MAX - a ? UINT64_MAX : a + b;
+}
 // Whether port `id` is still a timer of this task; fires it, or lowers `next` to its
 // deadline, if it is armed.
 bool timer_look(uint32_t id, uint64_t now, uint64_t* next) {
@@ -1480,13 +1496,15 @@ bool timer_look(uint32_t id, uint64_t now, uint64_t* next) {
   return true;
 }
 std::atomic<bool> g_watch_started{false};
-ReadyHook g_hook = nullptr;
-ReadyBatchHook g_batch_hook = nullptr;
+std::atomic<ReadyHook> g_hook{nullptr};
+std::atomic<ReadyBatchHook> g_batch_hook{nullptr};
 
 void* timer_main(void*) {
   while (true) {
-    uint32_t seq = g_timer_seq.load();
+    uint32_t seq = g_timer_seq.load(std::memory_order_acquire);
     uint64_t next = UINT64_MAX;
+    uint64_t ns = 0;
+    bool has_next = false;
     {
       IpcHold h;
       uint64_t now = commpage::absolute_time();
@@ -1499,11 +1517,16 @@ void* timer_main(void*) {
         g_ntimers = kept;
       }
       g_timer_next_deadline = next;
+      if (next != UINT64_MAX) {
+        has_next = true;
+        ns = next > now ? abs_to_ns(next - now) : 0;
+        g_timer_wake_mono_ns = saturating_add(mono_now_ns(), ns);
+      } else {
+        g_timer_wake_mono_ns = UINT64_MAX;
+      }
     }
     struct timespec ts, *tp = nullptr;
-    if (next != UINT64_MAX) {
-      uint64_t now = commpage::absolute_time();
-      uint64_t ns = next > now ? (next - now) * commpage::kTimebaseNumer / commpage::kTimebaseDenom : 0;
+    if (has_next) {
       ts = {static_cast<time_t>(ns / 1000000000), static_cast<long>(ns % 1000000000)};
       tp = &ts;
     }
@@ -1560,14 +1583,13 @@ void* watch_main(void*) {
       }
     }
     if (collect) fileport::collect();
-    if (g_batch_hook) {
-      if (!overflow.empty()) g_batch_hook(overflow.data(), static_cast<int>(overflow.size()));
-      if (nbatch > 0) g_batch_hook(batch, nbatch);
-    } else {
-      for (uint64_t c : overflow)
-        if (g_hook) g_hook(c);
-      for (int i = 0; i < nbatch; ++i)
-        if (g_hook) g_hook(batch[i]);
+    ReadyBatchHook batch_hook = g_batch_hook.load(std::memory_order_acquire);
+    if (batch_hook) {
+      if (!overflow.empty()) batch_hook(overflow.data(), static_cast<int>(overflow.size()));
+      if (nbatch > 0) batch_hook(batch, nbatch);
+    } else if (ReadyHook hook = g_hook.load(std::memory_order_acquire)) {
+      for (uint64_t c : overflow) hook(c);
+      for (int i = 0; i < nbatch; ++i) hook(batch[i]);
     }
     if (sleep_now) {
       shm::wait(&t.events, seq, -1);
@@ -1687,6 +1709,7 @@ void become_task(int t) {
   g_gone_handles = nullptr;
   g_timer_started = false;
   g_timer_next_deadline = UINT64_MAX;
+  g_timer_wake_mono_ns = UINT64_MAX;
   g_watch_started = false;
   g_ntimers = 0;
   g_timers_all = false;
@@ -2692,7 +2715,7 @@ uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t si
                  out_more);
 }
 
-void set_ready_batch_hook(ReadyBatchHook hook) { g_batch_hook = hook; }
+void set_ready_batch_hook(ReadyBatchHook hook) { g_batch_hook.store(hook, std::memory_order_release); }
 
 void set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie) {
   bool ready = false;
@@ -2700,7 +2723,7 @@ void set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie) {
     IpcHold h;
     Entry* e = entry(name);
     if (!e || e->port == kDead) return;
-    g_hook = hook;
+    g_hook.store(hook, std::memory_order_release);
     Port& p = g->ports[e->port];
     p.hook_task = g_task;
     p.hook_cookie = cookie;
@@ -2743,8 +2766,15 @@ int mk_timer_arm(uint32_t name, uint64_t deadline) {
     if (!e || g->ports[e->port].kind != Kind::kTimer) return 4;
     g->ports[e->port].deadline = deadline;
     g->ports[e->port].armed = true;
-    if (!g_timer_started || deadline < g_timer_next_deadline) {
+    const uint64_t now_abs = commpage::absolute_time();
+    const uint64_t now_mono = mono_now_ns();
+    const uint64_t want_ns = deadline > now_abs ? abs_to_ns(deadline - now_abs) : 0;
+    const uint64_t want_mono = saturating_add(now_mono, want_ns);
+    if (!g_timer_started || deadline < g_timer_next_deadline ||
+        g_timer_next_deadline <= now_abs || want_mono < g_timer_wake_mono_ns ||
+        g_timer_wake_mono_ns <= now_mono) {
       g_timer_next_deadline = deadline;
+      g_timer_wake_mono_ns = want_mono;
       need_kick = true;
     }
   }

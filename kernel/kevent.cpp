@@ -248,8 +248,8 @@ uint64_t g_next_socket;
 int16_t g_timer_knotes[kMaxKnotes];
 int g_ntimer_knotes = 0;
 uint64_t g_timer_next_deadline = UINT64_MAX;
+uint64_t g_timer_wake_mono_ns = UINT64_MAX;
 std::atomic<uint64_t> g_ever_tracked_fd[16];
-std::atomic<uint32_t> g_tracked_fd_hi{0};
 std::atomic<int> g_nwaiting_atomic{0};
 std::atomic<uint32_t> g_timer_seq{0};
 pthread_t g_timer_thread;
@@ -257,9 +257,22 @@ bool g_threads_started = false;
 
 inline void mark_tracked_fd(int fd) {
   if (fd >= 0 && fd < 1024)
-    g_ever_tracked_fd[fd >> 6].fetch_or(1ull << (fd & 63), std::memory_order_release);
-  else if (fd >= 1024)
-    g_tracked_fd_hi.fetch_add(1, std::memory_order_release);
+    g_ever_tracked_fd[fd >> 6].fetch_or(1ull << (fd & 63), std::memory_order_seq_cst);
+}
+
+uint64_t mono_now_ns() {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+}
+
+uint64_t abs_to_ns(uint64_t ticks) {
+  return static_cast<uint64_t>((static_cast<__uint128_t>(ticks) * commpage::kTimebaseNumer) /
+                               commpage::kTimebaseDenom);
+}
+
+uint64_t saturating_add(uint64_t a, uint64_t b) {
+  return b > UINT64_MAX - a ? UINT64_MAX : a + b;
 }
 
 inline void sync_waiting_count() {
@@ -589,7 +602,7 @@ void* timer_main(void*) {
   uint64_t watchdog_at = 0;
   uint64_t network_at = 0;
   while (true) {
-    uint32_t seq = g_timer_seq.load();
+    uint32_t seq = g_timer_seq.load(std::memory_order_acquire);
     uint64_t next = UINT64_MAX;
     {
       KevHold h;
@@ -612,6 +625,11 @@ void* timer_main(void*) {
         if (k.deadline && k.deadline < next) next = k.deadline;
       }
       g_timer_next_deadline = next;
+      // Record the host CLOCK_MONOTONIC wake bound inside g_lock (capped by the 1s watchdog)
+      // so timer_set() catches suspend drift where CNTVCT_EL0 outruns CLOCK_MONOTONIC.
+      uint64_t wait_ns = next > now ? abs_to_ns(next - now) : 0;
+      if (wait_ns > 1000000000ull) wait_ns = 1000000000ull;
+      g_timer_wake_mono_ns = saturating_add(mono_now_ns(), wait_ns);
     }
     // The watchdog runs once a second (this loop also turns whenever a timer is set).
     {
@@ -629,7 +647,7 @@ void* timer_main(void*) {
     struct timespec ts, *tp = nullptr;
     if (next != UINT64_MAX) {
       uint64_t now = commpage::absolute_time();
-      uint64_t ns = next > now ? (next - now) * commpage::kTimebaseNumer / commpage::kTimebaseDenom : 0;
+      uint64_t ns = next > now ? abs_to_ns(next - now) : 0;
       ts = {static_cast<time_t>(ns / 1000000000), static_cast<long>(ns % 1000000000)};
       tp = &ts;
     }
@@ -735,9 +753,18 @@ void timer_set(Knote& k) {
     k.interval = (k.kev.flags & EV_ONESHOT) ? 0 : ticks;
   }
   k.fired = 0;
-  if (k.deadline && k.deadline < g_timer_next_deadline) {
-    g_timer_next_deadline = k.deadline;
-    kick_timers();
+  if (k.deadline) {
+    const uint64_t now_abs = commpage::absolute_time();
+    const uint64_t now_mono = mono_now_ns();
+    const uint64_t want_ns = k.deadline > now_abs ? abs_to_ns(k.deadline - now_abs) : 0;
+    const uint64_t want_mono = saturating_add(now_mono, want_ns);
+    if (!g_threads_started || k.deadline < g_timer_next_deadline ||
+        g_timer_next_deadline <= now_abs || want_mono < g_timer_wake_mono_ns ||
+        g_timer_wake_mono_ns <= now_mono) {
+      g_timer_next_deadline = k.deadline;
+      g_timer_wake_mono_ns = want_mono;
+      kick_timers();
+    }
   }
 }
 
@@ -840,8 +867,8 @@ int apply(int kq, const Kev& c) {
         break;
       case EVFILT_READ:
       case EVFILT_WRITE:
-        if (fcntl(static_cast<int>(c.ident), F_GETFD) < 0) { detach_knote(i); return d::EBADF_; }
         mark_tracked_fd(static_cast<int>(c.ident));
+        if (fcntl(static_cast<int>(c.ident), F_GETFD) < 0) { detach_knote(i); return d::EBADF_; }
         if (persistent_edge(c.flags)) {
           int err = watch_edge(i);
           if (err) detach_knote(i);
@@ -850,8 +877,8 @@ int apply(int kq, const Kev& c) {
         epoll_arm(i);
         break;
       case EVFILT_SOCK:
-        if (fcntl(static_cast<int>(c.ident), F_GETFD) < 0) { detach_knote(i); return d::EBADF_; }
         mark_tracked_fd(static_cast<int>(c.ident));
+        if (fcntl(static_cast<int>(c.ident), F_GETFD) < 0) { detach_knote(i); return d::EBADF_; }
         if (is_sock_connecting(static_cast<int>(c.ident))) epoll_arm(i);
         break;
       case EVFILT_USER:
@@ -1611,7 +1638,7 @@ void reset_after_fork() {
   g_nwaiting_atomic.store(0, std::memory_order_relaxed);
   g_ntimer_knotes = 0;
   g_timer_next_deadline = UINT64_MAX;
-  g_tracked_fd_hi.store(0, std::memory_order_relaxed);
+  g_timer_wake_mono_ns = UINT64_MAX;
   for (auto& w : g_ever_tracked_fd) w.store(0, std::memory_order_relaxed);
   // Only what the parent used is written: the tables are megabytes, and a page that is
   // written becomes this process's own (every guest process is a fork of its parent).
