@@ -1341,7 +1341,7 @@ uint32_t ready_port(uint32_t name, bool* bad) {
 }
 
 uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, int64_t timeout_ms,
-                 uint32_t* out_size) {
+                 uint32_t* out_size, uint32_t* out_member = nullptr, bool* out_more = nullptr) {
   struct timespec deadline{};
   if (timeout_ms > 0) {
     clock_gettime(CLOCK_MONOTONIC, &deadline);
@@ -1358,13 +1358,20 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
       IpcHold h;
       bool bad;
       uint32_t id = ready_port(name, &bad);
-      if (bad) return MACH_RCV_INVALID_NAME;
+      if (bad) {
+        if (out_more) *out_more = false;
+        return MACH_RCV_INVALID_NAME;
+      }
       Entry* e = entry(name);
       Port& waitp = g->ports[e->port];
       if (id) {
         Port& p = g->ports[id];
         Msg* m = p.head;
         uint32_t need = msg_size(m) + trailer_size(options);
+        if (out_member) {
+          uint32_t idx = rev(g_task)[id];
+          *out_member = idx ? name_of(idx) : name;
+        }
         if (need > cap) {
           if (options & 0x4 /*MACH_RCV_LARGE*/) {
             // The message stays queued. The header gets the size to come back with
@@ -1377,21 +1384,41 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
               memcpy(buf + 12, &on, 4);
             }
             *out_size = need;
+            if (out_more) *out_more = true;
             return MACH_RCV_TOO_LARGE;
           }
           p.head = m->next;
           if (!p.head) p.tail = nullptr;
           --p.count;
+          if (out_more) {
+            bool more = p.head != nullptr;
+            if (!more && e->pset) {
+              const Port& s = g->ports[e->port];
+              for (uint32_t i = 0; i < s.nmembers; ++i)
+                if (g->ports[s.members[i]].head) { more = true; break; }
+            }
+            *out_more = more;
+          }
           destroy_msg(m);
           return MACH_RCV_TOO_LARGE;
         }
         p.head = m->next;
         if (!p.head) p.tail = nullptr;
         --p.count;
+        if (out_more) {
+          bool more = p.head != nullptr;
+          if (!more && e->pset) {
+            const Port& s = g->ports[e->port];
+            for (uint32_t i = 0; i < s.nmembers; ++i)
+              if (g->ports[s.members[i]].head) { more = true; break; }
+          }
+          *out_more = more;
+        }
         meta = prepare_copyout_msg(m, id);
         *out_size = meta.size;
         got = m;
       } else {
+        if (out_more) *out_more = false;
         if (!waitp.alive && !e->pset) return MACH_RCV_PORT_DIED;
         if (timeout_ms == 0) return MACH_RCV_TIMED_OUT;
         waitp_ptr = &waitp;
@@ -1414,6 +1441,7 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
       left = (deadline.tv_sec - now.tv_sec) * 1000000000ll + (deadline.tv_nsec - now.tv_nsec);
       if (left <= 0) {
         waitp_ptr->waiters.fetch_sub(1, std::memory_order_relaxed);
+        if (out_more) *out_more = false;
         return MACH_RCV_TIMED_OUT;
       }
     }
@@ -1431,6 +1459,7 @@ void futex_private_wait(std::atomic<uint32_t>* w, uint32_t v, const struct times
 void futex_private_wake(std::atomic<uint32_t>* w) { futex_call(w, FUTEX_WAKE_PRIVATE, 1); }
 
 bool g_timer_started = false;
+uint64_t g_timer_next_deadline = UINT64_MAX;
 std::atomic<uint32_t> g_timer_seq{0};
 // Whether port `id` is still a timer of this task; fires it, or lowers `next` to its
 // deadline, if it is armed.
@@ -1452,6 +1481,7 @@ bool timer_look(uint32_t id, uint64_t now, uint64_t* next) {
 }
 std::atomic<bool> g_watch_started{false};
 ReadyHook g_hook = nullptr;
+ReadyBatchHook g_batch_hook = nullptr;
 
 void* timer_main(void*) {
   while (true) {
@@ -1468,6 +1498,7 @@ void* timer_main(void*) {
           if (timer_look(g_timers[k], now, &next)) g_timers[kept++] = g_timers[k];
         g_ntimers = kept;
       }
+      g_timer_next_deadline = next;
     }
     struct timespec ts, *tp = nullptr;
     if (next != UINT64_MAX) {
@@ -1529,10 +1560,15 @@ void* watch_main(void*) {
       }
     }
     if (collect) fileport::collect();
-    for (uint64_t c : overflow)
-      if (g_hook) g_hook(c);
-    for (int i = 0; i < nbatch; ++i)
-      if (g_hook) g_hook(batch[i]);
+    if (g_batch_hook) {
+      if (!overflow.empty()) g_batch_hook(overflow.data(), static_cast<int>(overflow.size()));
+      if (nbatch > 0) g_batch_hook(batch, nbatch);
+    } else {
+      for (uint64_t c : overflow)
+        if (g_hook) g_hook(c);
+      for (int i = 0; i < nbatch; ++i)
+        if (g_hook) g_hook(batch[i]);
+    }
     if (sleep_now) {
       shm::wait(&t.events, seq, -1);
       t.waiters.fetch_sub(1, std::memory_order_relaxed);
@@ -1650,6 +1686,7 @@ void become_task(int t) {
   g_wakes = nullptr;
   g_gone_handles = nullptr;
   g_timer_started = false;
+  g_timer_next_deadline = UINT64_MAX;
   g_watch_started = false;
   g_ntimers = 0;
   g_timers_all = false;
@@ -2649,9 +2686,13 @@ bool peek(uint32_t name, uint32_t* size, uint32_t* member_name) {
   return true;
 }
 
-uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t size, uint32_t* out_size) {
-  return receive(name, options, reinterpret_cast<uint8_t*>(buf), size, 0, out_size);
+uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t size, uint32_t* out_size,
+                      uint32_t* out_member, bool* out_more) {
+  return receive(name, options, reinterpret_cast<uint8_t*>(buf), size, 0, out_size, out_member,
+                 out_more);
 }
+
+void set_ready_batch_hook(ReadyBatchHook hook) { g_batch_hook = hook; }
 
 void set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie) {
   bool ready = false;
@@ -2695,14 +2736,19 @@ int mk_timer_destroy(uint32_t name) {
 }
 
 int mk_timer_arm(uint32_t name, uint64_t deadline) {
+  bool need_kick = false;
   {
     IpcHold h;
     Entry* e = entry(name);
     if (!e || g->ports[e->port].kind != Kind::kTimer) return 4;
     g->ports[e->port].deadline = deadline;
     g->ports[e->port].armed = true;
+    if (!g_timer_started || deadline < g_timer_next_deadline) {
+      g_timer_next_deadline = deadline;
+      need_kick = true;
+    }
   }
-  kick_timer();
+  if (need_kick) kick_timer();
   return 0;
 }
 
