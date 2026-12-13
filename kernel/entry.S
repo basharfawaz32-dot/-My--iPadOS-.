@@ -18,11 +18,14 @@
 #define TH_MAGIC    0
 #define TH_X18      8
 #define TH_TPIDR    48
-#define TH_TMP15    64
-#define TH_TMP16    72
-#define TH_FAST_Q   80
-#define TH_FAST_UC  592
-#define TH_FAST_MC  (TH_FAST_UC + 176)
+#define TH_TMP15        64
+#define TH_TMP16        72
+#define TH_PENDING_SIGS 80
+#define TH_SIGMASK      84
+#define TH_SUSPEND      88
+#define TH_FAST_Q       96
+#define TH_FAST_UC      608
+#define TH_FAST_MC      (TH_FAST_UC + 176)
 #define MC_REGS     8
 #define MC_SP       256
 #define MC_PC       264
@@ -79,7 +82,8 @@ idroid_enter_guest_regs:
     .type idroid_fast_svc_entry, %function
 idroid_fast_svc_entry:
     // Zero-context-save fast path for mach_absolute_time (-3) and mach_continuous_time (-4).
-    // Preserves NZCV, TPIDR_EL0, SP, Q0..Q31, and all GPRs except x0 (result).
+    // Preserves NZCV, TPIDR_EL0, SP, Q0..Q31, and all GPRs except x0 (result) and x17
+    // (trampoline scratch).
     ldr  w16, [x17, #TH_TMP16]
     add  w15, w16, #3
     cbz  w15, .Lfast_time
@@ -88,6 +92,23 @@ idroid_fast_svc_entry:
     b    .Lfast_svc_slow
 
 .Lfast_time:
+    // Bail to the slow path (preserving guest x0 and NZCV) if thread suspend, child
+    // auto-reap, or any unmasked guest signal is pending, so tight clock loops cannot
+    // defer signal delivery or suspend.
+    ldr  w15, [x17, #TH_SUSPEND]
+    cbnz w15, .Lfast_svc_slow
+    adrp x15, g_need_reap_children
+    ldrb w15, [x15, :lo12:g_need_reap_children]
+    cbnz w15, .Lfast_svc_slow
+    ldr  w15, [x17, #TH_PENDING_SIGS]
+    adrp x16, g_pending_guest_sigs
+    ldr  w16, [x16, :lo12:g_pending_guest_sigs]
+    orr  w15, w15, w16
+    cbz  w15, .Lfast_time_no_sig
+    ldr  w16, [x17, #TH_SIGMASK]
+    bic  w15, w15, w16
+    cbnz w15, .Lfast_svc_slow
+.Lfast_time_no_sig:
     adrp x15, g_fast_time_mode
     ldr  w15, [x15, :lo12:g_fast_time_mode]
     cbz  w15, .Lfast_svc_slow
