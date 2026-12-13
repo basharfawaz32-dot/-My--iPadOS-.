@@ -63,9 +63,25 @@ func openImageSource(path string, source io.ReaderAt, size int64) (*image, error
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", path, err)
 		}
-		img.source, img.size = r, r.Size()
+		img.source, img.size = archiveReader{r, path}, r.Size()
 	}
 	return img, nil
+}
+
+// archiveReader names the archive in the errors of its reads: a segment that fails its
+// check is found only when it is read, long after the archive opened, and the app takes
+// the archive's path from the error to replace a damaged download.
+type archiveReader struct {
+	io.ReaderAt
+	path string
+}
+
+func (r archiveReader) ReadAt(p []byte, off int64) (int, error) {
+	n, err := r.ReaderAt.ReadAt(p, off)
+	if err != nil && err != io.EOF {
+		err = fmt.Errorf("%s: %w", r.path, err)
+	}
+	return n, err
 }
 
 func (img *image) reader() (*apfs.Reader, error) {
