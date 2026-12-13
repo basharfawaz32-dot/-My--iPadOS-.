@@ -1,0 +1,63 @@
+{
+  "title": "iDroid",
+  "groups": [
+    {
+      "title": "Graphics",
+      "settings": [
+        {
+          "key": "FrameHints",
+          "title": "Report Frames to Android",
+          "type": "switch",
+          "default": "on",
+          "applies": "ios",
+          "platforms": ["android"],
+          "text": "Tells Android how long each picture took, so that it chooses the processor's speed by it. Off saves a little power; animations may become less even.",
+          "options": {"off": {"gpu-host": ["--no-frame-hint"]}}
+        }
+      ]
+    },
+    {
+      "title": "System",
+      "settings": [
+        {
+          "key": "DetailedLogs",
+          "title": "Detailed Logs",
+          "type": "list",
+          "default": "off",
+          "applies": "ios",
+          "choices": [
+            {"value": "off", "title": "Off"},
+            {"value": "frames", "title": "Frames"},
+            {"value": "missing", "title": "Missing Calls"},
+            {"value": "both", "title": "Both"}
+          ],
+          "text": "What iDroid's log says besides errors: how fast the screen is drawn, and the system calls that iDroid does not know yet. For a bug report.",
+          "options": {
+            "frames": {"ikernel": ["--log", "frames"]},
+            "missing": {"ikernel": ["--log", "missing"]},
+            "both": {"ikernel": ["--log", "frames,missing"]}
+          }
+        },
+        {
+          "key": "Restart",
+          "title": "Restart iOS",
+          "type": "action",
+          "platforms": ["android", "linux"],
+          "choices": [{"value": "restart", "title": "Restart Now"}],
+          "text": "Most settings on this page take effect then. Open apps are ended."
+        }
+      ]
+    },
+    {
+      "title": "About",
+      "settings": [
+        {"title": "iDroid", "type": "info", "info": "ikernel"},
+        {"title": "Firmware Preparation", "type": "info", "info": "fwprep"},
+        {"title": "Graphics", "type": "info", "info": "gpu"},
+        {"title": "Linux", "type": "info", "info": "linux"},
+        {"title": "Memory", "type": "info", "info": "memory"},
+        {"title": "Temperature", "type": "info", "info": "temperature"}
+      ]
+    }
+  ]
+}
