@@ -1249,7 +1249,7 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* 
     uint64_t tail_rows = 0;
     const bool valid_layout =
         w && h && w <= 8192 && h <= 8192 && (rgba16f || lay.bytes_per_element == 4) &&
-        lay.plane_count == 0 && lay.element_width == 1 && lay.element_height == 1 &&
+        lay.plane_count == 0 && lay.offset == 0 && lay.element_width == 1 && lay.element_height == 1 &&
         lay.bytes_per_row >= row_bytes &&
         !__builtin_mul_overflow(uint64_t{h - 1}, lay.bytes_per_row, &tail_rows) &&
         tail_rows <= lay.alloc_size && row_bytes <= lay.alloc_size - tail_rows;
@@ -2271,6 +2271,7 @@ bool surface_props(const std::string& ser, iosurface::Props* p) {
   p->width = num_of(d, "IOSurfaceWidth");
   p->height = num_of(d, "IOSurfaceHeight");
   p->bytes_per_row = num_of(d, "IOSurfaceBytesPerRow");
+  p->offset = num_of(d, "IOSurfaceOffset");
   p->alloc_size = num_of(d, "IOSurfaceAllocSize");
   p->pixel_format = static_cast<uint32_t>(num_of(d, "IOSurfacePixelFormat"));
   p->cache_mode = static_cast<uint32_t>(num_of(d, "IOSurfaceCacheMode"));
@@ -2283,6 +2284,10 @@ bool surface_props(const std::string& ser, iosurface::Props* p) {
       iosurface::Plane& o = p->planes[p->plane_count++];
       o.width = num_of(pl, "IOSurfacePlaneWidth");
       o.height = num_of(pl, "IOSurfacePlaneHeight");
+      if (const Value* bv = pl.get("IOSurfacePlaneBase"); bv && bv->t == Value::kNumber) {
+        o.base = bv->integer();
+        o.has_base = true;
+      }
       o.offset = num_of(pl, "IOSurfacePlaneOffset");
       o.bytes_per_row = num_of(pl, "IOSurfacePlaneBytesPerRow");
       o.size = num_of(pl, "IOSurfacePlaneSize");
