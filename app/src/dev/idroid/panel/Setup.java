@@ -51,7 +51,7 @@ final class Setup {
     /** The processor's features ikernel needs (README): LSE atomics. */
     private static final String[] CPU_REQUIRED = {"atomics"};
     /** Those it can do without: rewritten in the shared cache, the rest done in software. */
-    private static final String[] CPU_EMULATED = {"lrcpc", "jscvt", "paca", "pacg"};
+    private static final String[] CPU_EMULATED = {"lrcpc", "jscvt", "paca", "pacg", "sha3"};
 
     private Setup() { }
 
@@ -105,7 +105,7 @@ final class Setup {
         final String missingRequired;
         /** The features done without, or null. */
         final String emulated;
-        /** Pointer authentication: its keys need Linux 5.13. null where it cannot be read. */
+        /** Whether key control is needed. Null if the CPU features could not be read. */
         final Boolean pauth;
 
         CpuCheck(String missingRequired, String emulated, Boolean pauth) {
@@ -146,10 +146,9 @@ final class Setup {
     }
 
     /**
-     * The Linux release ikernel needs: 5.13 where the processor has pointer authentication
-     * (PR_PAC_SET_ENABLED_KEYS turns its keys off; backported to Android 5.10 GKI), 4.19
-     * otherwise (MAP_FIXED_NOREPLACE is 4.17; pidfd_getfd 5.6 is skipped below Android 12 and
-     * falls back to /proc). Unknown counts as 5.13: that is the version the fallback below needs.
+     * Without PAuth, 4.19 has MAP_FIXED_NOREPLACE and ikernel can run without pidfds.
+     * Otherwise the kernel needs PAC key control. When CPU features are unknown, use
+     * the upstream version as the fallback if the probe fails.
      */
     static String kernelMinVersion(Boolean pauth) {
         return Boolean.FALSE.equals(pauth) ? "4.19" : "5.13";

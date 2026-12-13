@@ -16,9 +16,10 @@ app and links are structured, and where everything lives in the repository.
   single shared memory arena.
 - **One-time shared cache preparation (`fwprep cache`).** Ahead of boots, the dyld shared
   cache is rebased at slide 0 with thread-pointer reads rewritten. `arm64e` code runs with
-  pointer-authentication keys switched off (requires Linux 5.13+ or Android 5.10 GKI with the
-  PAC backport on CPUs with PAuth; Linux 4.19+ suffices on CPUs without PAuth), so signed pointers behave as plain pointers. Where a
-  processor lacks Armv8.3 features (RCpc, JSCVT, PAuth), authenticated branches and loads
+  pointer-authentication keys switched off, so signed pointers behave as plain pointers.
+  CPUs with PAuth need Linux 5.13+ or a kernel with PAC key control backported, such as
+  Android 5.10 GKI. The minimum without PAuth is Linux 4.19. Where a processor lacks
+  Armv8.3 features (RCpc, JSCVT, PAuth), authenticated branches and loads
   are rewritten to plain forms (and `LDAPR` to `LDAR` when RCpc is absent); remaining
   unsupported instructions trap and are handled in software by `ikernel` (`isa_compat.cpp`,
   experimental).

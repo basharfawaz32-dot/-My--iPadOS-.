@@ -24,6 +24,7 @@
 
 #include "../../kernel/battery.h"
 #include "../../kernel/hostlink.h"
+#include "../../kernel/pidfd.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/signals.h"
 #include "../../kernel/torch.h"
@@ -99,6 +100,7 @@ static pid_t fork_with_torch() {
   pid_t pid = fork();
   hostlink::torch_after_fork(pid == 0);
   torch::after_fork(pid == 0);
+  if (pid < 0) fatal("torchtest: fork failed");
   return pid;
 }
 
@@ -186,10 +188,12 @@ static void test_status_capability_across_disconnect() {
 // Covers the race where owner A exits as process B submits an ON request and poll()
 // returns both the old pidfd event and the command wake in the same iteration.
 static void test_simultaneous_owner_exit_and_new_on() {
-  if (!hostlink::torch_pidfd_supported()) {
+  int probe = pidfd::open(getpid());
+  if (probe < 0) {
     printf("torchtest: skipping pidfd race test (pidfd_open unavailable)\n");
     return;
   }
+  close(probe);
   int go_b[2] = {-1, -1};
   int hold_a[2] = {-1, -1};
   int hold_b[2] = {-1, -1};

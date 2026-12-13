@@ -14,17 +14,9 @@
 #include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
-#ifdef __ANDROID__
-#include <android/api-level.h>
-#endif
-
-#ifndef __NR_pidfd_open
-#define __NR_pidfd_open 434
-#endif
 
 #include <atomic>
 #include <cerrno>
@@ -41,6 +33,7 @@
 
 #include "battery.h"
 #include "log.h"
+#include "pidfd.h"
 #include "shm.h"
 #include "torch.h"
 
@@ -1008,25 +1001,6 @@ void TorchSession::clear_owner_watch() {
   watched_pid = 0;
 }
 
-static bool can_use_pidfd_open() {
-#ifdef __ANDROID__
-  // Android's app seccomp filter added pidfd_open (434) in API 30 (Android 11);
-  // calling it on older Android triggers SIGSYS instead of returning ENOSYS.
-  static const int api = android_get_device_api_level();
-  return api < 0 || api >= 30;
-#else
-  return true;
-#endif
-}
-
-bool torch_pidfd_supported() {
-  if (!can_use_pidfd_open()) return false;
-  int pfd = static_cast<int>(syscall(__NR_pidfd_open, getpid(), 0u));
-  if (pfd < 0) return false;
-  close(pfd);
-  return true;
-}
-
 // Tracks the owning guest process via pidfd so SIGKILL turns the LED off even before the
 // parent reaps the child. Returns false if the owner has already died and been released.
 bool TorchSession::sync_owner_watch(uint32_t op, int32_t owner_pid) {
@@ -1036,35 +1010,22 @@ bool TorchSession::sync_owner_watch(uint32_t op, int32_t owner_pid) {
   }
   if (owner_pid == watched_pid && owner_pidfd >= 0) return true;
   clear_owner_watch();
-  if (!allow_pidfd || !can_use_pidfd_open()) {
-    if (kill(static_cast<pid_t>(owner_pid), 0) != 0 && errno == ESRCH) {
-      torch::release_process(owner_pid);
-      return false;
-    }
-    return true;
-  }
-  int pfd = -1;
-  int pfd_err = 0;
-  {
+  if (allow_pidfd) {
     std::lock_guard<std::mutex> hold(g_torch_fds_lock);
-    pfd = static_cast<int>(syscall(__NR_pidfd_open, static_cast<pid_t>(owner_pid), 0u));
+    int pfd = pidfd::open(owner_pid);
     if (pfd >= 0) {
       owner_pidfd = pfd;
       if (ls >= 0 && ls == g_torch_listener) g_torch_owner_pidfd = pfd;
       watched_pid = owner_pid;
-    } else {
-      pfd_err = errno;
+      return true;
     }
+    if (errno == ENOSYS) allow_pidfd = false;
   }
-  if (pfd < 0 && pfd_err == ESRCH) {
+  // Without pidfds, the regular reaper releases the owner. Also catch an
+  // already reaped owner when resyncing the link.
+  if (kill(owner_pid, 0) < 0 && errno == ESRCH) {
     torch::release_process(owner_pid);
     return false;
-  }
-  if (pfd < 0 && pfd_err == ENOSYS) {
-    if (kill(static_cast<pid_t>(owner_pid), 0) != 0 && errno == ESRCH) {
-      torch::release_process(owner_pid);
-      return false;
-    }
   }
   return true;
 }

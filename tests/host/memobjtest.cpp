@@ -465,7 +465,8 @@ int main() {
     std::atomic<bool> stop_peer{false};
     CowPeerArgs peer_args{&peer_ready, &stop_peer};
     pthread_t peer;
-    pthread_create(&peer, nullptr, cow_peer_thread, &peer_args);
+    if (pthread_create(&peer, nullptr, cow_peer_thread, &peer_args) != 0)
+      fatal("cannot start CoW peer");
     while (!peer_ready.load(std::memory_order_acquire)) usleep(100);
 
     int kr = memobj::vm_copy(src_va, cow_len, dst_va);
