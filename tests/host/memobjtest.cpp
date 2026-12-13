@@ -646,6 +646,45 @@ int main() {
     p_rem[192] = 0x9B;
     check(p_peer[192] == 0x9B, "sub-range: remote map write visible in peer");
 
+    // Bounds enforcement on sub-range views: oversized mappings, out-of-range offsets,
+    // overflow offsets, and oversized child views must be rejected so neighboring pages
+    // (such as page 3 beyond the 1-page view at page 2) cannot be mapped or modified.
+    const uint64_t oob_va = 0x4003b0000ull;
+    uint64_t bad_va = oob_va;
+    check(memobj::map_entry(sub_eid, &bad_va, 2 * vm::kPage, 0, 0, 0, false, PROT_READ | PROT_WRITE) != 0,
+          "sub-range: reject oversized local map past view end");
+    bad_va = oob_va;
+    check(memobj::map_entry(sub_eid, &bad_va, vm::kPage, 0, 0, vm::kPage, false, PROT_READ | PROT_WRITE) != 0,
+          "sub-range: reject local map at offset >= view size");
+    bad_va = oob_va;
+    check(memobj::map_entry(sub_eid, &bad_va, 0, 0, 0, vm::kPage, false, PROT_READ | PROT_WRITE) != 0,
+          "sub-range: reject size=0 local map at offset >= view size");
+    bad_va = oob_va;
+    check(memobj::map_entry(sub_eid, &bad_va, vm::kPage, 0, 0, UINT64_MAX - vm::kPage + 1, false,
+                            PROT_READ | PROT_WRITE) != 0,
+          "sub-range: reject local map with overflowing offset");
+    uint64_t bad_rem = 0;
+    check(memobj::map_entry_remote(1, sub_eid, &bad_rem, 2 * vm::kPage, 0, 0, 0, false, PROT_READ | PROT_WRITE) != 0,
+          "sub-range: reject oversized remote map past view end");
+    check(memobj::map_entry_remote(1, sub_eid, &bad_rem, vm::kPage, 0, 0, vm::kPage, false, PROT_READ | PROT_WRITE) !=
+              0,
+          "sub-range: reject remote map at offset >= view size");
+    uint64_t bad_child_sz = 2 * vm::kPage;
+    uint32_t bad_child_port = 0;
+    check(memobj::make_entry(&bad_child_sz, 0, PROT_READ | PROT_WRITE, sub_port, &bad_child_port) != 0 &&
+              bad_child_port == 0,
+          "sub-range: reject child view larger than parent view");
+    bad_child_sz = vm::kPage;
+    check(memobj::make_entry(&bad_child_sz, vm::kPage, PROT_READ | PROT_WRITE, sub_port, &bad_child_port) != 0 &&
+              bad_child_port == 0,
+          "sub-range: reject child view at offset >= parent view size");
+    bad_child_sz = vm::kPage;
+    check(memobj::make_entry(&bad_child_sz, UINT64_MAX - vm::kPage + 1, PROT_READ | PROT_WRITE, sub_port,
+                             &bad_child_port) != 0 &&
+              bad_child_port == 0,
+          "sub-range: reject child view with overflowing offset");
+    check(p_peer3[32] == 0x7E, "sub-range: neighboring page 3 unchanged after rejected view ops");
+
     unmap_backing(rem_va, vm::kPage);
     vm::release(child_va, vm::kPage);
     vm::release(ring2_va, vm::kPage);

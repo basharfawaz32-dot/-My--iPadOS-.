@@ -893,10 +893,13 @@ int new_view(int backing_id, uint64_t base_off, uint64_t len, int imm_filter) {
   shm::Hold h(g->lock);
   if (backing_id <= 0 || backing_id >= kEntries || !g->entries[backing_id].used) return -1;
   const Entry& src = g->entries[backing_id];
+  if (len == 0 || base_off > src.size || len > src.size - base_off) return -1;
+  if (src.base > UINT64_MAX - base_off) return -1;
   int root_id = src.backing > 0 ? src.backing : backing_id;
   uint64_t root_off = src.base + base_off;
   if (root_id <= 0 || root_id >= kEntries || !g->entries[root_id].used) return -1;
   const Entry& root = g->entries[root_id];
+  if (root_off > root.size || len > root.size - root_off) return -1;
   if (imm_filter == 0 && root.immutable) return -1;
   if (imm_filter == 1 && !root.immutable) return -1;
   if (root_off == 0 && len == root.size) {
@@ -1477,13 +1480,19 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
     }
   }
   if (!e.used) return 4;
+  if (size > UINT64_MAX - (vm::kPage - 1)) return 4;
   if (!size) size = e.size > offset ? e.size - offset : 0;
   uint64_t len = vm::round_up(size);
   if (!len) return 4;
+  if (e.backing > 0) {
+    if (offset > e.size || len > e.size - offset || e.base > UINT64_MAX - offset) return 4;
+  } else if (offset > UINT64_MAX - len) {
+    return 4;
+  }
 
   const uint64_t file_off = e.base + offset;
   const bool use_private = copy || e.immutable;
-  const bool need_grow = file_off + len > backing_size;
+  const bool need_grow = e.backing == 0 && file_off + len > backing_size;
   int fd = fd_for(file_id, /*rdonly=*/use_private && !need_grow);
   if (fd < 0) return 4;
   // The mapping may reach past the object's end (rounded sizes, offsets into it): grow
@@ -1653,14 +1662,19 @@ int map_entry_remote(int target_task, uint64_t index, uint64_t* addr_io, uint64_
     backing_size = g->entries[file_id].size;
     imm = g->entries[file_id].immutable;
   }
+  if (size > UINT64_MAX - (vm::kPage - 1)) {
+    port_gone(static_cast<uint64_t>(file_id));
+    return 4;
+  }
   if (!size) size = e.size > offset ? e.size - offset : 0;
   uint64_t len = vm::round_up(size);
-  if (!len) {
+  if (!len || (e.backing > 0 ? (offset > e.size || len > e.size - offset || e.base > UINT64_MAX - offset)
+                             : (offset > UINT64_MAX - len))) {
     port_gone(static_cast<uint64_t>(file_id));
     return 4;
   }
   const uint64_t file_off = e.base + offset;
-  if (file_off + len > backing_size) {
+  if (e.backing == 0 && file_off + len > backing_size) {
     int fd = fd_for(file_id, false);
     if (fd >= 0) {
       struct stat st;
