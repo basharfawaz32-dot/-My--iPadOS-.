@@ -143,6 +143,7 @@ build_host() {
     cp "$DIST/bin/reims-vgpu-compile" "$H/bin/"
     "$CXX_aarch64_linux_android" -std=c++17 -O2 -g -Wall -Wextra -Werror -Wno-unused-parameter \
         -I "$DIST/include" -I "$RVG/crates/reims-vgpu-graphics/include" -I "$RVG/guest/kext/src" \
+        -DIDROID_VERSION="\"$(git -C "$REPO" describe --tags --match 'v[0-9]*' --always --dirty 2>/dev/null || echo unknown)\"" \
         -I "$REPO/kernel" "$REPO/gpu/host/gpu-host.cpp" -o "$H/bin/gpu-host" \
         -L "$DIST/lib" -lreims_vgpu -lmediandk -lnativewindow -landroid -static-libstdc++ \
         -Wl,-rpath,'$ORIGIN/../lib:$ORIGIN'
