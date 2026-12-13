@@ -17,6 +17,8 @@ import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
 
 /**
  * The downloaded firmware made into the root iOS boots: libfwprep.so (tools/fwprep, a
@@ -109,6 +111,11 @@ final class FirmwareInstall {
         status.error = null;
         status.phase = Phase.RUNNING;
         File home = Kernel.home(context), root = new File(home, "root"), staging = staging(context);
+        if (Files.exists(root.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            status.error = context.getString(R.string.install_existing_data);
+            status.phase = Phase.FAILED;
+            return false;
+        }
         String libs = context.getApplicationInfo().nativeLibraryDir;
         String lastError = null;
         File socketPath = local == null ? null : new File(home, "ipsw-" + UUID.randomUUID().toString().substring(0, 12) + ".sock");
@@ -158,8 +165,7 @@ final class FirmwareInstall {
                 return false;
             }
             if (exit != 0 || !finished) throw new IOException(lastError != null ? lastError : "fwprep exited with " + exit);
-            if (root.exists() && !deleteTree(root)) throw new IOException("cannot remove the old " + root);
-            if (!staging.renameTo(root)) throw new IOException("cannot rename " + staging);
+            Files.move(staging.toPath(), root.toPath());
             status.done = total();
             status.phase = Phase.DONE;
             Log.i(TAG, "firmware installed");

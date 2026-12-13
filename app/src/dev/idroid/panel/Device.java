@@ -174,6 +174,38 @@ enum Device {
         return b;
     }
 
+    /** A complete download can be prepared by setup when this device is selected. */
+    boolean firmwareReady(Context c) {
+        return installed(c) || FirmwareDownload.downloaded(c, this);
+    }
+
+    private static boolean switching;  // Android main thread
+
+    static boolean switching() {
+        return switching;
+    }
+
+    /** Serialize device changes with firmware operations on the Android main thread. */
+    static boolean switchAsync(android.app.Activity activity, Device target, Runnable finished) {
+        if (switching || DownloadService.running()) return false;
+        switching = true;
+        Context app = activity.getApplicationContext();
+        new Thread(() -> {
+            try {
+                Kernel.switchTo(app, target);
+            } finally {
+                activity.runOnUiThread(() -> {
+                    switching = false;
+                    if (current(app) != target)
+                        android.widget.Toast.makeText(app, R.string.settings_device_switch_failed,
+                                android.widget.Toast.LENGTH_LONG).show();
+                    finished.run();
+                });
+            }
+        }, "switch device").start();
+        return true;
+    }
+
     private static volatile Device current;
 
     private static File choice(Context c) {

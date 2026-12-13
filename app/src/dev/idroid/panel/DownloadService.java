@@ -95,7 +95,7 @@ public final class DownloadService extends Service {
             if (!running) stopSelf();
             return START_NOT_STICKY;
         }
-        if (running || !START.equals(action)) {
+        if (running || Device.switching() || !START.equals(action)) {
             if (!running) stopSelf();
             return START_NOT_STICKY;
         }

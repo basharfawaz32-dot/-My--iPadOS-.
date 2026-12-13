@@ -254,23 +254,19 @@ public final class SetupActivity extends Activity {
             return;
         }
         if (switching) return;
-        switching = true;
-        render();  // Start and the rows wait
-        final android.content.Context app = getApplicationContext();
-        new Thread(() -> {
-            Kernel.switchTo(app, d);
-            runOnUiThread(() -> {
-                switching = false;
-                if (isFinishing() || isDestroyed()) return;
-                if (!Setup.needed(app)) {  // set up already: the app opens as it
-                    startActivity(new Intent(app, MainActivity.class)
-                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
-                    finish();
-                } else {
-                    render();
-                }
-            });
-        }, "choose device").start();
+        android.content.Context app = getApplicationContext();
+        switching = Device.switchAsync(this, d, () -> {
+            switching = false;
+            if (isFinishing() || isDestroyed()) return;
+            if (!Setup.needed(app)) {  // set up already: the app opens as it
+                startActivity(new Intent(app, MainActivity.class)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
+                finish();
+            } else {
+                render();
+            }
+        });
+        if (switching) render();  // Start and the rows wait
     }
 
     private void device() {

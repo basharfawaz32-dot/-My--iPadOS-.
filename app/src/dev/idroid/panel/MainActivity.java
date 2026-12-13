@@ -15,6 +15,7 @@ import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.ImageButton;
+import android.widget.LinearLayout;
 import android.window.BackEvent;
 import android.window.OnBackAnimationCallback;
 import android.window.OnBackInvokedDispatcher;
@@ -39,7 +40,9 @@ public final class MainActivity extends Activity {
     private float sentVolume = -1;   // what the phone last told iOS
     private volatile long guestAt;   // when iOS's last came
     private PanelView panel;
-    private ImageButton settingsButton;
+    private LinearLayout panelControls;
+    private ImageButton switchButton;
+    private final Runnable refreshSwitchButton = this::refreshSwitchButton;
     private GuestQuickActions quickActions;
     private HomeReady homeReady;
     private boolean watch;
@@ -67,7 +70,7 @@ public final class MainActivity extends Activity {
         return all;
     }
 
-    private View withSettingsButton(View guest) {
+    private View withPanelControls(View guest) {
         FrameLayout root = new FrameLayout(this);
         // Keep guest gestures routed to the view that received the first finger.
         root.setMotionEventSplittingEnabled(false);
@@ -76,24 +79,57 @@ public final class MainActivity extends Activity {
         Ui ui = new Ui(this);
         int size = ui.dp(48);
         int margin = ui.dp(12);
-        settingsButton = new ImageButton(this);
-        settingsButton.setImageResource(R.drawable.ic_shortcut_settings);
-        settingsButton.setBackground(null);
-        settingsButton.setPadding(0, 0, 0, 0);
-        settingsButton.setContentDescription(getString(R.string.settings_title));
-        settingsButton.setTooltipText(getString(R.string.settings_title));
-        settingsButton.setOnClickListener(v -> openSettings());
-        settingsButton.setVisibility(isInPictureInPictureMode() ? View.GONE : View.VISIBLE);
-        FrameLayout.LayoutParams position = new FrameLayout.LayoutParams(size, size, Gravity.TOP | Gravity.END);
+        panelControls = new LinearLayout(this);
+        panelControls.setVisibility(isInPictureInPictureMode() ? View.GONE : View.VISIBLE);
+
+        switchButton = panelButton(R.drawable.nav_switch, R.string.settings_device_switch_button);
+        switchButton.setBackground(ui.sheet(size / 2));
+        switchButton.setVisibility(View.GONE);
+        switchButton.setOnClickListener(v -> SettingsActivity.showDeviceSwitcher(this));
+        LinearLayout.LayoutParams switchPosition = new LinearLayout.LayoutParams(size, size);
+        switchPosition.setMarginEnd(ui.dp(8));
+        panelControls.addView(switchButton, switchPosition);
+
+        ImageButton settings = panelButton(R.drawable.ic_shortcut_settings, R.string.settings_title);
+        settings.setBackground(null);
+        settings.setOnClickListener(v -> openSettings());
+        panelControls.addView(settings, new LinearLayout.LayoutParams(size, size));
+        FrameLayout.LayoutParams position = new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, size, Gravity.TOP | Gravity.END);
         position.topMargin = margin;
         position.setMarginEnd(margin);
-        root.addView(settingsButton, position);
-        if (Build.VERSION.SDK_INT >= 28) insetSettingsButton(root, position, margin);
+        root.addView(panelControls, position);
+        if (Build.VERSION.SDK_INT >= 28) insetPanelControls(root, position, margin);
         return root;
     }
 
+    private ImageButton panelButton(int icon, int title) {
+        ImageButton button = new ImageButton(this);
+        button.setImageResource(icon);
+        button.setScaleType(android.widget.ImageView.ScaleType.CENTER);
+        button.setPadding(0, 0, 0, 0);
+        button.setContentDescription(getString(title));
+        button.setTooltipText(getString(title));
+        return button;
+    }
+
+    private void refreshSwitchButton() {
+        if (switchButton == null) return;
+        switchButton.removeCallbacks(refreshSwitchButton);
+        Device current = Device.current(this);
+        boolean available = false;
+        for (Device device : Device.listed()) {
+            if (device != current && device.firmwareReady(this)) {
+                available = true;
+                break;
+            }
+        }
+        switchButton.setVisibility(available ? View.VISIBLE : View.GONE);
+        if (resumed && !available && DownloadService.batchRunning() && !isInPictureInPictureMode())
+            switchButton.postDelayed(refreshSwitchButton, 1500);
+    }
+
     @android.annotation.TargetApi(28)
-    private void insetSettingsButton(FrameLayout root, FrameLayout.LayoutParams position, int margin) {
+    private void insetPanelControls(FrameLayout root, FrameLayout.LayoutParams position, int margin) {
         root.setOnApplyWindowInsetsListener((view, insets) -> {
             DisplayCutout cutout = insets.getDisplayCutout();
             int top = margin;
@@ -106,7 +142,7 @@ public final class MainActivity extends Activity {
             if (position.topMargin != top || position.getMarginEnd() != end) {
                 position.topMargin = top;
                 position.setMarginEnd(end);
-                settingsButton.setLayoutParams(position);
+                panelControls.setLayoutParams(position);
             }
             return insets;
         });
@@ -158,7 +194,7 @@ public final class MainActivity extends Activity {
         else if (mac) guest = withMacControls(panel);
         else if (device == Device.PAD) guest = panel.withZoomButton();
         else if (hasPip(this)) panel.onLayout(this::updatePip);
-        setContentView(withSettingsButton(guest));
+        setContentView(withPanelControls(guest));
         if (Build.VERSION.SDK_INT >= 30) installImmersiveInsetsListener();
         applyImmersiveMode();
         if (Build.VERSION.SDK_INT >= 34) followBackGestures();
@@ -438,7 +474,7 @@ public final class MainActivity extends Activity {
     public void onPictureInPictureModeChanged(boolean small, android.content.res.Configuration config) {
         super.onPictureInPictureModeChanged(small, config);
         if (panel == null) return;
-        settingsButton.setVisibility(small ? View.GONE : View.VISIBLE);
+        panelControls.setVisibility(small ? View.GONE : View.VISIBLE);
         // The panel and audio stay connected until onStop. Release capture while minimized.
         if (small) {
             panel.cancelTouches();
@@ -449,6 +485,7 @@ public final class MainActivity extends Activity {
             if (panel.isPanelOn()) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             if (resumed) {
                 openCameraLink();
+                refreshSwitchButton();
                 applyImmersiveMode();
                 updatePip();
             }
@@ -459,6 +496,7 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         resumed = true;
+        refreshSwitchButton();
         if (panel != null && !isInPictureInPictureMode()) openCameraLink();
         updatePip();
         WindowBrightness.apply(this);
@@ -468,6 +506,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onPause() {
         resumed = false;
+        if (switchButton != null) switchButton.removeCallbacks(refreshSwitchButton);
         View decor = getWindow().peekDecorView();
         if (decor != null) decor.removeCallbacks(reapplyImmersive);
         pendingQuickActions = false;
@@ -480,6 +519,7 @@ public final class MainActivity extends Activity {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus) GuestClipboard.onPanelFocus(this);
         if (hasFocus) {
+            refreshSwitchButton();
             WindowBrightness.apply(this);
             if (pendingQuickActions) {
                 pendingQuickActions = false;

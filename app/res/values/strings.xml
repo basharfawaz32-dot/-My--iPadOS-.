@@ -170,6 +170,13 @@
     <string name="settings_device">Device</string>
     <string name="settings_device_current">running now</string>
     <string name="settings_device_switch">Switch to %1$s?</string>
+    <string name="settings_device_switch_button">Switch device</string>
+    <string name="settings_device_switch_installed">%1$s · %2$s %3$s</string>
+    <string name="settings_device_switch_downloaded">%1$s · %2$s %3$s · Ready for setup</string>
+    <string name="settings_device_switch_save">Save your work before switching. iDroid will stop %1$s and keep its saved apps and data.</string>
+    <string name="settings_device_switch_failed">Could not save the selected device.</string>
+    <string name="settings_device_switch_busy">A device switch is already in progress.</string>
+    <string name="install_existing_data">An existing device filesystem was preserved. Firmware setup cannot replace it.</string>
     <string name="settings_device_switch_detail">%1$s is powered off; what is on it stays. A device without firmware yet downloads its own first.</string>
     <string name="settings_pip">Picture-in-picture</string>
     <string name="settings_pip_on">Show the %1$s in a small window when you go Home on Android</string>

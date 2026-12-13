@@ -233,7 +233,7 @@ public final class SettingsActivity extends Activity {
         for (Device d : Device.listed()) {
             boolean now = d == current;
             String detail = d.system + " " + d.version + (now ? " · " + getString(R.string.settings_device_current) : "");
-            row(g, d.name, detail, v -> { if (!now) switchTo(d); });
+            row(g, d.name, detail, v -> { if (!now) confirmSwitch(this, d); });
         }
         if (current.ios()) {
             row(g, getString(R.string.ipa_pick), getString(R.string.ipa_pick_detail, current.system),
@@ -472,37 +472,51 @@ public final class SettingsActivity extends Activity {
         });
     }
 
-    /**
-     * Makes the app the other device: the one that runs is powered off, and the app opens
-     * again as the other, at the guide's firmware step if that one has none yet. Not while a
-     * firmware is downloaded or installed: that is the current device's.
-     */
-    private void switchTo(Device d) {
-        if (DownloadService.running()) {
-            android.widget.Toast.makeText(this, R.string.settings_device_busy, android.widget.Toast.LENGTH_LONG).show();
-            return;
+    static void showDeviceSwitcher(Activity activity) {
+        Device current = Device.current(activity);
+        java.util.List<Device> choices = new java.util.ArrayList<>();
+        java.util.List<String> labels = new java.util.ArrayList<>();
+        for (Device device : Device.listed()) {
+            if (device == current || !device.firmwareReady(activity)) continue;
+            choices.add(device);
+            labels.add(activity.getString(device.installed(activity)
+                    ? R.string.settings_device_switch_installed : R.string.settings_device_switch_downloaded,
+                    device.name, device.system, device.version));
         }
-        new android.app.AlertDialog.Builder(this)
-                .setTitle(getString(R.string.settings_device_switch, d.name))
-                .setMessage(getString(R.string.settings_device_switch_detail, Device.current(this).name))
+        if (choices.isEmpty()) return;
+        new AlertDialog.Builder(activity)
+                .setTitle(R.string.settings_device_switch_button)
+                .setItems(labels.toArray(new String[0]), (dialog, which) -> confirmSwitch(activity, choices.get(which)))
                 .setNegativeButton(android.R.string.cancel, null)
-                .setPositiveButton(android.R.string.ok, (dialog, which) -> {
-                    if (DownloadService.running()) {
-                        android.widget.Toast.makeText(this, R.string.settings_device_busy, android.widget.Toast.LENGTH_LONG).show();
-                        return;
-                    }
-                    final android.content.Context app = getApplicationContext();
-                    new Thread(() -> {
-                        Kernel.switchTo(app, d);
-                        runOnUiThread(() -> {
-                            startActivity(new android.content.Intent(app, MainActivity.class)
-                                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
-                                            | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK));
-                            finish();
-                        });
-                    }, "switch device").start();
+                .show();
+    }
+
+    private static void confirmSwitch(Activity activity, Device target) {
+        if (showSwitchBusy(activity)) return;
+        Device current = Device.current(activity);
+        boolean ready = target.firmwareReady(activity);
+        new AlertDialog.Builder(activity)
+                .setTitle(activity.getString(R.string.settings_device_switch, target.name))
+                .setMessage(activity.getString(ready ? R.string.settings_device_switch_save
+                        : R.string.settings_device_switch_detail, current.name))
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.settings_device_switch_button, (dialog, which) -> {
+                    if (Device.current(activity) != current || showSwitchBusy(activity)) return;
+                    Device.switchAsync(activity, target, () -> {
+                        Context app = activity.getApplicationContext();
+                        app.startActivity(new Intent(app, MainActivity.class)
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
+                        if (activity instanceof SettingsActivity) activity.finish();
+                    });
                 })
                 .show();
+    }
+
+    private static boolean showSwitchBusy(Activity activity) {
+        if (!DownloadService.running() && !Device.switching()) return false;
+        android.widget.Toast.makeText(activity, Device.switching() ? R.string.settings_device_switch_busy
+                : R.string.settings_device_busy, android.widget.Toast.LENGTH_LONG).show();
+        return true;
     }
 
     private void chooseDisplay(android.content.SharedPreferences prefs, PhoneDisplay current, boolean zoom) {
