@@ -19,6 +19,7 @@
 #include <cstring>
 
 #include "ipc.h"
+#include "isa_compat.h"
 #include "log.h"
 #include "path.h"
 #include "proc.h"
@@ -930,6 +931,7 @@ bool prepare_write(uint64_t addr, uint64_t len) {
 
 void on_unmap(uint64_t addr, uint64_t len) {
   if (!len) return;
+  isa_compat::forget(addr, len);
   uint64_t u0 = addr, u1 = addr + len;
   if (g && u0 < kRemoteHi && u1 > kRemoteLo) {
     int self_task = ipc::current_task();
@@ -1005,6 +1007,9 @@ void on_unmap(uint64_t addr, uint64_t len) {
 
 void on_protect(uint64_t addr, uint64_t len, int new_prot) {
   if (!len) return;
+  // write_code restores RX. Stop rewriting as soon as a mapping requests
+  // any other protection, even if there are no CoW mappings to update.
+  if (new_prot != (PROT_READ | PROT_EXEC)) isa_compat::forget(addr, len);
   if (!(new_prot & PROT_READ) && addr < kRemoteHi && addr + len > kRemoteLo)
     invalidate_completed_remote(addr, addr + len);
   if (g_local_count.load(std::memory_order_relaxed) == 0) return;
@@ -1052,6 +1057,7 @@ void on_protect(uint64_t addr, uint64_t len, int new_prot) {
 void reset_local() {
   // Called during exec (single-threaded after fork): clear the spinlocks directly in case
   // another parent thread held them at the moment of fork(), matching vm::reset().
+  isa_compat::forget_all();
   g_local_lock.clear(std::memory_order_relaxed);
   memset(g_local, 0, sizeof g_local);
   g_local_used = 0;
@@ -1065,6 +1071,7 @@ void reset_local() {
 }
 
 void reset_lock_after_fork() {
+  isa_compat::reset_after_fork();
   g_local_lock.clear(std::memory_order_relaxed);
   g_completed_lock.clear(std::memory_order_relaxed);
   memset(g_completed, 0, sizeof g_completed);
