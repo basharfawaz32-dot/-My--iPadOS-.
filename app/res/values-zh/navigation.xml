@@ -16,5 +16,6 @@
     <string name="nav_notifications">通知中心</string>
     <string name="nav_title">客体快捷操作</string>
     <string name="nav_detail">辅助触控、Wi-Fi、定位及客体控制</string>
-    <string name="nav_confirm_restart">重新启动当前 iOS 客体？</string>
+    <string name="nav_confirm_restart">重启 iOS？</string>
+    <string name="nav_restart_detail">iOS 会关闭后重新启动，未保存的内容可能丢失。</string>
 </resources>

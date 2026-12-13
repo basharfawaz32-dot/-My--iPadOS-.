@@ -16,5 +16,6 @@
     <string name="nav_notifications">Notification Center</string>
     <string name="nav_title">Guest quick actions</string>
     <string name="nav_detail">AssistiveTouch, Wi-Fi, location and guest controls</string>
-    <string name="nav_confirm_restart">Restart the current iOS guest?</string>
+    <string name="nav_confirm_restart">Restart iOS?</string>
+    <string name="nav_restart_detail">iOS will close and start again. Unsaved changes may be lost.</string>
 </resources>

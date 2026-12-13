@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package dev.idroid.panel;
 
-import android.app.AlertDialog;
+import android.app.Dialog;
 import android.content.Context;
 import android.net.ConnectivityManager;
 import android.net.NetworkCapabilities;
@@ -11,7 +11,7 @@ import android.widget.Toast;
 final class GuestQuickActions {
     static final String ACTION = "dev.idroid.panel.GUEST_QUICK_ACTIONS";
     private final MainActivity activity;
-    private AlertDialog confirmation;
+    private Dialog confirmation;
     private boolean restarting;
 
     GuestQuickActions(MainActivity activity) {
@@ -27,11 +27,7 @@ final class GuestQuickActions {
         if (restarting) return;
         if (id == R.id.quick_restart) {
             if (confirmation != null && confirmation.isShowing()) return;
-            confirmation = new AlertDialog.Builder(activity)
-                    .setMessage(R.string.nav_confirm_restart)
-                    .setNegativeButton(android.R.string.cancel, null)
-                    .setPositiveButton(R.string.nav_restart, (d, which) -> restart())
-                    .show();
+            confirmation = PanelControls.confirmRestart(activity, this::restart);
             return;
         }
         int command;

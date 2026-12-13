@@ -3,15 +3,19 @@
 package dev.idroid.panel;
 
 import android.app.Activity;
+import android.app.Dialog;
 import android.content.Context;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Rect;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.view.Gravity;
 import android.view.View;
+import android.view.Window;
+import android.view.WindowManager;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.widget.Button;
 import android.widget.ImageView;
@@ -45,6 +49,64 @@ final class PanelControls {
         Context c=v.getContext(); v.setPadding(dp(c,l),dp(c,t),dp(c,r),dp(c,b));
     }
 
+    static Dialog confirmRestart(Activity c, Runnable confirmed) {
+        Dialog dialog = new Dialog(c);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout card = new LinearLayout(c);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(shape(c,SHEET,24));
+        pad(card,18,18,18,18);
+
+        LinearLayout heading = new LinearLayout(c);
+        heading.setGravity(Gravity.CENTER_VERTICAL);
+        ImageView badge = icon(c,R.drawable.nav_restart,RED);
+        badge.setBackground(shape(c,0xff432c34,14));
+        pad(badge,10,10,10,10);
+        heading.addView(badge,dp(c,40),dp(c,40));
+        TextView title = text(c,R.string.nav_confirm_restart,20,INK);
+        medium(title); title.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(0,-2,1);
+        titleLp.setMarginStart(dp(c,12)); heading.addView(title,titleLp);
+        card.addView(heading);
+
+        TextView detail = text(c,R.string.nav_restart_detail,14,MUTED);
+        detail.setGravity(Gravity.START); pad(detail,0,12,0,18); card.addView(detail);
+
+        LinearLayout buttons = new LinearLayout(c);
+        buttons.setBaselineAligned(false);
+        Button cancel = choice(c,android.R.string.cancel,TILE,INK);
+        Button restart = choice(c,R.string.nav_restart,0xff64323d,0xffffe4e0);
+        buttons.addView(cancel,new LinearLayout.LayoutParams(0,-1,1));
+        LinearLayout.LayoutParams positive = new LinearLayout.LayoutParams(0,-1,1);
+        positive.setMarginStart(dp(c,8)); buttons.addView(restart,positive);
+        card.addView(buttons,new LinearLayout.LayoutParams(-1,-2));
+        cancel.setOnClickListener(v -> dialog.dismiss());
+        restart.setOnClickListener(v -> { dialog.dismiss(); confirmed.run(); });
+
+        dialog.setContentView(card);
+        dialog.setCanceledOnTouchOutside(true);
+        Window window = dialog.getWindow();
+        window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+        window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+        window.setDimAmount(.48f);
+        dialog.show();
+        Rect visible = new Rect();
+        c.getWindow().getDecorView().getWindowVisibleDisplayFrame(visible);
+        int width = Math.min(dp(c,312),visible.width()-dp(c,32));
+        if (width>0) window.setLayout(width,WindowManager.LayoutParams.WRAP_CONTENT);
+        cancel.requestFocus();
+        return dialog;
+    }
+
+    private static Button choice(Context c, int label, int background, int ink) {
+        Button b = new Button(c);
+        b.setText(label); b.setTextColor(ink); b.setTextSize(14); b.setAllCaps(false);
+        medium(b); b.setMinHeight(dp(c,48)); b.setMinimumHeight(dp(c,48));
+        b.setMinWidth(0); b.setMinimumWidth(0); pad(b,8,8,8,8);
+        b.setBackground(press(c,background,13));
+        return b;
+    }
+
     interface Action { void run(int id); }
     static PopupWindow menu(Activity c, View anchor, boolean panelRunning,
                             java.util.function.BooleanSupplier ready,
@@ -68,13 +130,12 @@ final class PanelControls {
         int[] icons = {R.drawable.action_back,R.drawable.action_home,R.drawable.action_switcher,R.drawable.action_install,R.drawable.action_settings,R.drawable.action_power};
         addTiles(c, body, window, handler, ids, labels, icons, panelRunning, navigate, false, guestTiles);
         if (guest != null) {
-            TextView group = text(c, R.string.nav_title, 13, ACCENT);
-            medium(group); group.setGravity(Gravity.START); pad(group,6,14,6,4);
-            if (android.os.Build.VERSION.SDK_INT >= 28) group.setAccessibilityHeading(true);
-            body.addView(group);
-            network.setTextSize(12); network.setTextColor(MUTED);
-            pad(network,6,0,6,8); body.addView(network);
-            network.setText(guest.network());
+            View divider = new View(c);
+            divider.setBackgroundColor(0xff36414d);
+            divider.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            LinearLayout.LayoutParams rule = new LinearLayout.LayoutParams(-1,dp(c,1));
+            rule.setMargins(dp(c,4),dp(c,12),dp(c,4),dp(c,12));
+            body.addView(divider,rule);
             int[] actions = {R.id.quick_control,R.id.quick_notifications,R.id.quick_wifi,
                     R.id.quick_location,R.id.quick_assist,R.id.quick_restart};
             int[] names = {R.string.nav_control,R.string.nav_notifications,R.string.nav_wifi,
@@ -82,6 +143,9 @@ final class PanelControls {
             int[] art = {R.drawable.nav_control,R.drawable.action_notifications,R.drawable.nav_wifi,
                     R.drawable.nav_location,R.drawable.nav_assist,R.drawable.nav_restart};
             addTiles(c, body, window, handler, actions, names, art, panelRunning, navigate, true, guestTiles);
+            network.setTextSize(12); network.setTextColor(MUTED);
+            pad(network,6,10,6,0); body.addView(network);
+            network.setText(guest.network());
         }
         sheet.measure(View.MeasureSpec.makeMeasureSpec(w,View.MeasureSpec.EXACTLY),View.MeasureSpec.UNSPECIFIED);
         int h=Math.min(sheet.getMeasuredHeight(),visible.height()-2*margin); window.setHeight(h);
