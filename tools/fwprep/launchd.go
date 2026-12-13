@@ -692,5 +692,10 @@ func jobCmd(args []string) error {
 	if err := refreshWatchCachePatches(*root); err != nil {
 		return err
 	}
+	if !isWatch(*root) {
+		if err := syncWifiService(*root, true); err != nil {
+			return err
+		}
+	}
 	return ensureOwnJobs(*root)
 }

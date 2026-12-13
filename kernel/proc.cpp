@@ -10,6 +10,7 @@
 #include "iokit.h"
 #include "iosurface.h"
 #include "torch.h"
+#include "wifi.h"
 
 #include <fcntl.h>
 #include <signal.h>
@@ -56,6 +57,8 @@ pid_t fork_guest() {
   hostlink::volume_before_fork();
   torch::before_fork();
   hostlink::torch_before_fork();
+  wifi::before_fork();
+  hostlink::wifi_before_fork();
   fileport::before_fork();
   trap::necp_before_fork();
   pid_t child = ::fork();
@@ -63,6 +66,8 @@ pid_t fork_guest() {
   if (child == 0) path::fork_child();
   trap::necp_after_fork();
   fileport::after_fork(child == 0);
+  hostlink::wifi_after_fork(child == 0);
+  wifi::after_fork(child == 0);
   hostlink::torch_after_fork(child == 0);
   torch::after_fork(child == 0);
   hostlink::volume_after_fork(child == 0);
