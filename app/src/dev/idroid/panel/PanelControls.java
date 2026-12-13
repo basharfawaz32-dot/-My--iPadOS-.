@@ -46,7 +46,8 @@ final class PanelControls {
     }
 
     interface Action { void run(int id); }
-    static PopupWindow menu(Activity c, View anchor, boolean panelRunning, boolean navigate,
+    static PopupWindow menu(Activity c, View anchor, boolean panelRunning,
+                            java.util.function.BooleanSupplier ready,
                             GuestQuickActions guest, Action handler) {
         View root = c.findViewById(android.R.id.content);
         Rect visible = new Rect(); root.getWindowVisibleDisplayFrame(visible);
@@ -59,34 +60,28 @@ final class PanelControls {
         PopupWindow window = new PopupWindow(sheet,w,-2,true);
         window.setBackgroundDrawable(shape(c,SHEET,24)); window.setElevation(dp(c,10)); window.setOutsideTouchable(true);
         window.setInputMethodMode(PopupWindow.INPUT_METHOD_NOT_NEEDED);
+        java.util.ArrayList<View> guestTiles = new java.util.ArrayList<>();
+        boolean navigate = ready.getAsBoolean();
+        TextView network = guest == null ? null : new TextView(c);
         int[] ids = {R.id.guest_back,R.id.guest_home,R.id.guest_switcher,R.id.pick_ipa,R.id.panel_settings,R.id.power_off};
         int[] labels = {R.string.guest_back,R.string.guest_home,R.string.guest_switcher,R.string.pick_ipa,R.string.panel_settings,R.string.power_off};
         int[] icons = {R.drawable.action_back,R.drawable.action_home,R.drawable.action_switcher,R.drawable.action_install,R.drawable.action_settings,R.drawable.action_power};
-        addTiles(c, body, window, handler, ids, labels, icons, panelRunning, navigate, false);
+        addTiles(c, body, window, handler, ids, labels, icons, panelRunning, navigate, false, guestTiles);
         if (guest != null) {
             TextView group = text(c, R.string.nav_title, 13, ACCENT);
             medium(group); group.setGravity(Gravity.START); pad(group,6,14,6,4);
             if (android.os.Build.VERSION.SDK_INT >= 28) group.setAccessibilityHeading(true);
             body.addView(group);
-            TextView network = new TextView(c);
             network.setTextSize(12); network.setTextColor(MUTED);
             pad(network,6,0,6,8); body.addView(network);
-            Runnable refresh = new Runnable() {
-                @Override public void run() {
-                    network.setText(guest.network());
-                    if (window.isShowing()) network.postDelayed(this, 2000);
-                }
-            };
-            refresh.run();
-            window.setOnDismissListener(() -> network.removeCallbacks(refresh));
+            network.setText(guest.network());
             int[] actions = {R.id.quick_control,R.id.quick_notifications,R.id.quick_wifi,
                     R.id.quick_location,R.id.quick_assist,R.id.quick_restart};
             int[] names = {R.string.nav_control,R.string.nav_notifications,R.string.nav_wifi,
                     R.string.nav_location,R.string.nav_enable_assist,R.string.nav_restart};
             int[] art = {R.drawable.nav_control,R.drawable.action_notifications,R.drawable.nav_wifi,
                     R.drawable.nav_location,R.drawable.nav_assist,R.drawable.nav_restart};
-            addTiles(c, body, window, handler, actions, names, art, panelRunning, navigate, true);
-            network.postDelayed(refresh, 2000);
+            addTiles(c, body, window, handler, actions, names, art, panelRunning, navigate, true, guestTiles);
         }
         sheet.measure(View.MeasureSpec.makeMeasureSpec(w,View.MeasureSpec.EXACTLY),View.MeasureSpec.UNSPECIFIED);
         int h=Math.min(sheet.getMeasuredHeight(),visible.height()-2*margin); window.setHeight(h);
@@ -100,20 +95,48 @@ final class PanelControls {
         x=Math.max(visible.left+margin,Math.min(x,visible.right-margin-w));
         y=Math.max(visible.top+margin,Math.min(y,visible.bottom-margin-h));
         window.showAtLocation(root,Gravity.TOP|Gravity.LEFT,x,y);
+        Runnable refresh = new Runnable() {
+            private boolean enabled = navigate;
+            private long nextNetwork = android.os.SystemClock.uptimeMillis() + 2000;
+            @Override public void run() {
+                if (!window.isShowing()) return;
+                boolean current = ready.getAsBoolean();
+                if (current != enabled) {
+                    enabled = current;
+                    for (View tile : guestTiles) setTileEnabled(tile, enabled);
+                }
+                long now = android.os.SystemClock.uptimeMillis();
+                if (network != null && now >= nextNetwork) {
+                    network.setText(guest.network());
+                    nextNetwork = now + 2000;
+                }
+                sheet.postDelayed(this, 350);
+            }
+        };
+        window.setOnDismissListener(() -> sheet.removeCallbacks(refresh));
+        sheet.postDelayed(refresh, 350);
         return window;
+    }
+
+    private static void setTileEnabled(View tile, boolean enabled) {
+        tile.setFocusable(enabled);
+        tile.setEnabled(enabled);
+        tile.setAlpha(enabled?1f:.4f);
     }
 
     private static void addTiles(Activity c, LinearLayout body, PopupWindow window, Action handler,
                                  int[] ids, int[] labels, int[] icons,
-                                 boolean panelRunning, boolean navigate, boolean guestOnly) {
+                                 boolean panelRunning, boolean navigate, boolean guestOnly,
+                                 java.util.List<View> guestTiles) {
         for (int i=0; i<ids.length; ) {
             LinearLayout row = new LinearLayout(c); row.setBaselineAligned(false);
             LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(-1,-2);
             if (i>0) rowLp.topMargin = dp(c,6); body.addView(row,rowLp);
             for (int col=0; col<2; col++,i++) {
                 final int id=ids[i];
-                boolean enabled=guestOnly || i<3 ? navigate : id!=R.id.power_off || panelRunning;
                 boolean power=id==R.id.power_off || id==R.id.quick_restart;
+                boolean needsGuest=guestOnly ? id!=R.id.quick_restart : i<3;
+                boolean enabled=power ? panelRunning : !needsGuest || navigate;
                 LinearLayout tile = new LinearLayout(c) {
                     @Override public void onInitializeAccessibilityNodeInfo(AccessibilityNodeInfo info) {
                         super.onInitializeAccessibilityNodeInfo(info); info.setClassName(Button.class.getName());
@@ -124,8 +147,9 @@ final class PanelControls {
                 tile.addView(icon(c,icons[i],power?RED:(i<3&&!guestOnly)?ACCENT:MUTED),dp(c,21),dp(c,21));
                 TextView label=text(c,labels[i],13,power?RED:INK); label.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
                 pad(label,0,4,0,0); tile.addView(label); tile.setContentDescription(c.getString(labels[i]));
-                tile.setOnClickListener(v -> { window.dismiss(); handler.run(id); }); tile.setFocusable(enabled);
-                tile.setEnabled(enabled); tile.setAlpha(enabled?1f:.4f);
+                tile.setOnClickListener(v -> { window.dismiss(); handler.run(id); });
+                if (needsGuest) guestTiles.add(tile);
+                setTileEnabled(tile, enabled);
                 LinearLayout.LayoutParams cell=new LinearLayout.LayoutParams(0,-1,1); if(col!=0) cell.leftMargin=dp(c,6); row.addView(tile,cell);
             }
         }

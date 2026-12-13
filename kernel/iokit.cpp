@@ -2315,10 +2315,6 @@ bool surface_props(const std::string& ser, iosurface::Props* p) {
         o.has_base = true;
       }
       o.offset = num_of(pl, "IOSurfacePlaneOffset");
-      if (const Value* base = pl.get("IOSurfacePlaneBase"); base && base->t == Value::kNumber) {
-        o.has_base = true;
-        o.base = base->integer();
-      }
       o.bytes_per_row = num_of(pl, "IOSurfacePlaneBytesPerRow");
       o.size = num_of(pl, "IOSurfacePlaneSize");
       o.bytes_per_element = static_cast<uint16_t>(num_of(pl, "IOSurfacePlaneBytesPerElement"));

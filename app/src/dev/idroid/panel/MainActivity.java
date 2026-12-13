@@ -207,7 +207,7 @@ public final class MainActivity extends Activity {
         if (current == null && (anchor != null || quickActions == null)) return;
         dismissPanelMenu();
         panelMenu = PanelControls.menu(this, anchor, current != null,
-                current != null && current.showsIos(), quickActions, id -> {
+                () -> current != null && panel == current && current.showsIos(), quickActions, id -> {
             if (panel != current) return;
             if (id == R.id.guest_back && current != null) current.back();
             else if ((id == R.id.guest_home || id == R.id.guest_switcher) && current != null)
@@ -215,7 +215,8 @@ public final class MainActivity extends Activity {
             else if (id == R.id.panel_settings) startActivity(new Intent(this, SettingsActivity.class));
             else if (id == R.id.pick_ipa) InstallActivity.pick(this);
             else if (id == R.id.power_off && current != null) confirmPowerOff();
-            else if (quickActions != null && current != null && current.showsIos()) quickActions.run(id);
+            else if (quickActions != null && current != null
+                    && (id == R.id.quick_restart || current.showsIos())) quickActions.run(id);
         });
     }
 
