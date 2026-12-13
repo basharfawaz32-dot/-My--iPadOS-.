@@ -15,3 +15,8 @@ codesign -f -s - --entitlements guest/dns/idroid-dns.entitlements "$O/idroid-dns
 # The APK builder also accepts an artifact built on another machine. The source
 # inputs, rather than a copied file's timestamps, decide whether it is current.
 cksum guest/dns/idroid-dns.c guest/dns/idroid-dns.entitlements scripts/build-dns.sh "$O/idroid-dns" > "$O/idroid-dns.inputs"
+
+xcrun -sdk macosx clang -arch arm64e -mmacosx-version-min=27.0 -O1 -Wall -fblocks \
+  -framework CoreFoundation -framework SystemConfiguration \
+  guest/dns/idroid-dns.c -o "$O/idroid-dns-mac"
+codesign -f -s - --entitlements guest/dns/idroid-dns.entitlements "$O/idroid-dns-mac"
