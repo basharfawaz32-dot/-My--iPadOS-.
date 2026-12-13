@@ -1126,7 +1126,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                     splashFade = SystemClock.uptimeMillis();
                     post(this::keepMoving);
                 }
+                // A press that ends while the splash still shows is over: the desktop's next
+                // press is its own, even with no hover between them.
                 if (action == MotionEvent.ACTION_DOWN) mouseSplashPress = true;
+                else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) mouseSplashPress = false;
                 return true;
             }
         }
