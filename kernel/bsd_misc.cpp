@@ -546,6 +546,24 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = Sys::ok(0);
       return true;
     }
+    case B_getauid: {
+      int32_t auid = audit_auid_of(proc::asid());
+      if (!a[0] || !copy_out(a[0], &auid, 4)) { *out = Sys::fail(d::EFAULT_); return true; }
+      *out = Sys::ok(0);
+      return true;
+    }
+    case B_setauid: {
+      if (proc::cred().euid != 0) { *out = Sys::fail(d::EPERM_); return true; }
+      int32_t auid = -1;
+      if (!a[0] || !copy_in(&auid, a[0], 4)) { *out = Sys::fail(d::EFAULT_); return true; }
+      auto* t = audit_table();
+      shm::Hold h(t->lock);
+      auto* s = audit_alloc_locked(t, proc::asid());
+      if (!s) { *out = Sys::fail(d::ENOMEM_); return true; }
+      s->auid = auid;
+      *out = Sys::ok(0);
+      return true;
+    }
     case B_getaudit_addr:
       if (a[0] && a[1]) {
         auto* t = audit_table();
@@ -555,6 +573,8 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           audit_write_addr(*s, gp<uint8_t>(a[0]), a[1]);
         } else {
           memset(gp<uint8_t>(a[0]), 0, a[1]);
+          int32_t def = -1;
+          if (a[1] >= 4) memcpy(gp<uint8_t>(a[0]), &def, 4);
           if (a[1] >= 40) {
             int32_t id = proc::asid();
             memcpy(gp<uint8_t>(a[0]) + 36, &id, 4);
