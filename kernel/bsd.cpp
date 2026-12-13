@@ -653,24 +653,23 @@ Sys do_getdirentries64(const uint64_t* a) {
   if (n < 0) return Sys::fail(e);
   if (a[3]) memcpy(gp<uint8_t>(a[3]), &base, 8);
   // What the read returned names files: their inodes are worth keeping, so that a call
-  // that comes back with one (openbyid_np) can find the file again.
+  // that comes back with one (openbyid_np) can find the file again. The folder is the one the
+  // descriptor names, and only a descriptor that names one of the guest's has such a name:
+  // without it there is nothing to put a listed entry under, and no table to fill.
   char dir[path::kMax];
-  if (n > 0 && !fd_guest_path(static_cast<int>(a[0]), dir)) {
-    const uint8_t* p = gp<const uint8_t>(a[1]);
+  if (n > 0 && fd_guest_path(static_cast<int>(a[0]), dir)) {
+    const uint8_t* block = gp<const uint8_t>(a[1]);
     const int32_t fsid = volume_dev(static_cast<int>(a[0]));
-    for (int64_t i = 0; i < n;) {
-      uint64_t ino;
-      uint16_t reclen, namlen;
-      memcpy(&ino, p + i, 8);
-      memcpy(&reclen, p + i + 16, 2);
-      memcpy(&namlen, p + i + 18, 2);
-      if (!reclen) break;
-      if (namlen && namlen < path::kMax) {
-        char g[path::kMax];
-        int k = snprintf(g, sizeof g, "%s/%s", strcmp(dir, "/") ? dir : "", p + i + 21);
-        if (k > 0 && k < static_cast<int>(sizeof g)) note_inode_path(fsid, ino, g);
-      }
-      i += reclen;
+    size_t at = 0;
+    bsd_fd::Listed e;
+    while (bsd_fd::listed_at(block, static_cast<size_t>(n), &at, &e)) {
+      // "." and ".." are the folder itself and its parent, not entries of it: a path built
+      // from one names a folder other than the one the id is kept under.
+      if (!e.namlen || bsd_fd::listed_is_dot(e)) continue;
+      char g[path::kMax];
+      int k = snprintf(g, sizeof g, "%s/%.*s", strcmp(dir, "/") ? dir : "", static_cast<int>(e.namlen),
+                       e.name);
+      if (k > 0 && k < static_cast<int>(sizeof g)) note_inode_path(fsid, e.ino, g);
     }
   }
   return Sys::ok(static_cast<uint64_t>(n));
@@ -2132,13 +2131,14 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       const int destructive = lflags & (O_TRUNC | O_APPEND);
       int fd = open(host, (lflags & ~(O_CREAT | O_TRUNC)) | O_CLOEXEC, 0);
       if (fd < 0) return Sys::fail(d::err(errno));
-      // The number must be the file's, and the volume the one asked for - but only compared
-      // when the caller's number is one of the two here: a caller that took its fsid from an
-      // older call has a value that names no mount, and that is not an error in itself.
+      // The number must be the file's, and the volume the one asked for. A volume this kernel
+      // does not mount is not answered: XNU's vnode_getfromid, given an id whose mount it
+      // cannot resolve, fails too (bsd/vfs/vfs_syscalls.c), and every id a caller can have
+      // come from a call that answers with one of this kernel's own (stat's st_dev,
+      // getattrlist's ATTR_CMN_FSID, statfs's f_fsid).
       struct stat got;
-      const bool vol_known = mount_point(fsid) != nullptr;
       if (fstat(fd, &got) != 0 || static_cast<uint64_t>(got.st_ino) != ino ||
-          (vol_known && volume_dev(host) != fsid)) {
+          volume_dev(host) != fsid) {
         close(fd);
         return Sys::fail(d::ENOENT_);
       }

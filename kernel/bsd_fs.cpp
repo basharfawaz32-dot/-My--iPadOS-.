@@ -802,6 +802,11 @@ namespace {
 bool find_inode_at(const char* host_dir, const char* guest_dir, int32_t fsid, uint64_t ino,
                    char* out, size_t cap, int depth, int* budget) {
   if (depth > 8 || *budget <= 0) return false;
+  // One volume's tree only: an object number names a file within the volume it was given for,
+  // and the same number names another file on another volume. A mount met below a root is
+  // another volume's, and neither what is found in it nor what is kept from it may be named
+  // with this fsid.
+  if (volume_dev(host_dir) != fsid) return false;
   DIR* d = opendir(host_dir);
   if (!d) return false;
   bool found = false;
@@ -833,12 +838,14 @@ bool find_inode_at(const char* host_dir, const char* guest_dir, int32_t fsid, ui
 }  // namespace
 
 bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap) {
-  // A caller names the volume with the fsid it was given, and that is not always one of the
-  // two here (APFS reports a per-volume number, and a fsid of 1 is what a caller has when it
-  // took the number from an older call): the tree is searched all the same, since a wrong
-  // answer here is ENOENT for a file that exists.
+  // A caller names the volume with the fsid it was given, and only that volume's tree is
+  // searched: an answer from another volume is a path to a different file that happens to
+  // carry the same number, which is worse than no answer at all. A number that names no mount
+  // here names nothing to search - and cannot be one a caller was given, since every call that
+  // answers with an fsid (stat's st_dev, getattrlist's ATTR_CMN_FSID, statfs's f_fsid) answers
+  // with one of the mounts below.
   if (ino <= 2) return false;
-  (void)mount_point(fsid);
+  if (!mount_point(fsid)) return false;
   // The places a caller's own files are: an app's containers, the user's folder. (Not
   // /System, whose files no one replaces.)
   static const char* const kRoots[] = {"/private/var/mobile", "/private/var/containers",

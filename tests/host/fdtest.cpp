@@ -168,6 +168,29 @@ int main() {
   check(rn == nn && rn > 0 && memcmp(buf, buf2, static_cast<size_t>(rn)) == 0,
         "the next block is at its basep");
 
+  // The entries are read back the way the kernel reads them for openbyid_np: the same
+  // records, one at a time, and the folder's own "." and ".." recognized as such. A block
+  // that a caller cannot walk has to stop the walk rather than be read past its end.
+  {
+    size_t at = 0;
+    bsd_fd::Listed e;
+    int seen = 0;
+    bool dots = false;
+    bool long_ok = true;
+    while (bsd_fd::listed_at(buf2, static_cast<size_t>(rn), &at, &e)) {
+      if (bsd_fd::listed_is_dot(e)) dots = true;
+      else if (e.namlen >= 255) long_ok = false;
+      ++seen;
+    }
+    check(seen >= 2, "every record of a block is walked");
+    check(dots, "the folder's own entries are the ones listed_is_dot names");
+    check(long_ok, "a name is bounded by its record");
+    size_t bad = static_cast<size_t>(rn) - 1;
+    bsd_fd::Listed junk;
+    check(!bsd_fd::listed_at(buf2, static_cast<size_t>(rn), &bad, &junk),
+          "a record past the block's end is not read");
+  }
+
   // A closed descriptor is EBADF, and basep is not written.
   int64_t badbase = -1;
   int64_t bad = getdents(-1, buf, sizeof buf, &badbase, &e);
