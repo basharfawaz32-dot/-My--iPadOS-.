@@ -138,11 +138,21 @@
     <string name="notification_title">Downloading the iOS firmware</string>
     <!-- Installing an IPA file shared to iDroid or opened with it (InstallActivity, Installer). -->
     <string name="ipa_pick">Install IPA</string>
-    <string name="ipa_pick_detail">Choose a local .ipa file to install in %1$s</string>
+    <string name="ipa_pick_detail">Choose a local .ipa or .tipa file to install in %1$s</string>
+    <string name="share_install">iDroid Assistant</string>
+    <string name="share_detail">Manage the iOS app for shared IPA and TIPA files and clipboard transfers</string>
+    <string name="helper_install_confirm">Install iDroid Assistant in iOS? It replaces iDroid Clip.</string>
+    <string name="helper_remove_confirm">Uninstall iDroid Assistant? This removes clipboard transfers and the iOS share extension.</string>
+    <string name="helper_install">Install</string>
+    <string name="helper_update">Update assistant</string>
+    <string name="helper_remove">Uninstall</string>
+    <string name="helper_offline">Start iOS before uninstalling the assistant</string>
+    <string name="share_pending">Installing in iOS. Wait for the iDroid icon.</string>
+    <string name="share_failed">Cannot load iDroid Assistant</string>
     <string name="ipa_no_picker">No file picker available.</string>
     <string name="ipa_invalid_selection">Cannot read the selection. Choose a local IPA file.</string>
     <string name="ipa_target">Install in iOS</string>
-    <string name="ipa_not_ipa">Not an IPA file: %1$s</string>
+    <string name="ipa_not_ipa">Select an IPA or TIPA file: %1$s</string>
     <string name="ipa_not_zip">%1$s is not an IPA file (not a ZIP archive).</string>
     <string name="ipa_no_payload">%1$s has no app in it (no Payload folder).</string>
     <string name="ipa_no_ios">Set up iOS in iDroid first.</string>

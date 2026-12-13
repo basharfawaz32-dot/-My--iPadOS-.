@@ -65,6 +65,7 @@ final class Kernel {
         Integer override = overridePort(extra);
         int port = override != null ? override : freePorts();
         HomeReady.forget(c);  // the new system says again when its Home Screen is up
+        new InstallJobs(home).discardPreviews();
         String ikernel = c.getApplicationInfo().nativeLibraryDir + "/libikernel.so";
         java.util.List<String> cmd = new java.util.ArrayList<>();
         cmd.add(ikernel);
@@ -306,7 +307,7 @@ final class Kernel {
         File home = d.home(c), trash = trash(c);
         trash.mkdirs();
         boolean moved = true;
-        for (String name : new String[] {"root", "root.new", "firmware"}) {
+        for (String name : new String[] {"root", "root.new", "firmware", "pending-shares"}) {
             File f = new File(home, name);
             if (!f.exists()) continue;
             File to = new File(trash, d.model + "-" + name + "-" + System.nanoTime());

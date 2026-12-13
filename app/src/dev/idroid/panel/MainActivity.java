@@ -147,7 +147,7 @@ public final class MainActivity extends Activity {
         panel = new PanelView(this);
         link = new PanelLink(panel, this);
         panel.setLink(link);
-        if (device.ios()) homeReady = new HomeReady(this, panel);
+        if (device.ios()) homeReady = new HomeReady(this, panel, new GuestShare(this, device.home(this)));
         if (watch) setContentView(withWatchCase(panel));
         else if (mac) setContentView(withMacControls(panel));
         else if (device == Device.PAD) setContentView(panel.withZoomButton());

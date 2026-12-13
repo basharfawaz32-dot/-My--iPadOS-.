@@ -21,13 +21,67 @@ final class InstallJobs {
     private static final String STAMP = "[0-9]{8}-[0-9]{6}-[0-9]{3}";
     private static final String ID = STAMP + "-[0-9a-f-]{36}";
     final File inbox;
+    final File shares, pendingShares;
     private final File jobs, results, transactions;
 
     InstallJobs(File home) {
         inbox = new File(home, "root/private/var/mobile/Media/iDroidInbox");
+        shares = new File(inbox.getParentFile(), "iDroidShare");
+        pendingShares = new File(home, "pending-shares");
         transactions = new File(home, "root/private/var/mobile/Library/iDroidInstallTransactions");
         jobs = new File(home, "root/private/var/idroid/install-jobs");
         results = new File(inbox, ".results");
+    }
+
+    private static final String UUID_PATTERN = "[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}";
+    private static final int REQUEST_LENGTH = "install-".length() + 36;
+
+    // Called only after the previous guest has stopped. No preview can still be active.
+    void discardPreviews() {
+        File[] files = shares.listFiles();
+        if (files != null) for (File file : files)
+            if (file.getName().matches(UUID_PATTERN + "\\.part")) deletePart(file);
+    }
+
+    static boolean packageName(String name) {
+        String lower = name.toLowerCase(Locale.ROOT);
+        return lower.endsWith(".ipa") || lower.endsWith(".tipa");
+    }
+
+    // Keep the original request outside the guest root until extraction has a durable outcome.
+    // Assistant 11 sent a single install-UUID-filename file instead of a directory.
+    File claimShare(String key) throws IOException {
+        if (!key.matches("(?s)install-" + UUID_PATTERN + "(-.+)?")) return null;
+        File entry = new File(pendingShares, key);
+        if (!Files.exists(entry.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            File source = new File(shares, key);
+            if (!Files.exists(source.toPath(), LinkOption.NOFOLLOW_LINKS)) return null;
+            Files.createDirectories(pendingShares.toPath());
+            Files.move(source.toPath(), entry.toPath(), StandardCopyOption.ATOMIC_MOVE);
+        }
+        File file = entry;
+        if (key.length() == REQUEST_LENGTH && Files.isDirectory(entry.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            File[] children = entry.listFiles();
+            if (children == null) throw new IOException("Cannot read shared package directory");
+            if (children.length == 1) file = children[0];
+        }
+        if (packageName(file.getName()) && Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS))
+            return file;
+        deletePart(entry);
+        return null;
+    }
+
+    Job resumeShare(String key, File file) throws IOException {
+        String uuid = key.substring("install-".length(), REQUEST_LENGTH);
+        for (Job job : list()) {
+            if (!job.id.endsWith(uuid)) continue;
+            if (published(job.id) || !("queued".equals(job.stage) || "unpacking".equals(job.stage)
+                    || "interrupted".equals(job.stage) || "waiting".equals(job.stage))) return null;
+            deletePart(new File(inbox, job.id + ".part"));
+            return new Job(job.id, job.name);
+        }
+        return new Job(newId(UUID.fromString(uuid)), key.length() == REQUEST_LENGTH
+                ? file.getName() : key.substring(REQUEST_LENGTH + 1));
     }
 
     static final class Job {
@@ -52,11 +106,15 @@ final class InstallJobs {
 
     private static long lastId;
 
-    static synchronized String newId() {
+    static String newId() {
+        return newId(UUID.randomUUID());
+    }
+
+    static synchronized String newId(UUID uuid) {
         // 同一批多个包可能在一毫秒内入队。保留选择顺序，尤其是相同应用的连续更新。
         lastId = Math.max(System.currentTimeMillis(), lastId + 1);
         return new SimpleDateFormat("yyyyMMdd-HHmmss-SSS", Locale.ROOT).format(new Date(lastId))
-                + "-" + UUID.randomUUID();
+                + "-" + uuid;
     }
 
     private static String clean(String s) {

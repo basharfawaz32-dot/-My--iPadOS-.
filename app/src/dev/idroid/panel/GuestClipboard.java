@@ -20,8 +20,6 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.util.function.Consumer;
-import java.util.zip.ZipEntry;
-import java.util.zip.ZipFile;
 
 /** User-initiated text transfers only. Never reads a URI, listens or runs in the background. */
 final class GuestClipboard {
@@ -37,27 +35,12 @@ final class GuestClipboard {
     // One direction/status byte and an eight-byte request identifier.
     private static final int HEADER = 9, LIMIT = 4096;
 
-    private static boolean hasHelper(Activity a) {
-        String base = "assets/clip/Payload/Clip.app/";
-        try (ZipFile apk = new ZipFile(a.getApplicationInfo().sourceDir)) {
-            for (String file : new String[]{"Clip", "Info.plist"}) {
-                ZipEntry entry = apk.getEntry(base + file);
-                if (entry == null || entry.getSize() <= 0) return false;
-            }
-            return true;
-        } catch (IOException e) {
-            return false;
-        }
-    }
-
     static void menu(Activity a) {
-        String[] items = hasHelper(a)
-                ? new String[]{a.getString(R.string.clip_send), a.getString(R.string.clip_get),
-                        a.getString(R.string.clip_install)}
-                : new String[]{a.getString(R.string.clip_send), a.getString(R.string.clip_get)};
-        new android.app.AlertDialog.Builder(a).setTitle(R.string.clip_title)
+        String[] items = {a.getString(R.string.clip_send), a.getString(R.string.clip_get),
+                a.getString(R.string.share_install)};
+        new android.app.AlertDialog.Builder(a, R.style.Idroid_Dialog).setTitle(R.string.clip_title)
                 .setItems(items, (dialog, i) -> {
-                    if (i == 2) Installer.installClip(a);
+                    if (i == 2) Installer.manageHelper(a, Device.PHONE);
                     else copy(a, i == 0);
                 }).show();
     }
@@ -159,7 +142,7 @@ final class GuestClipboard {
                 File metadata = new File(container, ".com.apple.mobile_container_manager.metadata.plist");
                 if (!metadata.isFile() || metadata.length() > 65536 || !metadata.equals(metadata.getCanonicalFile())) continue;
                 if (!new String(java.nio.file.Files.readAllBytes(metadata.toPath()),
-                        StandardCharsets.ISO_8859_1).contains("dev.idroid.clip")) continue;
+                        StandardCharsets.ISO_8859_1).contains("dev.idroid.install")) continue;
                 try {
                     int n = exchange(dir, text, reply);
                     if (n != -2) return n;
