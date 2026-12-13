@@ -96,6 +96,8 @@ struct Proc {
   uint32_t child_exited;          // nonzero when a child exited (for lock-free SIGCHLD autoreap)
   char container[512];            // sandbox data container path, if containerized
   char pending_container[512];    // issued to this pid, not inherited on fork or spawn
+  uint64_t coalition_id[2];       // resource (0) and jetsam (1) coalition ids (inherited)
+  uint64_t start_abstime;         // mach_absolute_time when this process started
 };
 
 struct Table {
@@ -276,6 +278,9 @@ void init_first(int32_t pid) {
   p.task = 0;
   p.persona = kNoPersona;
   p.asid = 100000;
+  p.coalition_id[0] = 1;
+  p.coalition_id[1] = 2;
+  p.start_abstime = commpage::absolute_time();
   g_self = 0;
 }
 
@@ -607,6 +612,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   int32_t spawn_pgroup = 0;
   uint32_t persona[4] = {};
   bool have_persona = false;
+  uint64_t spawn_coal[2] = {};
   bool spawn_sandbox = false;
   char spawn_container[512] = {};
   if (a[2]) {
@@ -614,6 +620,12 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     uint64_t attr = desc[1];
     fa = desc[3];
     pa = desc[5];
+    if (desc[8] >= 48 && desc[9] && vm::range_in_guest(desc[9], 48)) {
+      // _posix_spawn_coalition_info: two 24-byte entries (resource, jetsam), psci_id at +0.
+      const uint8_t* ci = reinterpret_cast<const uint8_t*>(desc[9]);
+      memcpy(&spawn_coal[0], ci, 8);
+      memcpy(&spawn_coal[1], ci + 24, 8);
+    }
     if (desc[6] >= 8 && desc[7] && !identity::mac()) {
       // _posix_spawn_mac_policy_extensions: {alloc, count, {policy name[128], data, length}...}.
       // Data for the "Sandbox" policy is sandbox_spawnattrs_t: container length at +0x0c and
@@ -756,6 +768,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     p.cred = self().cred;
     p.persona = self().persona;
     p.asid = self().asid ? self().asid : 100000;
+    p.coalition_id[0] = spawn_coal[0] ? spawn_coal[0] : (self().coalition_id[0] ? self().coalition_id[0] : 1);
+    p.coalition_id[1] = spawn_coal[1] ? spawn_coal[1] : (self().coalition_id[1] ? self().coalition_id[1] : 2);
+    p.start_abstime = commpage::absolute_time();
     p.sandboxed = self().sandboxed || spawn_sandbox;
     if (spawn_container[0]) snprintf(p.container, sizeof p.container, "%s", spawn_container);
     else memcpy(p.container, self().container, sizeof p.container);
@@ -958,6 +973,9 @@ trap::Sys fork() {
     p.cred = self().cred;
     p.persona = self().persona;
     p.asid = self().asid ? self().asid : 100000;
+    p.coalition_id[0] = self().coalition_id[0] ? self().coalition_id[0] : 1;
+    p.coalition_id[1] = self().coalition_id[1] ? self().coalition_id[1] : 2;
+    p.start_abstime = commpage::absolute_time();
     p.sandboxed = self().sandboxed;
     memcpy(p.container, self().container, sizeof p.container);
     p.task = slot;
@@ -1141,10 +1159,133 @@ int guest_pids(int32_t (&out)[kMaxProcs]) {
   return n;
 }
 
+int filter_pids(int type, uint32_t arg, int32_t (&out)[kMaxProcs]) {
+  shm::Hold h(g->lock);
+  int n = 0;
+  for (auto& p : g->procs) {
+    if (!p.used || p.exited || p.host_pid <= 0) continue;
+    bool ok = false;
+    switch (type) {
+      case 1: ok = true; break;                                  // PROC_ALL_PIDS
+      case 2: ok = static_cast<uint32_t>(p.pgid) == arg; break;  // PROC_PGRP_ONLY
+      case 4: ok = p.cred.euid == arg; break;                    // PROC_UID_ONLY
+      case 5: ok = p.cred.ruid == arg; break;                    // PROC_RUID_ONLY
+      case 6: ok = static_cast<uint32_t>(p.ppid) == arg; break;  // PROC_PPID_ONLY
+      default: ok = (p.pid == self().pid); break;
+    }
+    if (ok) out[n++] = p.pid;
+  }
+  return n;
+}
+
+// Host page sizes vary. /proc reports KiB, while Mach and libproc use bytes.
+// Charge anonymous memory (including swapped pages) to the task, excluding
+// shared file mappings such as the dyld cache from its footprint.
+bool memory(int host_pid, Memory& out) {
+  if (host_pid <= 0) return false;
+  char path[64], line[256];
+  snprintf(path, sizeof path, "/proc/%d/status", host_pid);
+  FILE* f = fopen(path, "re");
+  if (!f) return false;
+  out = {};
+  while (fgets(line, sizeof line, f)) {
+    char key[40];
+    unsigned long long val;
+    if (sscanf(line, "%39s %llu", key, &val) != 2) continue;
+    if (!strcmp(key, "VmSize:")) out.size = val * 1024;
+    else if (!strcmp(key, "VmRSS:")) out.resident = val * 1024;
+    else if (!strcmp(key, "VmHWM:")) out.peak = val * 1024;
+    else if (!strcmp(key, "RssAnon:")) out.anon = val * 1024;
+    else if (!strcmp(key, "RssFile:")) out.file = val * 1024;
+    else if (!strcmp(key, "VmLck:")) out.locked = val * 1024;
+    else if (!strcmp(key, "VmSwap:")) out.swap = val * 1024;
+    else if (!strcmp(key, "voluntary_ctxt_switches:") || !strcmp(key, "nonvoluntary_ctxt_switches:"))
+      out.csw += val;
+  }
+  fclose(f);
+  return out.size != 0;
+}
+
+DiskIO disk_io(int host_pid) {
+  DiskIO io{};
+  if (host_pid <= 0) return io;
+  char path[64], line[128];
+  snprintf(path, sizeof path, "/proc/%d/io", host_pid);
+  FILE* f = fopen(path, "re");
+  if (!f) return io;
+  while (fgets(line, sizeof line, f)) {
+    unsigned long long bytes;
+    if (sscanf(line, "read_bytes: %llu", &bytes) == 1) io.read = bytes;
+    if (sscanf(line, "write_bytes: %llu", &bytes) == 1) io.written = bytes;
+  }
+  fclose(f);
+  return io;
+}
 int32_t host_pid_of(int32_t pid) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
-  return p ? p->host_pid : -1;
+  return (p && !p->exited) ? p->host_pid : -1;
+}
+
+bool coalition_of_pid(int32_t pid, uint64_t (&ids)[2]) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (!p || p->exited) return false;
+  ids[0] = p->coalition_id[0] ? p->coalition_id[0] : 1;
+  ids[1] = p->coalition_id[1] ? p->coalition_id[1] : 2;
+  return true;
+}
+
+uint64_t start_abstime_of(int32_t pid) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  return (p && !p->exited) ? p->start_abstime : 0;
+}
+
+int list_coalitions(int type, bool own_only, uint32_t euid, CoalitionEntry* out, int max_out) {
+  shm::Hold h(g->lock);
+  CoalitionEntry found[kMaxProcs * 2];
+  int n = 0;
+  auto add = [&](uint64_t id, uint32_t t) {
+    if (!id) return;
+    for (int i = 0; i < n; ++i) {
+      if (found[i].id == id && found[i].type == t) {
+        found[i].tasks++;
+        return;
+      }
+    }
+    if (n < kMaxProcs * 2) found[n++] = {id, t, 1};
+  };
+  for (const auto& p : g->procs) {
+    if (!p.used || p.exited || p.host_pid <= 0) continue;
+    if (own_only && p.cred.euid != euid && p.pid != self().pid) continue;
+    if (type < 0 || type == 0) add(p.coalition_id[0] ? p.coalition_id[0] : 1, 0);
+    if (type < 0 || type == 1) add(p.coalition_id[1] ? p.coalition_id[1] : 2, 1);
+  }
+  if (out && max_out > 0) {
+    int copy = n < max_out ? n : max_out;
+    memcpy(out, found, copy * sizeof(CoalitionEntry));
+  }
+  return n;
+}
+
+int coalition_pids(uint64_t cid, bool own_only, uint32_t euid, int32_t* out, int max_out, bool* exists_any) {
+  shm::Hold h(g->lock);
+  int n = 0;
+  bool any = false;
+  for (const auto& p : g->procs) {
+    if (!p.used || p.exited || p.host_pid <= 0) continue;
+    uint64_t r = p.coalition_id[0] ? p.coalition_id[0] : 1;
+    uint64_t j = p.coalition_id[1] ? p.coalition_id[1] : 2;
+    if (r == cid || j == cid) {
+      any = true;
+      if (own_only && p.cred.euid != euid && p.pid != self().pid) continue;
+      if (out && n < max_out) out[n] = p.pid;
+      ++n;
+    }
+  }
+  if (exists_any) *exists_any = any;
+  return n;
 }
 
 trap::Sys setsid() {
