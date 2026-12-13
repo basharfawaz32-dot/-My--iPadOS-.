@@ -71,7 +71,9 @@ var codePatches = []codePatch{
 	// even for a nil device, and the handler's block then builds its compute pipelines from
 	// functions a nil device never made: Metal aborts on "computeFunction must not be nil".
 	// Without a GPU that is every app that shows PencilKit's canvas: opening a picture in
-	// Files (Preview's markup) ends the app. Its pacibsp (a no-op with the keys off) becomes
+	// Files (Preview's markup) ends the app. The method is objc_direct: callers bl to it
+	// with no selector, so x0 is the class and x1 the device (it retains x1, then
+	// objc_opt_self's x0). Its pacibsp (a no-op with the keys off) becomes
 	// cbz x1 to -[PKSelectionView editingInteractionConfiguration], whose body is
 	// mov x0, #0; ret: no device, no handler. A device goes on as before, so where the GPU's
 	// host runs nothing is put back.
