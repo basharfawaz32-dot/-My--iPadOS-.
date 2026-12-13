@@ -53,6 +53,7 @@ namespace d = idroid::darwin;
 pid_t fork_guest() {
   battery::before_fork();
   hostlink::battery_before_fork();
+  hostlink::wifi_before_fork();
   hostlink::volume_before_fork();
   torch::before_fork();
   hostlink::torch_before_fork();
@@ -66,6 +67,7 @@ pid_t fork_guest() {
   hostlink::torch_after_fork(child == 0);
   torch::after_fork(child == 0);
   hostlink::volume_after_fork(child == 0);
+  hostlink::wifi_after_fork(child == 0);
   hostlink::battery_after_fork(child == 0);
   battery::after_fork(child == 0);
   errno = saved_errno;

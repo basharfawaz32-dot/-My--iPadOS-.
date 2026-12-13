@@ -31,6 +31,7 @@ add_executable(ikernel
   kernel/bsd_fs.cpp
   kernel/bsd_net.cpp
   kernel/bsd_if.cpp
+  kernel/wifi.cpp
   kernel/bsd_misc.cpp
   kernel/fileport.cpp
   kernel/codesign.cpp

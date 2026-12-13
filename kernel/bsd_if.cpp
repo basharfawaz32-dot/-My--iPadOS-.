@@ -20,6 +20,7 @@
 #include "path.h"
 #include "proc.h"
 #include "trap.h"
+#include "wifi.h"
 
 namespace idroid::trap {
 namespace {
@@ -91,6 +92,17 @@ uint32_t ipv4_source(uint32_t destination) {
 
 NetIfInfo net_if_info() {
   NetIfInfo info;
+  if (wifi::enabled()) {
+    wifi::Report wr{};
+    wifi::current(&wr);
+    if (wr.powered && wr.associated) {
+      info.addr = wr.ipv4_addr;
+      info.mask = wr.ipv4_mask ? wr.ipv4_mask : htonl(0xffffff00u);
+      info.gateway = wr.ipv4_gw;
+      info.has_default = true;
+    }
+    return info;
+  }
   const uint32_t dest = htonl(0xc0000201);
   info.addr = ipv4_source(dest);
   if (!info.addr) return info;
@@ -245,8 +257,9 @@ Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlen
 
   append_if(1, "lo0", 0x18 /* IFT_LOOP */, 0x8049, 16384, nullptr, 0, true,
             htonl(0x7f000001u), htonl(0xff000000u), false);
-  append_if(4, "en0", 0x06 /* IFT_ETHER */, info.flags(), 1500, kEn0Mac, 6,
-            info.addr != 0, info.addr, info.mask, info.mask != UINT32_MAX);
+  append_if(4, "en0", wifi::enabled() ? 0x47 /* IFT_IEEE80211 */ : 0x06 /* IFT_ETHER */,
+            info.flags(), 1500, kEn0Mac, 6, info.addr != 0, info.addr, info.mask,
+            info.mask != UINT32_MAX);
 
   return read_blob(out.data(), out.size(), oldp, oldlenp);
 }
@@ -436,6 +449,13 @@ Sys connection_info(int fd, uint64_t arg) {
 }
 
 bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
+  if (wifi::enabled()) {
+    Sys wr;
+    if (wifi::handle_ioctl(fd, cmd, arg, &wr)) {
+      *out = wr;
+      return true;
+    }
+  }
   if (cmd == 0xc0407398u) {
     *out = connection_info(fd, arg);
     return true;

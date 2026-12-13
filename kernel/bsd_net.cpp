@@ -13,6 +13,7 @@
 #include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -40,6 +41,7 @@
 #include "shm.h"
 #include "trap.h"
 #include "vm.h"
+#include "wifi.h"
 
 namespace idroid { extern char g_exe_path[1024]; }
 
@@ -1153,8 +1155,14 @@ Sys open_socket(int domain, int type, int protocol) {
     return host(fd);
   }
   if (domain == 17) return open_route_socket(type);  // Darwin PF_ROUTE
-  // PF_SYSTEM: configd needs an event socket even when no events arrive.
+  // PF_SYSTEM SYSPROTO_EVENT: the Wi-Fi bridge's 802.11 and data-link events, or an
+  // inert event socket when the bridge is off.
   if (domain == 32 && protocol == 1) {
+    if (wifi::enabled()) {
+      int fd = wifi::open_kev_socket();
+      if (fd >= 0) set_inert_ctl(fd, false);
+      return host(fd);
+    }
     int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     if (fd >= 0) set_inert_ctl(fd, false);
     return host(fd);
@@ -1224,6 +1232,14 @@ Sys accept_socket(int fd, uint64_t dst, uint64_t len) {
 }
 
 Sys connect_socket(int fd, Address& dst) {
+  if (dst.storage.ss_family == AF_INET &&
+      reinterpret_cast<sockaddr_in&>(dst.storage).sin_addr.s_addr == 0) {
+    // A wildcard destination is a route probe, not a real connection (StoreKit asks this
+    // way). Darwin answers it without a peer; a refused host connect reads as "offline".
+    return Sys::ok();
+  }
+  if (!wifi::internet_allowed() && !loopback(dst.storage))
+    return Sys::fail(d::err(ENETDOWN));
   Sys result = host(connect(fd, dst.ptr(), dst.len));
   if (!result.err || result.err == d::EINPROGRESS_) kevent::socket_connecting(fd);
   else kevent::socket_ready(fd);
@@ -1861,6 +1877,7 @@ Sys net_ctl_write(int fd, const void* buf, size_t len) {
 void net_fd_closed(int fd) {
   set_inert_ctl(fd, false);
   ctl_close(fd);
+  wifi::on_fd_closed(fd);
   if (!g_has_necp) return;
   std::lock_guard<std::mutex> lock(g_necp_lock);
   if (fd == g_route_source) {
@@ -2032,6 +2049,12 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
   int fd = a[0];
   switch (n) {
     case B_socket: *out = open_socket(a[0], a[1], a[2]); return true;
+    case B_disconnectx:
+      // Network.framework tears a connectx connection down with this. The host socket is
+      // closed by the caller's close(2); acknowledge the association/connection id.
+      if (fd < 0) { *out = Sys::fail(d::EBADF_); return true; }
+      *out = Sys::ok();
+      return true;
     case B_socketpair: {
       if (!vm::range_in_guest(a[3], sizeof(int[2]))) { *out = Sys::fail(d::EFAULT_); return true; }
       int pair[2];
@@ -2058,14 +2081,17 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       if (a[7] && !vm::range_in_guest(a[7], sizeof(uint32_t))) { *out = Sys::fail(d::EFAULT_); return true; }
       Endpoints ep;
       memcpy(&ep, gp<void>(a[1]), sizeof ep);
-      if ((ep.srcif && ep.srcif != kInterfaceIndex) || a[5]) { *out = Sys::fail(d::ENOTSUP_); return true; }
+      // a[5] holds connectx's flags (RESUME_ON_READ_WRITE, DATA_IDEMPOTENT, ...): hints
+      // about how the caller waits, not something the host connection needs. Ignoring them
+      // is what lets StoreKit and WebKit use their normal path.
+      if (ep.srcif && ep.srcif != kInterfaceIndex) { *out = Sys::fail(d::ENOTSUP_); return true; }
       Address dst, src;
       int e = dst.read(ep.dst, ep.dst_len);
-      // WebKit retries QUIC path migration indefinitely without NECP flow
-      // registrations. Let its TCP candidate win before it starts migrating.
+      // iDroid has no NECP flow registrations, and CFNetwork's QUIC path otherwise stays
+      // unusable while its TCP candidate waits: send UDP port 443 to the TCP path instead.
+      // This is what WebKit already needed; StoreKit needs it too.
       if (!e && dst.storage.ss_family == AF_INET &&
-          reinterpret_cast<sockaddr_in*>(dst.ptr())->sin_port == htons(443) &&
-          std::string_view(g_exe_path).ends_with("/com.apple.WebKit.Networking")) {
+          reinterpret_cast<sockaddr_in*>(dst.ptr())->sin_port == htons(443)) {
         int type;
         socklen_t length = sizeof type;
         if (!getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) && type == SOCK_DGRAM)
@@ -2081,7 +2107,18 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       if (!e) e = lo_route(fd, dst, false, &done);
       *out = e ? Sys::fail(e) : lo_connected(fd, dst, connect_socket(fd, dst));
       if (!out->err || out->err == d::EINPROGRESS_) {
-        if (a[6]) *gp<size_t>(a[6]) = 0;
+        if (a[6]) *gp<size_t>(a[6]) = 0;  // bytes written: none for connectx
+        // Network.framework may pass the first bytes (a TLS ClientHello) in an iov.
+        // They are guest memory, mapped in this process, so writev can take them directly.
+        size_t written = 0;
+        if (a[4] && a[5] && a[5] <= 8 && vm::range_in_guest(a[4], a[5] * sizeof(iovec))) {
+          auto* iov = gp<iovec>(a[4]);
+          ssize_t n = writev(fd, iov, static_cast<int>(a[5]));
+          if (n > 0) written = static_cast<size_t>(n);
+        }
+        if (a[6]) *gp<size_t>(a[6]) = written;
+        // connid: libconnectx gives it back to the caller and uses it for disconnectx.
+        // SAE_CONNID_ANY is all ones, so a real id must be nonzero.
         if (a[7]) *gp<uint32_t>(a[7]) = 1;
       }
       return true;
@@ -2145,6 +2182,10 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       int e = a[4] ? addr.read(a[4], a[5]) : 0;
       bool done;
       if (!e && a[4]) e = lo_route(fd, addr, false, &done);
+      if (!e && a[4] && !wifi::internet_allowed() && !loopback(addr.storage)) {
+        *out = Sys::fail(d::err(ENETDOWN));
+        return true;
+      }
       bool dgram = !e && local_dgram(fd);
       int sflags = MSG_NOSIGNAL | message_flags(a[3]) | (is_inert_ctl(fd) || dgram ? MSG_DONTWAIT : 0);
       auto send = [&] {
