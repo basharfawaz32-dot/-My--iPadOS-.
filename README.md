@@ -84,7 +84,7 @@ The in-app setup guide checks your device automatically. See
 | Requirement | Details |
 | --- | --- |
 | **Processor** | arm64 with LSE atomics |
-| **Kernel** | Linux 5.13 or later (5.10 on some devices) |
+| **Kernel** | Linux 5.13 or later (5.10 GKI with PAC backport; 4.19 on CPUs without pointer authentication) |
 | **Memory** | 8 GB RAM |
 | **Free storage** | 50 GB free (less when using a local IPSW file) |
 | **GPU** | Optional — Vulkan hardware rendering on supported GPUs (Qualcomm Adreno); falls back to CPU rendering otherwise |

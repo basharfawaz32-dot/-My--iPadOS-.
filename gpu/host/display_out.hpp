@@ -17,6 +17,7 @@
 #include <media/NdkImageReader.h>
 #include <reims_vgpu.h>
 
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -98,6 +99,7 @@ class DisplayOut {
     {
       std::lock_guard<std::mutex> hold(lock_);
       next_reader_ = next;
+      next_reader_gen_ = reader_gen_ == 0xFFFFu ? 1u : static_cast<uint16_t>(reader_gen_ + 1);
     }
     const bool replaced = rvg_android_replace_native_window(next_window);
     AImageReader* discard = next;
@@ -107,9 +109,11 @@ class DisplayOut {
       if (replaced) {
         discard = reader_;
         reader_ = next;
+        reader_gen_ = next_reader_gen_;
         held_.clear();  // AImageReader_delete also deletes each acquired image.
         retired_ = false;
       }
+      next_reader_gen_ = 0;
     }
     AImageReader_delete(discard);
     return replaced;
@@ -117,6 +121,18 @@ class DisplayOut {
 
   static double now() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  }
+
+  // AHardwareBuffer_getId was added in API 31 (Android 12); resolve it dynamically so
+  // gpu-host links on Android 10/11 (API 29/30), falling back to the pool slot's stable
+  // AHardwareBuffer pointer tagged with the reader generation.
+  static uint64_t buffer_id(AHardwareBuffer* buffer, uint16_t gen) {
+    using GetId = int (*)(const AHardwareBuffer*, uint64_t*);
+    static const GetId get_id = reinterpret_cast<GetId>(dlsym(RTLD_DEFAULT, "AHardwareBuffer_getId"));
+    uint64_t id = 0;
+    if (get_id && get_id(buffer, &id) == 0 && id != 0) return id;
+    return (static_cast<uint64_t>(gen) << 48) |
+           (reinterpret_cast<uintptr_t>(buffer) & 0x0000FFFFFFFFFFFFull);
   }
 
   // The reader's thread: a frame the library presented.
@@ -143,8 +159,8 @@ class DisplayOut {
       ++dropped_;
       return;
     }
-    uint64_t id = 0;
-    AHardwareBuffer_getId(buffer, &id);
+    const uint16_t gen = source == next_reader_ ? next_reader_gen_ : reader_gen_;
+    const uint64_t id = buffer_id(buffer, gen);
     bool ok = true;
     if (!sent_.count(id)) {
       AHardwareBuffer_Desc d = {};
@@ -323,6 +339,8 @@ class DisplayOut {
   std::mutex lock_;  // all below
   AImageReader* reader_ = nullptr;
   AImageReader* next_reader_ = nullptr;
+  uint16_t reader_gen_ = 1;
+  uint16_t next_reader_gen_ = 0;
   std::condition_variable image_released_;
   int link_ = -1;
   bool showing_ = false;

@@ -9,6 +9,9 @@
 #include <cstdio>
 #include <sys/syscall.h>
 #include <fcntl.h>
+#ifdef __ANDROID__
+#include <android/api-level.h>
+#endif
 
 #include <atomic>
 #include <cstring>
@@ -177,6 +180,19 @@ Sys fileport_makeport(int fd, uint64_t name_out) {
   return Sys::ok(0);
 }
 
+bool android_allows_syscall_since(int min_api) {
+#ifdef __ANDROID__
+  // Android's app seccomp filter traps syscalls absent from that release's allowlist with
+  // SIGSYS instead of returning ENOSYS (pidfd_getfd entered in API 31). On non-Android
+  // Linux, android_get_device_api_level() returns -1.
+  static const int api = android_get_device_api_level();
+  return api < 0 || api >= min_api;
+#else
+  (void)min_api;
+  return true;
+#endif
+}
+
 Sys fileport_makefd(uint32_t name) {
   uint64_t idx = 0;
   if (ipc::kobject_of(name, &idx) != mig::Kobj::kFileport) return Sys::fail(d::EINVAL_);
@@ -190,10 +206,12 @@ Sys fileport_makefd(uint32_t name) {
   if (fp.host_pid == getpid()) {
     fd = fcntl(fp.fd, F_DUPFD, 0);
   } else {
-    int pfd = static_cast<int>(syscall(SYS_pidfd_open, fp.host_pid, 0));
-    if (pfd >= 0) {
-      fd = static_cast<int>(syscall(SYS_pidfd_getfd, pfd, fp.fd, 0));
-      close(pfd);
+    if (android_allows_syscall_since(31)) {
+      int pfd = static_cast<int>(syscall(SYS_pidfd_open, fp.host_pid, 0));
+      if (pfd >= 0) {
+        fd = static_cast<int>(syscall(SYS_pidfd_getfd, pfd, fp.fd, 0));
+        close(pfd);
+      }
     }
     if (fd < 0) {
       char p[64];

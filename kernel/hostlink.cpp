@@ -9,6 +9,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <sys/eventfd.h>
 #include <sys/file.h>
 #include <sys/socket.h>
@@ -17,6 +18,9 @@
 #include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
+#ifdef __ANDROID__
+#include <android/api-level.h>
+#endif
 
 #ifndef __NR_pidfd_open
 #define __NR_pidfd_open 434
@@ -1004,6 +1008,17 @@ void TorchSession::clear_owner_watch() {
   watched_pid = 0;
 }
 
+static bool can_use_pidfd_open() {
+#ifdef __ANDROID__
+  // Android's app seccomp filter added pidfd_open (434) in API 30 (Android 11);
+  // calling it on older Android triggers SIGSYS instead of returning ENOSYS.
+  static const int api = android_get_device_api_level();
+  return api < 0 || api >= 30;
+#else
+  return true;
+#endif
+}
+
 // Tracks the owning guest process via pidfd so SIGKILL turns the LED off even before the
 // parent reaps the child. Returns false if the owner has already died and been released.
 bool TorchSession::sync_owner_watch(uint32_t op, int32_t owner_pid) {
@@ -1013,6 +1028,13 @@ bool TorchSession::sync_owner_watch(uint32_t op, int32_t owner_pid) {
   }
   if (owner_pid == watched_pid && owner_pidfd >= 0) return true;
   clear_owner_watch();
+  if (!can_use_pidfd_open()) {
+    if (kill(static_cast<pid_t>(owner_pid), 0) != 0 && errno == ESRCH) {
+      torch::release_process(owner_pid);
+      return false;
+    }
+    return true;
+  }
   int pfd = -1;
   int pfd_err = 0;
   {
