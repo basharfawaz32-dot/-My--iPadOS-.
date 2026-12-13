@@ -24,6 +24,7 @@
 #include <cstring>
 
 #include "../../kernel/ipc.h"
+#include "../../kernel/isa_compat.h"
 #include "../../kernel/log.h"
 #include "../../kernel/memobj.h"
 #include "../../kernel/path.h"
@@ -52,6 +53,12 @@ void logf(const char* fmt, ...) {
   abort();
 }
 
+namespace isa_compat {  // (memobj tells it what happens to the images' memory)
+static std::atomic<uint64_t> forgotten{0};
+void forget(uint64_t addr, uint64_t) { forgotten.store(addr, std::memory_order_relaxed); }
+void forget_all() {}
+void reset_after_fork() {}
+}  // namespace isa_compat
 namespace path {
 static char g_shm_dir[256];
 const char* shm_dir() { return g_shm_dir; }
@@ -250,6 +257,11 @@ int main() {
 
   shm::init();
   memobj::init();
+  const uint64_t page = 0x410000000ull;
+  memobj::on_protect(page, vm::kPage, PROT_READ | PROT_EXEC);
+  check(!isa_compat::forgotten.load(), "RX keeps instruction tracking");
+  memobj::on_protect(page, vm::kPage, PROT_READ | PROT_WRITE | PROT_EXEC);
+  check(isa_compat::forgotten.load() == page, "writable code drops instruction tracking without CoW");
 
   struct sigaction sa {};
   sa.sa_sigaction = segv_handler;
