@@ -275,7 +275,7 @@ final class Setup {
         return c.getSystemService(PowerManager.class).isIgnoringBatteryOptimizations(c.getPackageName());
     }
 
-    private static String property(String name) {
+    static String property(String name) {
         try {
             Process p = new ProcessBuilder("/system/bin/getprop", name).redirectErrorStream(true).start();
             try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
