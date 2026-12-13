@@ -155,8 +155,13 @@ void test_repeated_expired_batches_stay_bounded() {
   // Batch after batch of distinct keys, each left to expire by advancing the clock
   // past its retry. Expired entries keep their slot as history, so the cache must
   // evict them for room and size() must never pass the 4096 cap, however many
-  // batches arrive. A separate unbounded history map would fail the size checks.
+  // batches arrive. The assertion that distinguishes the bounded map from the old
+  // unbounded attempts_ map is the exact size after expiry: with counts in the
+  // entry, all 4096 history entries are still counted; with counts in a separate
+  // map, expiry erased entries_ and the reported size fell to 0 while the hidden
+  // history kept growing.
   for (int batch = 0; batch < 3; ++batch) {
+    const uint64_t batch_first = next_key;
     for (int i = 0; i < 4096; ++i) {
       attempt(cache, device, next_key++, now);
       check(cache.size() <= 4096, "size stays within the cap while a batch arrives");
@@ -164,23 +169,55 @@ void test_repeated_expired_batches_stay_bounded() {
     }
     check(cache.size() == 4096, "a full batch fills the cache to the cap");
     now += 31 * kSecond;  // every refusal in the batch expires
-    for (uint64_t key = next_key - 4096; key < next_key; ++key) {
+    for (uint64_t key = batch_first; key < next_key; ++key) {
       std::vector<uint8_t> reply;
       cache.lookup(key, now, &reply);  // drop replies, keep counts (where still held)
     }
-    check(cache.size() <= 4096, "expiring a batch keeps the size within the cap");
+    check(cache.size() == 4096,
+          "all 4096 expired entries remain counted as history (no hidden second map)");
+    if (cache.size() != 4096) return;
+    // An expired key that is retried at once keeps its count: stored at `now`
+    // (its second refusal) its wait is 60 s. At now+30s it must still be cached;
+    // at now+59s still cached; at now+60s, with capacity back, it is made. This
+    // only holds if the count survived expiry in entries_.
+    const uint64_t probe = batch_first;
+    check(!attempt(cache, device, probe, now), "an expired key is refused again at its retry");
+    device.capacity_free = true;
+    check(!attempt(cache, device, probe, now + 59 * kSecond),
+          "retained history holds the second wait to 60 s, not 30 s");
+    check(attempt(cache, device, probe, now + 60 * kSecond),
+          "and the longer wait is due at 60 s");
+    device.capacity_free = false;
+    check(cache.size() == 4095, "success erases its own entry; the other 4095 remain");
+    if (cache.size() != 4095) return;
+    // Refill that slot with a fresh key. Stored at its probe's time (now): the
+    // probe succeeded at now+60, but the refill posts at now, and its 30 s wait
+    // expires with the batch's other second waits when the clock reaches
+    // now+60, so the next batch can evict history instead of live entries.
+    attempt(cache, device, next_key++, now);
+    check(cache.size() == 4096, "one fresh refusal refills the cache to the cap");
+    now += 60 * kSecond;  // probe's second wait and the refill's first wait both expire
+    {
+      std::vector<uint8_t> reply;
+      cache.lookup(next_key - 1, now, &reply);  // refill expires into history
+      cache.lookup(probe, now, &reply);         // (probe was erased by its success)
+    }
+    check(cache.size() == 4096, "the refill also stays counted as history");
+    if (cache.size() != 4096) return;
   }
-  check(cache.size() <= 4096, "after several expired batches the cache is still bounded");
-  // History kept while there is room still backs a key off: its second refusal
-  // waits 60 s, not 30 s.
-  const uint64_t key = next_key;
-  check(!attempt(cache, device, key, now), "a fresh key is refused");
-  check(!attempt(cache, device, key, now + 30 * kSecond), "and refused again at its retry");
+  // Keys from the first batch were evicted by later batches. Their history is gone:
+  // a new refusal starts the wait again at 30 s, not at the 60 s their old count
+  // would have given. Probe key 1 (evicted long ago): refused at `now`, still
+  // cached at now+29s, and made with capacity back at now+30s.
+  now += 400 * kSecond;  // everything left in the cache expires
+  const uint64_t evicted = 1;
+  check(!attempt(cache, device, evicted, now), "a key evicted by later batches is refused anew");
   device.capacity_free = true;
-  check(!attempt(cache, device, key, now + 89 * kSecond), "still cached 59 s into the longer wait");
-  check(attempt(cache, device, key, now + 90 * kSecond), "and made when the longer wait is due");
+  check(!attempt(cache, device, evicted, now + 29 * kSecond), "cached 29 s into its fresh wait");
+  check(attempt(cache, device, evicted, now + 30 * kSecond),
+        "made at 30 s: eviction forgot the old count, so no 60 s wait");
+  device.capacity_free = false;
 }
-
 }  // namespace
 
 int main() {

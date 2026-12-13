@@ -293,6 +293,9 @@ struct GpuPerf {
   bool has_p_cores = false;
   int p_cpus = 0;
   cpu_set_t p_mask{};
+  bool has_e_cores = false;
+  int e_cpus = 0;
+  cpu_set_t e_mask{};  // permitted CPUs outside p_mask; empty when none exist
   std::mutex lock;  // one look at /proc at a time
   // Under lock: each thread already given render priority, by the name it had: a thread whose
   // TID the kernel gives to another is not mistaken for the one that had it.
@@ -363,14 +366,43 @@ struct GpuPerf {
       }
       has_p_cores = (p_cpus >= 4);
     }
+    // The efficiency mask: every CPU this process may use, minus the performance
+    // cores. It is derived from sched_getaffinity, not from the policies above, so
+    // an Android-restricted CPU set is honoured for the background placement. The
+    // performance mask itself stays the policies' mask (the kernel intersects it
+    // with the cpuset), and whether performance cores exist is judged on that mask
+    // alone: the calling thread's current affinity can be a transient subset (the
+    // host's main thread starts on 0-6 here), which must not shrink p_mask below
+    // the four-core threshold and disable pinning altogether.
+    e_mask = {};
+    CPU_ZERO(&e_mask);
+    if (has_p_cores) {
+      cpu_set_t allowed{};
+      CPU_ZERO(&allowed);
+      if (sched_getaffinity(0, sizeof allowed, &allowed) == 0) {
+        for (int c = 0; c < CPU_SETSIZE; ++c)
+          if (CPU_ISSET(c, &allowed) && !CPU_ISSET(c, &p_mask)) CPU_SET(c, &e_mask);
+      } else {
+        // No permitted set: fall back to the policy masks alone.
+        for (int i = 0; i < npol; ++i)
+          for (int c = 0; c < CPU_SETSIZE; ++c)
+            if (CPU_ISSET(c, &pols[i].mask) && !CPU_ISSET(c, &p_mask)) CPU_SET(c, &e_mask);
+      }
+      e_cpus = CPU_COUNT(&e_mask);
+      has_e_cores = e_cpus > 0;
+    }
   }
 
   // Whether the thread took the whole placement: a process Android has restricted to another
   // CPU set can refuse the affinity, and a refusal is retried by the next scan.
-  bool boost_tid(int32_t tid, int nice_val, bool pin_p) {
+  // pin_p: pin to the performance cores. pin_e: pin off them, onto the efficiency cores
+  // (only when the mask is nonempty; otherwise nice alone applies).
+  bool boost_tid(int32_t tid, int nice_val, bool pin_p, bool pin_e = false) {
     bool placed = setpriority(PRIO_PROCESS, static_cast<id_t>(tid), nice_val) == 0;
     if (pin_p && has_p_cores)
       placed = sched_setaffinity(tid, sizeof p_mask, &p_mask) == 0 && placed;
+    else if (pin_e && has_e_cores)
+      placed = sched_setaffinity(tid, sizeof e_mask, &e_mask) == 0 && placed;
     return placed;
   }
 
@@ -414,6 +446,7 @@ struct GpuPerf {
                                   strncmp(comm, "m2v-submit", 10) == 0 ||
                                   strncmp(comm, "m2v-complete", 12) == 0 ||
                                   strncmp(comm, "gpu-service", 11) == 0 ||
+                                  strncmp(comm, "ImageReader-", 12) == 0 ||
                                   strncmp(comm, "display-link", 12) == 0;
         // Background library work: the compile pool and the runtime's helpers. Their comm
         // starts "reims-vgpu" but is not the window thread's; the name check above keeps
@@ -430,7 +463,7 @@ struct GpuPerf {
         } else if (background) {
           auto it = lowered_.find(tid);
           if (it == lowered_.end() || it->second != comm) {
-            if (boost_tid(tid, 10, false)) lowered_[tid] = comm;
+            if (boost_tid(tid, 10, false, true)) lowered_[tid] = comm;
           }
           boosted_.erase(tid);
         }
