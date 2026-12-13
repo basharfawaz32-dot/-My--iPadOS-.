@@ -1716,10 +1716,11 @@ class Host {
             return kIOReturnSuccess;
           }
         }
-        // A pipeline create the device has recently refused: answer from the cache with a
-        // fresh seqno and the current pipeline's obj_id, without posting it for translation
-        // again. Entries expire after kRefusalCacheTtl so a transient refusal (e.g. sampler
-        // index exhaustion) can recover once capacity returns.
+        // A pipeline create the device has refused: answer from the cache with a
+        // fresh seqno and the current pipeline's obj_id, without posting it for
+        // translation again. Refusals are structural (status 1 on this device), so
+        // an entry is kept for the host's life; only a transient refusal would
+        // want a retry, and none was observed. See refused_pipelines_ below.
         uint64_t refusal_key = 0;
         if (rgfxSubmitIsPipelineCreate(type) &&
             pipeline_refusal_key(type, struct_in, size, &refusal_key)) {
@@ -1728,12 +1729,8 @@ class Host {
             std::lock_guard<std::mutex> hold(lock_);
             auto it = refused_pipelines_.find(refusal_key);
             if (it != refused_pipelines_.end()) {
-              if (std::chrono::steady_clock::now() - it->second.at < kRefusalCacheTtl) {
-                cached = it->second.reply;
-                if (g_verbose) c.refusal_cache_hits++;
-              } else {
-                refused_pipelines_.erase(it);
-              }
+              cached = it->second.reply;
+              if (g_verbose) c.refusal_cache_hits++;
             }
           }
           if (cached.size() >= sizeof(RgfxPipelineReflection)) {
@@ -1810,11 +1807,7 @@ class Host {
               if (refusal_key) {
                 std::lock_guard<std::mutex> hold(lock_);
                 const auto now = std::chrono::steady_clock::now();
-                if (refused_pipelines_.size() >= 512) {
-                  for (auto it = refused_pipelines_.begin(); it != refused_pipelines_.end();)
-                    it = (now - it->second.at >= kRefusalCacheTtl) ? refused_pipelines_.erase(it) : ++it;
-                  if (refused_pipelines_.size() >= 512) refused_pipelines_.clear();
-                }
+                if (refused_pipelines_.size() >= 4096) refused_pipelines_.clear();
                 refused_pipelines_[refusal_key] = {reply, now};
               }
             }
@@ -3264,13 +3257,14 @@ class Host {
   std::condition_variable events_changed_;   // events_ (display_wait)
   std::map<uint64_t, Waiter> waiters_;
   // Pipeline creates the device refused, by pipeline_refusal_key below: the reflection reply
-  // bytes plus insertion time, replayed with a fresh seqno and current obj_id until
-  // kRefusalCacheTtl elapses (so transient refusals such as sampler-index exhaustion recover).
+  // bytes plus insertion time, replayed with a fresh seqno and current obj_id for the
+  // host's life. A refusal is structural here (no device feature makes it succeed), so it is
+  // kept until the host ends: re-posting it every 30 s was a full translation on the
+  // caller's thread, in the middle of the frame that first used the function.
   struct RefusedPipeline {
     std::vector<uint8_t> reply;
     std::chrono::steady_clock::time_point at;
   };
-  static constexpr auto kRefusalCacheTtl = std::chrono::seconds(30);
   std::unordered_map<uint64_t, RefusedPipeline> refused_pipelines_;
   std::map<uint64_t, std::unique_ptr<Client>> clients_;
   uint64_t client_ids_ = 0;
