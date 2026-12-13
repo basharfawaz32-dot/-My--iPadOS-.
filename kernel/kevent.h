@@ -11,6 +11,8 @@
 namespace idroid::kevent {
 
 trap::Sys kqueue_create();
+// Register the process's NECP notification source on the existing epoll thread.
+bool watch_network(int fd);
 void socket_connecting(int fd);
 // Before close or replacement: leave fd intact if moving an internal watch fails.
 int fd_closed(int fd);

@@ -55,8 +55,10 @@ pid_t fork_guest() {
   hostlink::volume_before_fork();
   torch::before_fork();
   hostlink::torch_before_fork();
+  trap::necp_before_fork();
   pid_t child = ::fork();
   const int saved_errno = errno;
+  trap::necp_after_fork(child == 0);
   hostlink::torch_after_fork(child == 0);
   torch::after_fork(child == 0);
   hostlink::volume_after_fork(child == 0);
@@ -835,6 +837,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     trap::reset_sync_after_fork();
     guest_signals_on_fork(current_thread());
   }
+  trap::necp_on_exec();
   // File actions.
   bool keep[1025] = {};
   if (fa) {
@@ -884,6 +887,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     guest_signals_set_mask(current_thread(), sigmask);
   }
   if (setexec) note_exec();
+  trap::necp_resume();
   exec_image(gpath, argv, envp);
 }
 
@@ -969,6 +973,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   char** envp = copy_strings(a[2], added, nadded);
   // Other threads of the old image end with it (exec keeps only the calling thread).
   threads::kill_others();
+  trap::necp_on_exec();
   threads::reset_after_fork();
   kevent::reset_after_fork();
   gpu::reset_after_fork();
@@ -976,6 +981,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   iokit::reset_after_fork();
   trap::reset_sync_after_fork();
   note_exec();
+  trap::necp_resume();
   exec_image(path_copy, argv, envp);
 }
 
