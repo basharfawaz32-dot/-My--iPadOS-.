@@ -356,6 +356,10 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   ThreadHost* th = current_thread();
   if (!th) th = thread_prepare();
   th->host_tid = static_cast<int32_t>(gettid());
+  if (th->thread_port && ipc::kobject_of(th->thread_port) == mig::Kobj::kThread) {
+    ipc::kobject_destroy(th->thread_port);
+    ipc::port_deallocate(th->thread_port);
+  }
   th->thread_port = ipc::kobject_port(mig::Kobj::kThread, 0);
   th->reply_port = 0;
   // An execve's call does not return to the old image: the thread is in no call.
@@ -415,9 +419,8 @@ void on_exit(int status) {
 // DNS daemons), active camera capture, and foreground apps are never shed.
 int32_t memorystatus_level() { return g ? g->mem_level.load() : 80; }
 
-namespace {
-
-bool protected_daemon(const char* path) {
+bool is_protected_daemon(const char* path) {
+  if (!path || !*path) return false;
   static constexpr std::string_view kProtectedPaths[] = {
       "/usr/libexec/idroid-installd",
       "/usr/libexec/idroid-dns",
@@ -426,8 +429,8 @@ bool protected_daemon(const char* path) {
   const std::string_view p(path);
   for (std::string_view prot : kProtectedPaths)
     if (p == prot) return true;
-  // Core system daemons matching fwprep's launchdCoreKeepLabels set, matched by
-  // full executable basename rather than 16-byte truncated p.comm (which would
+  // Core system daemons matching fwprep's launchdCoreKeepLabels and macCoreDaemons sets,
+  // matched by full executable basename rather than 16-byte truncated p.comm (which would
   // truncate containermanagerd, iconservicesagent, MobileFileIntegrity, etc.).
   const size_t slash = p.rfind('/');
   const std::string_view base = slash == std::string_view::npos ? p : p.substr(slash + 1);
@@ -443,11 +446,18 @@ bool protected_daemon(const char* path) {
       "PerfPowerServices",    "seld",                "aonsensed",        "dhcp6d",
       "sntpd",                "ClarityBoard",        "checkerboard",     "idroid-installd",
       "idroid-dns",           "cameracaptured",
+      // macOS core session, input, display, directory, and sandbox daemons.
+      "WindowServer",         "hidd",                "opendirectoryd",   "diskarbitrationd",
+      "logind",               "loginwindow",         "coreaudiod",       "iconservicesd",
+      "launchservicesd",      "coreservicesd",       "secinitd",         "coreauthd",
+      "amfid",                "pboard",              "xpcproxy",
   };
   for (std::string_view k : kCore)
     if (base == k) return true;
   return false;
 }
+
+namespace {
 
 void shed_under_pressure() {
   static std::atomic<int64_t> last_ns{0};
@@ -494,7 +504,7 @@ void shed_under_pressure() {
       int tier;
       if (gp.find(".appex/") != std::string_view::npos)
         tier = 0;  // on-demand extension: shed first, restarted when asked again
-      else if (severe && !protected_daemon(p.path) &&
+      else if (severe && !is_protected_daemon(p.path) &&
                gp.find(".app/") == std::string_view::npos &&
                (gp.starts_with("/usr/libexec/") || gp.starts_with("/System/Library/")))
         tier = 1;  // a non-core system daemon binary, never an app or protected daemon
@@ -894,13 +904,10 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
           memcpy(&oflag, act + 8, 4);
           memcpy(&mode, act + 12, 2);
           char hp[path::kMax];
-          bool nofollow = false;
-          if (path::resolve(reinterpret_cast<const char*>(act + 14), !(oflag & d::O_NOFOLLOW_), hp, nullptr,
-                            nullptr, &nofollow) == 0) {
-            int lflags = d::open_flags_to_linux(oflag);
-            // A file opened by a spawn's action carries the guest's "/.nofollow/" prefix the
-            // same way open(2) does: the link itself is meant, so the host must not follow it.
-            if (nofollow) lflags |= O_NOFOLLOW;
+          const char* gpth = reinterpret_cast<const char*>(act + 14);
+          if (path::resolve(gpth, !(oflag & (d::O_NOFOLLOW_ | d::O_SYMLINK_)), hp) == 0) {
+            int lflags = d::open_flags_to_linux(oflag, hp);
+            if (path::has_nofollow_prefix(gpth)) lflags |= O_NOFOLLOW;
             int nfd = open(hp, lflags, mode);
             if (nfd >= 0 && nfd != fd) {
               if (dup2(nfd, fd) >= 0) {
@@ -924,7 +931,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
           break;
         }
         case 3: { int fl = fcntl(fd, F_GETFD); if (fl >= 0) fcntl(fd, F_SETFD, fl & ~FD_CLOEXEC); break; }
-        case 5: path::chdir(reinterpret_cast<const char*>(act + 8)); break;  // CHDIR
+        case 5:  // CHDIR
+          if (path::chdir(reinterpret_cast<const char*>(act + 8)) == 0) set_cwd(path::cwd());
+          break;
         default: ILOG(kMissing, "posix_spawn file action %d", type); break;
       }
     }
@@ -979,7 +988,8 @@ trap::Sys fork() {
     p.coalition_id[0] = self().coalition_id[0] ? self().coalition_id[0] : 1;
     p.coalition_id[1] = self().coalition_id[1] ? self().coalition_id[1] : 2;
     p.start_abstime = commpage::absolute_time();
-    snprintf(p.cwd, sizeof p.cwd, "%s", self().cwd[0] ? self().cwd : "/");
+    const char* cur_cwd = path::cwd();
+    snprintf(p.cwd, sizeof p.cwd, "%s", (cur_cwd && cur_cwd[0]) ? cur_cwd : "/");
     p.sandboxed = self().sandboxed;
     memcpy(p.container, self().container, sizeof p.container);
     p.task = slot;
@@ -1182,23 +1192,24 @@ int filter_pids(int type, uint32_t arg, int32_t (&out)[kMaxProcs]) {
   return n;
 }
 
-// Sum non-PROT_NONE mappings inside [vm::kGuestLo, vm::kGuestHi) so virtual memory
-// metrics reflect guest allocations rather than ikernel's 92 GiB PROT_NONE reservation.
+// Sum non-PROT_NONE mappings inside [vm::kGuestLo, vm::guest_hi()) so virtual memory
+// metrics reflect guest allocations rather than ikernel's PROT_NONE reservation.
 uint64_t guest_vsize(int host_pid) {
   if (host_pid <= 0) return 0;
   char path[64], line[512];
   snprintf(path, sizeof path, "/proc/%d/maps", host_pid);
   FILE* f = fopen(path, "re");
   if (!f) return 0;
+  const uint64_t ghi = vm::guest_hi();
   uint64_t total = 0;
   while (fgets(line, sizeof line, f)) {
     unsigned long long lo = 0, hi = 0;
     char perm[8] = {};
     if (sscanf(line, "%llx-%llx %7s", &lo, &hi, perm) != 3) continue;
     if (perm[0] == '-' && perm[1] == '-' && perm[2] == '-') continue;
-    if (hi <= vm::kGuestLo || lo >= vm::kGuestHi) continue;
+    if (hi <= vm::kGuestLo || lo >= ghi) continue;
     uint64_t a = lo < vm::kGuestLo ? vm::kGuestLo : lo;
-    uint64_t b = hi > vm::kGuestHi ? vm::kGuestHi : hi;
+    uint64_t b = hi > ghi ? ghi : hi;
     if (b > a) total += b - a;
   }
   fclose(f);

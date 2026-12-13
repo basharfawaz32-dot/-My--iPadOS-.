@@ -559,7 +559,7 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         int hp = proc::host_pid_of(pids[i]);
         if (hp <= 0) continue;
         uint8_t task[96] = {};
-        task_counters(hp, task);
+        task_counters(hp, task, false);
         uint64_t u = 0, s = 0;
         memcpy(&u, task + 16, 8);
         memcpy(&s, task + 24, 8);

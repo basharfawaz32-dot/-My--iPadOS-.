@@ -46,7 +46,7 @@ time_t g_start = time(nullptr);
 // Darwin sys/proc_info.h, proc_taskinfo. Linux /proc/PID/stat fields 14,
 // 15, 20 and 24 are CPU ticks, thread count and resident pages. Skip comm
 // through its last ')' since executable names may contain spaces and ')'.
-void task_counters(int hp, uint8_t (&b)[96]) {
+void task_counters(int hp, uint8_t (&b)[96], bool want_vsize) {
   if (hp <= 0) return;
   static const long clk_tck = sysconf(_SC_CLK_TCK);
   static const long page_size = sysconf(_SC_PAGESIZE);
@@ -69,7 +69,7 @@ void task_counters(int hp, uint8_t (&b)[96]) {
   const uint64_t hz = static_cast<uint64_t>(clk_tck);
   const uint64_t freq = commpage::frequency();
   uint64_t rsz = static_cast<uint64_t>(pages) * static_cast<uint64_t>(page_size);
-  uint64_t gv = proc::guest_vsize(hp);
+  uint64_t gv = want_vsize ? proc::guest_vsize(hp) : 0;
   uint64_t values[] = {gv ? gv : rsz, rsz, user * freq / hz, system * freq / hz};
   memcpy(b, values, sizeof values);
   uint32_t faults[] = {static_cast<uint32_t>(minor + major), static_cast<uint32_t>(major)};
@@ -352,7 +352,7 @@ Sys proc_info(Ctx&, const uint64_t* a) {
             char perm[8] = {};
             int consumed = 0;
             if (sscanf(line, "%llx-%llx %7s %llx %*x:%*x %*u%n", &lo, &hi, perm, &off, &consumed) != 4) continue;
-            if (hi <= vm::kGuestLo || lo >= vm::kGuestHi) continue;
+            if (hi <= vm::kGuestLo || lo >= vm::guest_hi()) continue;
             if (flavor != 23 && hi <= want) continue;
             if (perm[0] == '-' && perm[1] == '-' && perm[2] == '-') continue;
             const char* p = line + consumed;
@@ -488,15 +488,15 @@ Sys proc_info(Ctx&, const uint64_t* a) {
           int hdom = 0;
           socklen_t slen = sizeof hdom;
           if (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &hdom, &slen) == 0) {
-            if (hdom == AF_UNIX) { family = 1; kind = 4 /*SOCKINFO_UN*/; }
-            else if (hdom == AF_INET) { family = 2; kind = 2 /*SOCKINFO_IN*/; }
-            else if (hdom == AF_INET6) { family = 30; kind = 2 /*SOCKINFO_IN*/; }
+            if (hdom == AF_UNIX) { family = 1; kind = 3 /*SOCKINFO_UN*/; }
+            else if (hdom == AF_INET) { family = 2; kind = 1 /*SOCKINFO_IN*/; }
+            else if (hdom == AF_INET6) { family = 30; kind = 1 /*SOCKINFO_IN*/; }
           }
           slen = sizeof stype;
           if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &slen) != 0) stype = 0;
           slen = sizeof proto;
           if (getsockopt(fd, SOL_SOCKET, SO_PROTOCOL, &proto, &slen) != 0) proto = 0;
-          if (kind == 2 && stype == SOCK_STREAM) kind = 3;  // SOCKINFO_TCP
+          if (kind == 1 && stype == SOCK_STREAM) kind = 2;  // SOCKINFO_TCP
         }
         memcpy(b + 24 + 152, &stype, 4);   // soi_type
         memcpy(b + 24 + 156, &proto, 4);   // soi_protocol
@@ -533,7 +533,7 @@ Sys proc_info(Ctx&, const uint64_t* a) {
       if (!can_inspect(pid, caller)) return Sys::fail(d::EPERM_);
       uint64_t usage[58] = {};
       uint8_t task[96] = {};
-      task_counters(hp, task);
+      task_counters(hp, task, false);
       memcpy(usage + 2, task + 16, 16);  // user and system time in Mach ticks
       memcpy(usage + 6, task + 56, 4);   // pageins
       proc::Memory m{};
