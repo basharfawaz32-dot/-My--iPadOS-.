@@ -30,6 +30,7 @@
 #include "commpage.h"
 #include "fileport.h"
 #include "hostlink.h"
+#include "identity.h"
 #include "iokit.h"
 #include "torch.h"
 #include "darwin.h"
@@ -283,8 +284,16 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   if (!strcmp(host_path, "/dev/idroid-haptic")) return open_haptic(lflags);
   if (!strcmp(host_path, hostlink::kAudioDevice)) {
     // The speaker is the audio server's alone: the volume link's owner is whoever holds it,
-    // so nothing else may hold it first.
-    if (strcmp(g_exe_path, "/usr/libexec/audiomxd")) return Sys::fail(d::EPERM_);
+    // so nothing else may hold it first. On macOS 15+, CoreAudio hosts third-party HAL plug-ins
+    // out-of-process in com.apple.audio.Core-Audio-Driver-Service.helper.
+    static constexpr const char* kMacDriverHelper =
+        "/System/Library/Frameworks/CoreAudio.framework/Versions/A/XPCServices/"
+        "com.apple.audio.Core-Audio-Driver-Service.helper.xpc/Contents/MacOS/"
+        "com.apple.audio.Core-Audio-Driver-Service.helper";
+    bool allowed = identity::mac()
+                       ? (!strcmp(g_exe_path, "/usr/sbin/coreaudiod") || !strcmp(g_exe_path, kMacDriverHelper))
+                       : !strcmp(g_exe_path, "/usr/libexec/audiomxd");
+    if (!allowed) return Sys::fail(d::EPERM_);
     return host(hostlink::audio_open(lflags & O_CLOEXEC));
   }
   if (!strcmp(host_path, hostlink::kVolumeDevice)) return host(hostlink::volume_open(lflags & O_CLOEXEC));
