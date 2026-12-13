@@ -60,7 +60,8 @@ final class Gpu {
         SAFE(R.string.settings_turnip_safe, "TU_DEBUG=noubwc"),
         UBWC_HINT(R.string.settings_turnip_ubwc_hint, "TU_DEBUG=", "FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1"),
         UBWC(R.string.settings_turnip_ubwc, "TU_DEBUG="),
-        SYSMEM(R.string.settings_turnip_sysmem, "TU_DEBUG=sysmem,noubwc");
+        SYSMEM(R.string.settings_turnip_sysmem, "TU_DEBUG=sysmem,noubwc"),
+        LINEAR_DISPLAY(R.string.settings_turnip_linear_display, "TU_DEBUG=noubwc");
 
         private static final String PREF = "turnip_mode";
         final int label;
@@ -207,15 +208,14 @@ final class Gpu {
     }
 
     /**
-     * The drivers to try, in order: false for the device's own, true for Turnip. Turnip only
-     * where the package carries it; first if it worked last or macOS lost the system GPU early, with
-     * this package and this system (`home`'s record, stamped: an update of either can change
-     * which driver takes the device, the device's own first again then; none given: the device's
-     * own first).
+     * The drivers to try, in order: false for the device's own, true for Turnip when bundled.
+     * Linear display mode tries Turnip first. Automatic selection uses the boot record for this
+     * installation and system build. A stale or absent record tries the device's own driver first.
      */
     private static List<Boolean> drivers(Context c, File home) {
         boolean carried = carriesTurnip(c);
-        boolean preferTurnip = carried && home != null && preferTurnip(home, stamp(c), Device.current(c));
+        boolean preferTurnip = carried && (TurnipMode.current(c) == TurnipMode.LINEAR_DISPLAY
+                || (home != null && preferTurnip(home, stamp(c), Device.current(c))));
         List<Boolean> order = new ArrayList<>();
         order.add(preferTurnip);
         if (carried) order.add(!preferTurnip);
@@ -246,14 +246,16 @@ final class Gpu {
     private static List<String> driver(Context c, boolean turnip) {
         List<String> o = new ArrayList<>();
         if (!turnip) return o;
-        for (String env : TurnipMode.current(c).env) Collections.addAll(o, "--env", env);
+        TurnipMode mode = TurnipMode.current(c);
+        for (String env : mode.env) Collections.addAll(o, "--env", env);
+        if (mode == TurnipMode.LINEAR_DISPLAY) o.add("--linear-display");
         Collections.addAll(o, "--driver", c.getApplicationInfo().nativeLibraryDir);
         return o;
     }
 
-    /** Records the driver that took the device, with this package's and this system's stamp. */
+    /** Records the automatic selection so leaving linear display mode restores that preference. */
     private static void remember(Context c, File home, boolean turnip) {
-        if (home == null) return;
+        if (home == null || TurnipMode.current(c) == TurnipMode.LINEAR_DISPLAY) return;
         String record = (turnip ? "turnip" : "system") + "\n" + stamp(c) + "\n";
         try (OutputStream out = new FileOutputStream(new File(home, DRIVER))) {
             out.write(record.getBytes(java.nio.charset.StandardCharsets.UTF_8));

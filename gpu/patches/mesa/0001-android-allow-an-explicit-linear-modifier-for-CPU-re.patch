@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: citrine <111177829+ci-r@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 21:55:22 +0530
+Subject: [PATCH] android: allow an explicit linear modifier for CPU-readable
+ swapchain buffers
+
+When the allocator path cannot report a DRM modifier, an app that deliberately requests CPU-readable linear scanout can opt into using the reported row pitch with a linear layout. Preserve known modifiers and AHardwareBuffer imports.
+
+Upstream-Status: Pending
+Signed-off-by: citrine <111177829+ci-r@users.noreply.github.com>
+---
+ src/vulkan/runtime/vk_android.c | 15 +++++++++++++--
+ 1 file changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/src/vulkan/runtime/vk_android.c b/src/vulkan/runtime/vk_android.c
+index 11b856410967c0761a23d0dae510fd96104fbe0c..7cb4169de6dabf52ce66c7a87412763467dafaa3 100644
+--- a/src/vulkan/runtime/vk_android.c
++++ b/src/vulkan/runtime/vk_android.c
+@@ -41,6 +41,7 @@
+ #include "util/libsync.h"
+ #include "util/log.h"
+ #include "util/os_file.h"
++#include "util/u_debug.h"
+ #include "util/u_gralloc/u_gralloc.h"
+ 
+ #include <hardware/gralloc.h>
+@@ -317,8 +318,18 @@ vk_android_get_anb_layout(
+       .pixel_stride = native_buffer->stride,
+    };
+ 
+-   return vk_gralloc_to_drm_explicit_layout(&gr_handle, out,
+-                                            out_layouts, max_planes);
++   VkResult result = vk_gralloc_to_drm_explicit_layout(&gr_handle, out,
++                                                       out_layouts, max_planes);
++   /* An application that has requested linear gralloc swapchain buffers can
++    * supply the missing modifier when the stub gralloc backend cannot read it.
++    * Keep allocator-provided layouts and AHardwareBuffer imports untouched.
++    */
++   if (result == VK_SUCCESS && out->drmFormatModifier == DRM_FORMAT_MOD_INVALID &&
++       (native_buffer->usage3 & GRALLOC_USAGE_SW_READ_MASK) &&
++       debug_get_bool_option("MESA_ANDROID_ASSUME_LINEAR_SWAPCHAIN", false))
++      out->drmFormatModifier = DRM_FORMAT_MOD_LINEAR;
++
++   return result;
+ }
+ 
+ VkResult

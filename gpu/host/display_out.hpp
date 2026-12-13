@@ -43,8 +43,13 @@ class DisplayOut {
   // `say` writes a line of the host's log.
   explicit DisplayOut(void (*say)(const char* fmt, ...)) : say_(say) {}
 
-  bool start(uint32_t width, uint32_t height, const std::string& relay) {
+  bool start(uint32_t width, uint32_t height, const std::string& relay, bool linear) {
     width_ = width, height_ = height, relay_ = relay;
+    if (linear) {
+      // Make gralloc allocate a CPU-readable buffer. The display still passes its handle and fence.
+      usage_ |= AHARDWAREBUFFER_USAGE_CPU_READ_RARELY;
+      say_("the display: requested linear buffers");
+    }
     reader_ = make_reader(&window_);
     if (!reader_) return false;
     std::thread([this] { link_loop(); }).detach();
@@ -76,10 +81,9 @@ class DisplayOut {
   const GetId get_id_ = reinterpret_cast<GetId>(dlsym(RTLD_DEFAULT, "AHardwareBuffer_getId"));
 
   AImageReader* make_reader(ANativeWindow** window) {
-    const uint64_t usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
     AImageReader* reader = nullptr;
     media_status_t result = AImageReader_newWithUsage(static_cast<int32_t>(width_), static_cast<int32_t>(height_),
-                                                      AIMAGE_FORMAT_RGBA_8888, usage, kImages, &reader);
+                                                      AIMAGE_FORMAT_RGBA_8888, usage_, kImages, &reader);
     if (result != AMEDIA_OK || !reader) {
       say_("the display: no image reader (%d)", result);
       return nullptr;
@@ -390,6 +394,7 @@ class DisplayOut {
 
   void (*say_)(const char* fmt, ...);
   uint32_t width_ = 0, height_ = 0;
+  uint64_t usage_ = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
   std::string relay_;
   ANativeWindow* window_ = nullptr;  // initial window, for graphics device creation only
 

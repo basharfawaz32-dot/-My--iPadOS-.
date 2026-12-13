@@ -32,7 +32,7 @@ same thing as adb's shell user, for development.
 
 | Path | What |
 | --- | --- |
-| `gpu/patches/` | this tree's changes to the two upstream sources, each against one commit, a series of patches for each, one change a patch: `reims-vgpu/` (the library's Android port, its Android window, the bundle's iOS changes) and `metal2vulkan/` (driver workarounds, the floor's optional features, the XR10 blends). `reims-vgpu/prepare.sh` runs `android-as-linux.py`, the mechanical first step of the port, on the pinned commit before the series: the patches hold only what was written by hand ([The patches](#the-patches)) |
+| `gpu/patches/` | patch series against the pinned upstream sources: `reims-vgpu/` (the Android port and iOS bundle), `metal2vulkan/` (driver workarounds, optional features, XR10 blends), and `mesa/` (Turnip's Android swapchain import). `reims-vgpu/prepare.sh` runs `android-as-linux.py` on the pinned commit before applying the series ([The patches](#the-patches)) |
 | `gpu/sources.lock` | the upstream sources and the commit of each this tree is made against |
 | `gpu/host/` | `gpu-host`, and `vulkan_shim.c`, the Vulkan loader of a host given `--driver` (Turnip through libadrenotools, [docs/gpu/adreno-740-turnip.md](../docs/gpu/adreno-740-turnip.md)) |
 | `gpu/bundle/compat/` | what the iOS SDK lacks for the bundle's build: a few headers, and the link stub of the private IOGPU framework; `watch/`: two constants of Metal that watchOS's does not export, for the watch's bundle (the same objects linked once more and marked as watchOS's, `build/gpu/bundle-watch`, which `build-apk.sh` packs as `assets/gpu-watch`) |
@@ -94,6 +94,12 @@ device's own driver first again). The `driver` part needs Meson, Python's mako, 
 bison, glslangValidator and CMake; `TURNIP=FILE` takes a `libvulkan_freedreno.so` built elsewhere,
 with `TURNIP_NOTICES=FILE`, its notices (its Mesa, and the copyright notices and terms of what is
 built into it).
+
+On a Poco F5 with full-screen Turnip scanlines, **Settings → Turnip GPU Mode → Prefer Turnip
+(linear display buffers)** selects Turnip at the next boot and requests CPU-readable gralloc
+swapchain buffers. The patched Turnip uses a linear layout when the allocator metadata supplies no
+modifier. The display link still sends buffer handles and fences. See the [Adreno 725
+investigation](../docs/gpu/adreno-740-turnip.md#adreno-725-linear-display-buffers) for the diagnosis.
 
 Where the host does not start (no GPU the library takes, a package built without
 `build/gpu`), the app boots iOS on the CPU as before. An empty file `no-gpu` in the

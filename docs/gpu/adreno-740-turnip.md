@@ -116,6 +116,28 @@ TU_DEBUG=
 FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1
 ```
 
+## Adreno 725 linear display buffers
+
+On a Poco F5 (`marblein`, SM7475, EvoX Android 17), Turnip's normal display path showed
+full-screen scanlines. A frame read back through the panel link showed a clean Control Center. For
+one 1170 × 2532 RGBA8 swapchain, SurfaceFlinger reported a linear, uncompressed buffer with a
+1216-pixel stride. `TU_DEBUG=noubwc,layout` showed Turnip treating the buffer as tiled at the same
+4864-byte row pitch. The gralloc handle lacks the legacy Qualcomm magic that Mesa's fallback uses
+to identify the modifier. Disabling UBWC by itself still permits tiled images.
+
+The linear display mode requests CPU-readable buffers from gralloc and sets
+`MESA_ANDROID_ASSUME_LINEAR_SWAPCHAIN=1` for the bundled Turnip. The Mesa patch supplies a linear
+modifier only for CPU-readable native swapchain buffers whose modifier is unknown. Guest textures
+and IOSurface allocations keep their usual layouts. Known gralloc modifiers are used as reported.
+The native buffer still reaches SurfaceFlinger through the display link. This mode tries Turnip
+first and leaves the remembered automatic driver selection available when the mode is turned off.
+On the Poco F5, the patched driver reported linear swapchain images at the same row pitch. The
+Home Screen and Control Center were clear, and during repeated Home Screen swipes the display link
+delivered up to 107 frames in 1.01 seconds, with zero drops in the measured windows.
+
+The Qualcomm `0800.70` driver also showed rainbow artifacts and heap placement refusals with both
+display paths on this device. The layout change applies to the Turnip scanlines.
+
 ## Tested
 
 On the test phone above, with the package's Turnip (Mesa `fe24cba`, `scripts/build-gpu.sh driver`):
