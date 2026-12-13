@@ -395,8 +395,15 @@ final class Gpu {
         // Settings' refresh rate lowers that rate, for this boot, the same way: the guest then
         // paces its frames at the limit and PanelView asks the panel for its reported rate.
         float allowed = allowedRate(c, false);
-        int limit = RefreshMode.current(c).hz;
+        RefreshMode mode = RefreshMode.current(c);
+        int limit = mode.hz;
         if (limit > 0 && allowed > limit) allowed = limit;
+        // 120 Hz is the screen's own mode near it (a 119.88 Hz panel runs that, not 120), so the
+        // guest's beat and the window's request name the same rate.
+        if (mode == RefreshMode.HZ120) {
+            float fast = rate120(c);
+            if (fast > 0) allowed = fast;
+        }
         if (allowed >= 10) Collections.addAll(o, "--refresh", String.valueOf(Math.round(allowed)));
         return o;
     }
@@ -408,6 +415,7 @@ final class Gpu {
      */
     enum RefreshMode {
         AUTO(R.string.settings_refresh_auto, R.string.settings_refresh_auto_detail, 0),
+        HZ120(R.string.settings_refresh_120, R.string.settings_refresh_120_detail, 120),
         HZ60(R.string.settings_refresh_60, R.string.settings_refresh_60_detail, 60),
         HZ30(R.string.settings_refresh_30, R.string.settings_refresh_30_detail, 30);
 
@@ -436,6 +444,31 @@ final class Gpu {
         void save(Context c) {
             c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit().putString(PREF, name()).apply();
         }
+    }
+
+    /**
+     * The screen's rate near 120 Hz at its current resolution, under the system's peak: Settings
+     * offers 120 Hz on such a screen beside the rest, and the panel asks the window for that rate.
+     * The display's own modes say so, so any phone with such a mode has it; every other screen
+     * keeps the three rates it had. 0 where there is none.
+     */
+    static float rate120(Context c) {
+        Display d = c.getSystemService(DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY);
+        if (d == null) return 0;
+        Display.Mode now = d.getMode();
+        java.util.List<Float> at = new ArrayList<>();
+        for (Display.Mode m : d.getSupportedModes())
+            if (m.getPhysicalWidth() == now.getPhysicalWidth()
+                    && m.getPhysicalHeight() == now.getPhysicalHeight())
+                at.add(m.getRefreshRate());
+        float[] rates = new float[at.size()];
+        for (int i = 0; i < rates.length; i++) rates[i] = at.get(i);
+        return RefreshRates.near120(rates, Settings.System.getFloat(c.getContentResolver(), "peak_refresh_rate", 0));
+    }
+
+    /** Whether Settings offers 120 Hz here: a mode near it, at this resolution, under the peak. */
+    static boolean offers120Hz(Context c) {
+        return rate120(c) > 0;
     }
 
     /**
