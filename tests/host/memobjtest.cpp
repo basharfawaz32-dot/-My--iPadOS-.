@@ -107,7 +107,12 @@ int port_deallocate(uint32_t name) {
 namespace vm {
 bool is_free(uint64_t, uint64_t) { return true; }
 bool make_shareable(uint64_t, uint64_t, int) { return false; }
-int map_anon(uint64_t*, uint64_t, uint64_t, uint32_t, int) { return 3; }
+int map_anon(uint64_t* addr, uint64_t len, uint64_t, uint32_t flags, int prot) {
+  if (!addr || !*addr || (flags & 1)) return 3;
+  void* r = mmap(reinterpret_cast<void*>(*addr), round_up(len), prot,
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+  return r == MAP_FAILED ? 3 : 0;
+}
 void mark(uint64_t, uint64_t, bool) {}
 void note_ro_cache_write(uint64_t, uint64_t) {}
 void release(uint64_t addr, uint64_t len) {
@@ -559,6 +564,97 @@ int main() {
     vm::release(src_va, cow_len);
     vm::release(dst_va, cow_len);
     vm::release(unmapped_va, vm::kPage);
+  }
+
+  // 10. Sub-range shared memory entries (CoreAudio ring-buffer pattern): making a shared
+  //     entry from an interior slice of an already-shared mapping must return a view into the
+  //     same backing file at the slice's offset without overwriting/severing the original
+  //     mapping; parent-based sub-range entries and remote mappings must honor the base offset.
+  {
+    const uint64_t full_len = 4 * vm::kPage;
+    const uint64_t src_va = 0x400300000ull;
+    const uint64_t peer_va = 0x400340000ull;
+    const uint64_t ring1_va = 0x400380000ull;
+    const uint64_t ring2_va = 0x400390000ull;
+    const uint64_t child_va = 0x4003a0000ull;
+
+    void* src = mmap(reinterpret_cast<void*>(src_va), full_len, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    if (src == MAP_FAILED) fatal("mmap sub-range test failed");
+    memset(src, 0x11, full_len);
+
+    uint64_t sz = full_len;
+    uint32_t full_port = 0;
+    check(memobj::make_entry(&sz, src_va, PROT_READ | PROT_WRITE, 0, &full_port) == 0 && full_port != 0,
+          "sub-range: make full shared entry");
+
+    uint64_t full_eid = 0;
+    ipc::kobject_of(full_port, &full_eid);
+    uint64_t mapped_peer = peer_va;
+    check(memobj::map_entry(full_eid, &mapped_peer, full_len, 0, 0, 0, false, PROT_READ | PROT_WRITE) == 0,
+          "sub-range: map full entry in peer");
+
+    // Extract interior page [src_va + 2*kPage, src_va + 3*kPage) as a shared entry.
+    uint64_t sub_sz = vm::kPage;
+    uint32_t sub_port = 0;
+    check(memobj::make_entry(&sub_sz, src_va + 2 * vm::kPage, PROT_READ | PROT_WRITE, 0, &sub_port) == 0 &&
+              sub_port != 0,
+          "sub-range: make interior shared view");
+
+    uint64_t sub_eid = 0;
+    ipc::kobject_of(sub_port, &sub_eid);
+    uint64_t r1 = ring1_va, r2 = ring2_va;
+    check(memobj::map_entry(sub_eid, &r1, vm::kPage, 0, 0, 0, false, PROT_READ | PROT_WRITE) == 0 &&
+              memobj::map_entry(sub_eid, &r2, vm::kPage, 0, 0, 0, false, PROT_READ | PROT_WRITE) == 0,
+          "sub-range: double-map interior view");
+
+    auto* p_src = reinterpret_cast<volatile uint8_t*>(src_va + 2 * vm::kPage);
+    auto* p_peer = reinterpret_cast<volatile uint8_t*>(peer_va + 2 * vm::kPage);
+    auto* p_r1 = reinterpret_cast<volatile uint8_t*>(ring1_va);
+    auto* p_r2 = reinterpret_cast<volatile uint8_t*>(ring2_va);
+
+    p_peer[64] = 0xCA;
+    check(p_src[64] == 0xCA && p_r1[64] == 0xCA && p_r2[64] == 0xCA,
+          "sub-range: peer write visible in original mapping and both ring views");
+
+    p_r2[128] = 0x55;
+    check(p_peer[128] == 0x55 && p_src[128] == 0x55 && p_r1[128] == 0x55,
+          "sub-range: ring view write visible in peer and original mapping");
+
+    // Parent-based sub-range entry at non-zero offset (page 3).
+    uint64_t child_sz = vm::kPage;
+    uint32_t child_port = 0;
+    check(memobj::make_entry(&child_sz, 3 * vm::kPage, PROT_READ | PROT_WRITE, full_port, &child_port) == 0 &&
+              child_port != 0,
+          "sub-range: make parent-based child entry with offset");
+    uint64_t child_eid = 0;
+    ipc::kobject_of(child_port, &child_eid);
+    uint64_t cva = child_va;
+    check(memobj::map_entry(child_eid, &cva, vm::kPage, 0, 0, 0, false, PROT_READ | PROT_WRITE) == 0,
+          "sub-range: map parent-based child entry");
+    auto* p_child = reinterpret_cast<volatile uint8_t*>(child_va);
+    auto* p_peer3 = reinterpret_cast<volatile uint8_t*>(peer_va + 3 * vm::kPage);
+    p_child[32] = 0x7E;
+    check(p_peer3[32] == 0x7E, "sub-range: parent-based child view shares page 3 with parent");
+
+    // Remote map of sub-range view must resolve backing + base offset.
+    uint64_t rem_va = 0;
+    check(memobj::map_entry_remote(1, sub_eid, &rem_va, vm::kPage, 0, 0, 0, false, PROT_READ | PROT_WRITE) == 0,
+          "sub-range: remote map interior view");
+    auto* p_rem = reinterpret_cast<volatile uint8_t*>(rem_va);
+    check(p_rem[64] == 0xCA && p_rem[128] == 0x55, "sub-range: remote map reads live shared bytes at offset");
+    p_rem[192] = 0x9B;
+    check(p_peer[192] == 0x9B, "sub-range: remote map write visible in peer");
+
+    unmap_backing(rem_va, vm::kPage);
+    vm::release(child_va, vm::kPage);
+    vm::release(ring2_va, vm::kPage);
+    vm::release(ring1_va, vm::kPage);
+    vm::release(peer_va, full_len);
+    vm::release(src_va, full_len);
+    ipc::port_deallocate(child_port);
+    ipc::port_deallocate(sub_port);
+    ipc::port_deallocate(full_port);
   }
 
   cleanup_dir(path::g_shm_dir);
