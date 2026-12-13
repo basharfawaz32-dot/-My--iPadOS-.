@@ -23,6 +23,17 @@ final class PanelSettings {
         return SHOW_BUTTON.equals(key) || UPSTREAM_SHOW_BUTTON.equals(key);
     }
 
+    static boolean buttonOnRight(SharedPreferences prefs) {
+        if (prefs.contains("button-x")) return prefs.getFloat("button-x", 1f) >= .5f;
+        if (prefs.contains("button-right")) return prefs.getBoolean("button-right", true);
+        return prefs.getBoolean("quick-actions-right", true);
+    }
+
+    static float buttonHeight(SharedPreferences prefs) {
+        if (prefs.contains("button-height")) return prefs.getFloat("button-height", .55f);
+        return prefs.getFloat("quick-actions-height", .55f);
+    }
+
     static SharedPreferences prefs(Context c) {
         return c.getSharedPreferences("panel", Context.MODE_PRIVATE);
     }

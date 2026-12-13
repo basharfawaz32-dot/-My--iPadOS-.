@@ -41,6 +41,7 @@ public final class MainActivity extends Activity {
     private volatile long guestAt;   // when iOS's last came
     private PanelView panel;
     private GuestQuickActions quickActions;
+    private QuickButton floatingButton;
     private HomeReady homeReady;
     private Kernel.EndListener end;  // Kernel.onEnd while this activity is the one
     private boolean watch;
@@ -477,6 +478,8 @@ public final class MainActivity extends Activity {
     @Override
     public void onPictureInPictureModeChanged(boolean small, android.content.res.Configuration config) {
         super.onPictureInPictureModeChanged(small, config);
+        if (floatingButton != null) floatingButton.setActive(resumed && !small);
+        if (small && quickActions != null) quickActions.close();
         if (panel == null) return;
         // The panel and audio stay connected until onStop. Release capture while minimized.
         if (small) {
@@ -497,6 +500,7 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         resumed = true;
+        if (floatingButton != null) floatingButton.setActive(!isInPictureInPictureMode());
         if (panel != null && !isInPictureInPictureMode()) openCameraLink();
         updatePip();
         WindowBrightness.apply(this);
@@ -507,6 +511,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onPause() {
         resumed = false;
+        if (floatingButton != null) floatingButton.setActive(false);
         View decor = getWindow().peekDecorView();
         if (decor != null) decor.removeCallbacks(reapplyImmersive);
         pendingQuickActions = false;
@@ -575,6 +580,10 @@ public final class MainActivity extends Activity {
         int state = GuestPower.state(this);
         if (state != shown) {
             disconnectPanel();
+            if (floatingButton != null) {
+                floatingButton.setActive(false);
+                floatingButton = null;
+            }
             shown = state;
             if (state == GuestPower.ON) {
                 panel = new PanelView(this);
@@ -595,7 +604,15 @@ public final class MainActivity extends Activity {
                     } else {
                         root.addView(pad ? panel.withZoomButton() : panel);
                     }
-                    new QuickButton(root, this::showMenu);
+                    floatingButton = new QuickButton(root, this::showMenu);
+                    if (quickActions != null) {
+                        floatingButton.setOnLongClickListener(v -> {
+                            if (panel == null || !panel.showsIos()) return false;
+                            quickActions.show();
+                            return true;
+                        });
+                    }
+                    floatingButton.setActive(resumed && !isInPictureInPictureMode());
                     if (!pad && hasPip(this)) panel.onLayout(this::updatePip);
                     setContentView(root);
                 }

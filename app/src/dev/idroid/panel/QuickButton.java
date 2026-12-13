@@ -25,7 +25,12 @@ final class QuickButton extends ImageButton {
     private int posX, posY;
     private float downX, downY, fromX, fromY, dragX, dragY, heightFraction;
     private int insetLeft, insetTop, insetRight, insetBottom;
-    private boolean dragging, dockRight;
+    private boolean active, pressing, dragging, dockRight;
+    private final Runnable longPress = () -> {
+        if (!active || !pressing || dragging || !isEnabled()) return;
+        pressing = false;
+        performLongClick();
+    };
 
     private final SharedPreferences.OnSharedPreferenceChangeListener visibilityListener = (prefs, key) -> {
         if (PanelSettings.isButtonVisibility(key)) place();
@@ -40,9 +45,8 @@ final class QuickButton extends ImageButton {
         margin = Math.round(12 * dp);
         slop = ViewConfiguration.get(c).getScaledTouchSlop();
         SharedPreferences prefs = PanelSettings.prefs(c);
-        dockRight = prefs.contains("button-x") ? prefs.getFloat("button-x", 1f) >= .5f
-                : prefs.getBoolean("button-right", true);
-        heightFraction = prefs.getFloat("button-height", .55f);
+        dockRight = PanelSettings.buttonOnRight(prefs);
+        heightFraction = PanelSettings.buttonHeight(prefs);
         setBackgroundColor(Color.TRANSPARENT);
         setImageResource(R.drawable.quick_button);
         setPadding(0, 0, 0, 0);
@@ -60,7 +64,7 @@ final class QuickButton extends ImageButton {
             }
             @Override public void onViewDetachedFromWindow(View v) {
                 prefs.unregisterOnSharedPreferenceChangeListener(visibilityListener);
-                dragging = false;
+                cancelTouch();
                 window.dismiss();
             }
         });
@@ -89,13 +93,23 @@ final class QuickButton extends ImageButton {
     private int maxY(int h) { return Math.max(minY(), h - insetBottom - size - margin); }
     private static int clamp(float pos, int min, int max) { return Math.max(min, Math.min(max, Math.round(pos))); }
 
+    void setActive(boolean active) {
+        this.active = active;
+        place();
+    }
+
+    private void cancelTouch() {
+        removeCallbacks(longPress);
+        pressing = dragging = false;
+    }
+
     private void place() {
-        if (!panel.isAttachedToWindow() || panel.getWidth() == 0 || panel.getHeight() == 0) return;
-        if (!PanelSettings.showButton(PanelSettings.prefs(getContext()))) {
-            dragging = false;
+        if (!active || !PanelSettings.showButton(PanelSettings.prefs(getContext()))) {
+            cancelTouch();
             window.dismiss();
             return;
         }
+        if (!panel.isAttachedToWindow() || panel.getWidth() == 0 || panel.getHeight() == 0) return;
         int w = panel.getWidth(), h = panel.getHeight();
         posX = dragging ? clamp(dragX, minX(), maxX(w)) : dockRight ? maxX(w) : minX();
         posY = clamp(dragging ? dragY : minY() + heightFraction * (maxY(h) - minY()), minY(), maxY(h));
@@ -104,21 +118,32 @@ final class QuickButton extends ImageButton {
     }
 
     @Override public boolean onTouchEvent(MotionEvent e) {
-        if (!isEnabled()) return true;
+        if (!active || !isEnabled()) return true;
         float x = e.getRawX(), y = e.getRawY();
         switch (e.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
                 downX = x; downY = y; fromX = posX; fromY = posY; dragging = false;
+                pressing = true;
+                if (isLongClickable()) postDelayed(longPress, ViewConfiguration.getLongPressTimeout());
                 break;
             case MotionEvent.ACTION_MOVE:
-                if (Math.hypot(x - downX, y - downY) > slop) dragging = true;
+                if (pressing && Math.hypot(x - downX, y - downY) > slop) {
+                    removeCallbacks(longPress);
+                    pressing = false;
+                    dragging = true;
+                }
                 if (dragging) {
                     dragX = fromX + x - downX; dragY = fromY + y - downY;
                     place();
                 }
                 break;
             case MotionEvent.ACTION_UP:
-                if (!dragging) { performClick(); break; }
+                removeCallbacks(longPress);
+                if (!dragging) {
+                    if (pressing) performClick();
+                    pressing = false;
+                    break;
+                }
                 int maxX = maxX(panel.getWidth()), maxY = maxY(panel.getHeight());
                 dockRight = clamp(fromX + x - downX, minX(), maxX) >= (minX() + maxX) / 2f;
                 if (maxY > minY()) heightFraction = (clamp(fromY + y - downY, minY(), maxY) - minY()) / (float)(maxY - minY());
@@ -126,7 +151,8 @@ final class QuickButton extends ImageButton {
                         .putFloat("button-height", heightFraction).apply();
                 // Fall through: lay out the button at its saved edge and height.
             case MotionEvent.ACTION_CANCEL:
-                dragging = false;
+            case MotionEvent.ACTION_POINTER_DOWN:
+                cancelTouch();
                 place();
                 break;
             default: break;
