@@ -76,6 +76,20 @@ func buildMacRegistry(dt *dtNode) *regNode {
 		"arm-io": {{"soc-generation", vData("H10\x00")}},
 		"chosen": {
 			{"display-scale", vData(u32(2))},
+			// 16-byte housing-color structure populated by iBoot from syscfg on Apple Silicon
+			// Macs (version 1, enclosure color 2 = silver).
+			{"housing-color", vData([]byte{1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0})},
+			// Empty SysCfg v2 header ('SCfg', size=24, maxSize=24, version=0x00020002, flags=0, count=0).
+			// Without it, libMobileGestalt falls back to IOServiceAddMatchingNotification for
+			// AppleDiagnosticDataAccessReadOnly and stalls every AppKit process launch for 5 seconds.
+			{"syscfg-v2-data", vData([]byte{
+				'g', 'f', 'C', 'S',
+				24, 0, 0, 0,
+				24, 0, 0, 0,
+				2, 0, 2, 0,
+				0, 0, 0, 0,
+				0, 0, 0, 0,
+			})},
 		},
 	}
 
