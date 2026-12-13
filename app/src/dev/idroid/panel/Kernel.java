@@ -102,6 +102,15 @@ final class Kernel {
         }
         java.util.List<String> gpu = Gpu.start(c, home, display);
         cmd.addAll(gpu);
+        if (gpu.isEmpty()) {
+            // Drawn on the CPU there are no GPU options, --refresh included: Settings' refresh
+            // rate is passed here, so that it holds for either way of drawing.
+            int limited = Gpu.limitedRate(c);
+            if (limited > 0) {
+                cmd.add("--refresh");
+                cmd.add(String.valueOf(limited));
+            }
+        }
         if (device.ios() && gpu.isEmpty()) {
             // Drawn on the CPU, going Home from an app can abort backboardd ("found !=
             // slist->end ()", push_surface, ogl-context.cpp, under
@@ -125,6 +134,7 @@ final class Kernel {
         String logScope = KernelLog.scope(panel.getString(KernelLog.KEY_SCOPE, null));
         for (String a : KernelLog.forBoot(logOn, extra, logScope)) cmd.add(a);
         boolean requestsGpu = BootStats.requestsGpu(cmd);
+        if (device.ios()) Locales.apply(c, new File(home, "root"));  // Android's languages, region, clock format
         java.util.List<String> program = lines(new File(home, "ikernel.run"));
         if (program.isEmpty()) cmd.add("/sbin/launchd"); else cmd.addAll(program);
         File ended = new File(home, "ikernel.reboot");
@@ -255,6 +265,7 @@ final class Kernel {
      */
     static synchronized void switchTo(Context c, Device d) {
         if (process == null) panelPort = savedPort(c);
+        BackgroundService.stop();
         ExitReport.finish();
         killAll();
         stats = null;
@@ -332,6 +343,7 @@ final class Kernel {
 
     /** Powers the phone off: ends every guest process. */
     static synchronized void shutdown() {
+        BackgroundService.stop();
         ExitReport.finish();
         TorchLink.turnOff();
         killAll();

@@ -658,8 +658,9 @@ func jobCmd(args []string) error {
 		usage()
 	}
 	// macOS has its own offline launchd pruning (pruneMacLaunchd) and no iOS guest daemons,
-	// so `fwprep job` refreshes macOS launchd pruning, shared-cache patches, and the
-	// login background and password hint for older roots.
+	// so `fwprep job` refreshes macOS launchd pruning, shared-cache patches, the DNS bridge
+	// job (after cache repairs, which may re-prune launchd from .orig), and the login
+	// background and password hint for older roots.
 	if isMac(*root) {
 		if err := refreshMacLaunchd(*root); err != nil {
 			return err
@@ -667,10 +668,16 @@ func jobCmd(args []string) error {
 		if err := refreshMacCachePatches(*root); err != nil {
 			return err
 		}
+		if err := ensureMacDNSJob(*root); err != nil {
+			return err
+		}
 		if err := preferMacLoginJPEG(*root); err != nil {
 			return err
 		}
-		return refreshMacLoginHint(*root)
+		if err := refreshMacLoginHint(*root); err != nil {
+			return err
+		}
+		return refreshMacDefaultWallpaper(*root)
 	}
 	// A root prepared by an older fwprep gets this one's daemon lists without a firmware
 	// install. The disabled overrides first, then the cache, which is made again from .orig
