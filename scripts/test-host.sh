@@ -21,7 +21,7 @@ if [ -x "$CXX" ]; then
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
     tests/host/locktest.cpp kernel/shm.cpp kernel/bsd_lock.cpp kernel/proc.cpp kernel/darwin.cpp \
-    -o build/host/locktest
+    tests/host/wifistub.cpp -o build/host/locktest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     tests/host/waittest.cpp kernel/shm.cpp -o build/host/waittest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
@@ -29,7 +29,8 @@ if [ -x "$CXX" ]; then
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     tests/host/fdtest.cpp kernel/bsd_fd.cpp kernel/darwin.cpp kernel/path.cpp -o build/host/fdtest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
-    tests/host/socktest.cpp kernel/bsd_net.cpp kernel/shm.cpp kernel/darwin.cpp -o build/host/socktest
+    tests/host/socktest.cpp kernel/bsd_net.cpp kernel/shm.cpp kernel/darwin.cpp \
+    tests/host/wifistub.cpp -o build/host/socktest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     tests/host/stattest.cpp kernel/darwin.cpp kernel/path.cpp -o build/host/stattest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
@@ -38,7 +39,8 @@ if [ -x "$CXX" ]; then
     -ffunction-sections -fdata-sections -Wl,--gc-sections -Wl,-z,separate-code \
     tests/host/fileporttest.cpp kernel/fileport.cpp kernel/ipc.cpp kernel/shm.cpp kernel/log.cpp -o build/host/fileporttest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
-    -Wl,-z,separate-code tests/host/torchtest.cpp kernel/torch.cpp kernel/hostlink.cpp kernel/shm.cpp -o build/host/torchtest
+    -Wl,-z,separate-code tests/host/torchtest.cpp kernel/torch.cpp kernel/hostlink.cpp kernel/shm.cpp \
+    tests/host/wifistub.cpp -o build/host/torchtest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     tests/host/machotest.cpp -o build/host/machotest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
@@ -48,7 +50,7 @@ if [ -x "$CXX" ]; then
     tests/host/memobjtest.cpp kernel/memobj.cpp kernel/shm.cpp -o build/host/memobjtest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     tests/host/iokittest.cpp kernel/iokit.cpp kernel/path.cpp kernel/darwin.cpp kernel/shm.cpp kernel/log.cpp \
-    -o build/host/iokittest
+    tests/host/wifistub.cpp -o build/host/iokittest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     tests/host/signtest.cpp -o build/host/signtest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti -pthread \
@@ -74,7 +76,8 @@ fi
 # socktest needs nothing of Android either.
 if [ "$TARGET" = local ] && [ ! -x build/host/socktest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
-    tests/host/socktest.cpp kernel/bsd_net.cpp kernel/shm.cpp kernel/darwin.cpp -o build/host/socktest
+    tests/host/socktest.cpp kernel/bsd_net.cpp kernel/shm.cpp kernel/darwin.cpp \
+    tests/host/wifistub.cpp -o build/host/socktest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/fileporttest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \

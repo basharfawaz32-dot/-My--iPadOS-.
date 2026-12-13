@@ -18,6 +18,7 @@
 #include "fileport.h"
 #include "gpu.h"
 #include "hostlink.h"
+#include "wifi.h"
 #include "identity.h"
 #include "torch.h"
 #include "commpage.h"
@@ -47,7 +48,7 @@ void usage() {
   fprintf(stderr,
           "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
           "[--phone-display WxH@SCALE] [--panel-port N] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... "
-          "[--scratch DIR] [--battery-socket PATH] [--torch-socket PATH] "
+          "[--scratch DIR] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
           "/guest/program [args...]\n");
   exit(2);
 }
@@ -91,6 +92,7 @@ int main(int argc, char** argv) {
   const char* scratch = nullptr;
   const char* battery_socket = nullptr;
   const char* torch_socket = nullptr;
+  const char* wifi_socket = nullptr;
   int first_pid = -1;
   const char* envs[64];
   int nenv = 0;
@@ -134,6 +136,7 @@ int main(int argc, char** argv) {
       }
     }
     else if (!strcmp(argv[i], "--battery-socket") && i + 1 < argc) battery_socket = argv[++i];
+    else if (!strcmp(argv[i], "--wifi-socket") && i + 1 < argc) wifi_socket = argv[++i];
     else if (!strcmp(argv[i], "--touch-rotate") && i + 1 < argc) {
       const int deg = atoi(argv[++i]);
       if (deg == 0 || deg == 90 || deg == 180 || deg == 270) iokit::g_touch_rotate = deg;
@@ -208,9 +211,13 @@ int main(int argc, char** argv) {
   shm::init();
   iokit::init_panel_power();
   battery::init();  // before the first fork: every guest process reads the same report
+  wifi::init();     // before the first fork: the iOS side of the host's connection
+  if (wifi_socket) wifi::set_enabled(true);
   iokit::init();
   if (battery_socket && hostlink::serve_battery(battery_socket) && !battery::wait_for_report())
     logf("ikernel: battery link: no initial reading");
+  if (wifi_socket && hostlink::serve_wifi(wifi_socket) && !wifi::wait_for_report())
+    logf("ikernel: wifi link: no initial reading");
   torch::init();  // before the first fork: shared torch state and requests
   if (torch_socket) hostlink::serve_torch(torch_socket);
   // launchd is pid 1; other first programs (tests) get an ordinary pid, since pid 1

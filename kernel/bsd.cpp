@@ -48,6 +48,7 @@
 #include "proc.h"
 #include "trap.h"
 #include "vm.h"
+#include "wifi.h"
 #include "gen/trap_names.inc"
 
 namespace idroid { extern char g_exe_path[1024]; }
@@ -1294,6 +1295,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         if (a[2] && !vm::range_in_guest(a[1], a[2])) return Sys::fail(d::EFAULT_);
         return net_ctl_write(static_cast<int>(a[0]), gp<void>(a[1]), a[2]);
       }
+      if (!net_send_allowed(static_cast<int>(a[0]))) return Sys::fail(d::err(ENETDOWN));
       if (log_on(Log::kTrap) && a[2] < 1024) {
         char t[200];
         size_t m = a[2] < sizeof t - 1 ? a[2] : sizeof t - 1;
@@ -1326,11 +1328,13 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     // Guarded variants (fd, guard*, ...): the guard only makes misuse of the fd fatal.
     case B_guarded_write_np:
       if (torch::is_inherited_writable(static_cast<int>(a[0]))) return Sys::fail(d::EPERM_);
+      if (!net_send_allowed(static_cast<int>(a[0]))) return Sys::fail(d::err(ENETDOWN));
       return transfer(a[0], true, host(write(static_cast<int>(a[0]), gp<void>(a[2]), a[3])));
     case B_guarded_pwrite_np:
       return transfer(a[0], true, host(pwrite(static_cast<int>(a[0]), gp<void>(a[2]), a[3], static_cast<off_t>(a[4]))));
     case B_guarded_writev_np:
       if (torch::is_inherited_writable(static_cast<int>(a[0]))) return Sys::fail(d::EPERM_);
+      if (!net_send_allowed(static_cast<int>(a[0]))) return Sys::fail(d::err(ENETDOWN));
       return transfer(a[0], true, host(writev(static_cast<int>(a[0]), gp<iovec>(a[2]), static_cast<int>(a[3]))));
     case B_readv: case B_readv_nocancel: {
       auto* iov = gp<iovec>(a[1]);
@@ -1361,6 +1365,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         }
         return net_ctl_write(static_cast<int>(a[0]), flat.data(), flat.size());
       }
+      if (!net_send_allowed(static_cast<int>(a[0]))) return Sys::fail(d::err(ENETDOWN));
       if (log_on(Log::kTrap) && (a[0] == 1 || a[0] == 2)) {
         const iovec* v = gp<iovec>(a[1]);
         for (int k = 0; k < static_cast<int>(a[2]) && k < 8; ++k) {
@@ -1608,8 +1613,14 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       Sys net_res;
       if (net_ioctl(fd, req, a[2], &net_res)) return net_res;
       switch (req) {
-        case 0x800c6502u:  // SIOCSKEVFILT: the kernel event socket's filter
+        case 0x800c6502u: {  // SIOCSKEVFILT: the kernel event socket's filter
+          if (wifi::enabled()) {
+            Sys w;
+            wifi::set_kev_filter(fd, a[2], &w);
+            return w;
+          }
           return Sys::ok();
+        }
         case 0xc0644e03u: {  // CTLIOCGINFO (struct ctl_info: id, name[96])
           if (!a[2] || !vm::range_in_guest(a[2], 100)) return Sys::fail(d::EFAULT_);
           const char* name = gp<char>(a[2]) + 4;

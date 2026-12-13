@@ -72,11 +72,17 @@ final class Kernel {
         cmd.add(new File(home, "root").getPath());
         cmd.add("--battery-socket");
         cmd.add(BatteryLink.socketPath(c).getPath());
+        Device device = Device.current(c);
+        // The bridge needs wifid, which only the iOS profiles have (macOS prunes it); an
+        // opt-out keeps the plain Ethernet en0 there and for any profile without Wi-Fi.
+        if (device.ios() && !new File(home, "wifi.disabled").exists()) {
+            cmd.add("--wifi-socket");
+            cmd.add(WifiLink.socketPath(c).getPath());
+        }
         cmd.add("--torch-socket");
         cmd.add(TorchLink.socketPath(c).getPath());
         GuestFiles.install(c, new File(home, "root"));  // the speaker's driver, the app installer, an 8-bit framebuffer
         // Hardware rendering, where the GPU's host starts.
-        Device device = Device.current(c);
         PhoneDisplay display = null;
         if (device == Device.PHONE) {
             android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);

@@ -12,6 +12,7 @@ for src in tests/guest/*.c tests/guest/*.m; do
   extra=
   case "$name" in
     surfaceport) extra="-framework CoreFoundation -framework IOSurface" ;;
+    urlsession) extra="-framework Network" ;;
     metaldev) extra="-framework Metal" ;;
     tone) extra="-framework AVFAudio" ;;
     surfacetiles) extra="-framework IOSurface" ;;

@@ -49,6 +49,8 @@ void reset_sync_after_fork();
 
 // NECP result readiness and lifetime (bsd_net.cpp).
 bool net_ipv4_route();
+bool net_send_allowed(int fd);
+void net_route_changed();
 void necp_route_event();
 void necp_route_tick();
 void necp_duplicated(int from, int to, bool clofork = false, bool fileport = false);

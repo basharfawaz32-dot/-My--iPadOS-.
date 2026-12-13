@@ -13,6 +13,7 @@
 #include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -40,6 +41,7 @@
 #include "shm.h"
 #include "trap.h"
 #include "vm.h"
+#include "wifi.h"
 
 namespace idroid { extern char g_exe_path[1024]; }
 
@@ -57,6 +59,8 @@ Sys host(long r) { return r < 0 ? Sys::fail(d::err(errno)) : Sys::ok(static_cast
 
 constexpr uint32_t kInterfaceIndex = 4;
 constexpr int kIpOutIf = 0x25e0;
+
+bool loopback(const sockaddr_storage& ss);
 
 // A connected datagram socket addressed to itself carries PF_ROUTE acknowledgements.
 // Linux allocates its unique local address (autobind). Its queue and address therefore
@@ -1071,6 +1075,9 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
       bool done;
       if (int e2 = lo_route(fd, peer, false, &done)) return Sys::fail(e2);
     }
+    if (!wifi::internet_allowed() &&
+        (h.name ? !loopback(peer.storage) : !net_send_allowed(fd)))
+      return Sys::fail(d::err(ENETDOWN));
     msg.msg_name = peer.ptr();
     msg.msg_namelen = peer.len;
   }
@@ -1153,8 +1160,14 @@ Sys open_socket(int domain, int type, int protocol) {
     return host(fd);
   }
   if (domain == 17) return open_route_socket(type);  // Darwin PF_ROUTE
-  // PF_SYSTEM: configd needs an event socket even when no events arrive.
+  // PF_SYSTEM SYSPROTO_EVENT: the Wi-Fi bridge's 802.11 and data-link events, or an
+  // inert event socket when the bridge is off.
   if (domain == 32 && protocol == 1) {
+    if (wifi::enabled()) {
+      int fd = wifi::open_kev_socket();
+      if (fd >= 0) set_inert_ctl(fd, false);
+      return host(fd);
+    }
     int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     if (fd >= 0) set_inert_ctl(fd, false);
     return host(fd);
@@ -1224,6 +1237,14 @@ Sys accept_socket(int fd, uint64_t dst, uint64_t len) {
 }
 
 Sys connect_socket(int fd, Address& dst) {
+  if (dst.storage.ss_family == AF_INET &&
+      reinterpret_cast<sockaddr_in&>(dst.storage).sin_addr.s_addr == 0) {
+    // A wildcard destination is a route probe, not a real connection (StoreKit asks this
+    // way). Darwin answers it without a peer; a refused host connect reads as "offline".
+    return Sys::ok();
+  }
+  if (!wifi::internet_allowed() && !loopback(dst.storage))
+    return Sys::fail(d::err(ENETDOWN));
   Sys result = host(connect(fd, dst.ptr(), dst.len));
   if (!result.err || result.err == d::EINPROGRESS_) kevent::socket_connecting(fd);
   else kevent::socket_ready(fd);
@@ -1528,8 +1549,8 @@ Sys necp_action(const uint64_t* a) {
     uint32_t req_index = 0;
     memcpy(&req_index, id, sizeof req_index);
     Interface iface{};
-    if (req_index == kInterfaceIndex) iface = {"en0", kInterfaceIndex, 1, 3, 0, 0x1400, 1500};
-    else if (req_index == 1) iface = {"lo0", 1, 1, 1, 0, 0, 16384};
+    if (req_index == kInterfaceIndex) iface = {"en0", kInterfaceIndex, 1, wifi::kFunctionalTypeWifi, 0, 0x1400, 1500};
+    else if (req_index == 1) iface = {"lo0", 1, 1, wifi::kFunctionalTypeLoopback, 0, 0, 16384};
     else return Sys::fail(d::ENOENT_);
     memset(buf, 0, size);
     memcpy(buf, &iface, sizeof iface);
@@ -1801,6 +1822,24 @@ void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t 
 
 bool net_loopback(const sockaddr_storage& addr) { return loopback(addr); }
 
+// Guest writes and sends to the host network go through this when the Wi-Fi bridge is
+// active. Loopback and local sockets stay usable while the guest's Wi-Fi switch is off;
+// connected external sockets stop carrying data.
+bool net_send_allowed(int fd) {
+  if (!wifi::enabled() || wifi::internet_allowed()) return true;
+  sockaddr_storage peer{};
+  socklen_t len = sizeof peer;
+  if (getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &len) != 0) return true;
+  return peer.ss_family == AF_UNIX || loopback(peer);
+}
+
+// Wi-Fi power and association changes must wake Network.framework's path monitors:
+// NECP route availability follows the guest link, not Android's raw route.
+void net_route_changed() {
+  std::lock_guard<std::mutex> lock(g_necp_lock);
+  refresh_route();
+}
+
 bool net_route_fd(int fd) {
   if (!g_has_routes) return false;
   sockaddr_un local{}, peer{};
@@ -1861,6 +1900,7 @@ Sys net_ctl_write(int fd, const void* buf, size_t len) {
 void net_fd_closed(int fd) {
   set_inert_ctl(fd, false);
   ctl_close(fd);
+  wifi::on_fd_closed(fd);
   if (!g_has_necp) return;
   std::lock_guard<std::mutex> lock(g_necp_lock);
   if (fd == g_route_source) {
@@ -1990,6 +2030,7 @@ Sys resolve4(const uint64_t* a) {
   *len = 0;
   if (!cap) return Sys::ok();
   if (!vm::range_in_guest(a[2], cap)) return Sys::fail(d::EFAULT_);
+  if (wifi::enabled() && !wifi::internet_allowed()) return Sys::fail(d::err(ENETDOWN));
   int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
   if (fd < 0) return Sys::fail(d::err(errno));
   timeval tv{5, 0};
@@ -2032,6 +2073,48 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
   int fd = a[0];
   switch (n) {
     case B_socket: *out = open_socket(a[0], a[1], a[2]); return true;
+    case B_disconnectx: {
+      // Network.framework tears a connectx association down with this. UDP sockets are
+      // disconnected from their peer, stream sockets are shut down, and a closed descriptor
+      // is no longer reported as a successful disconnect.
+      if (fd < 0) { *out = Sys::fail(d::EBADF_); return true; }
+      int type;
+      socklen_t type_len = sizeof type;
+      if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &type_len) < 0) {
+        *out = Sys::fail(d::err(errno));
+        return true;
+      }
+      if (type == SOCK_DGRAM) {
+        sockaddr_storage local{};
+        socklen_t local_len = sizeof local;
+        if (getsockname(fd, reinterpret_cast<sockaddr*>(&local), &local_len) < 0) {
+          *out = Sys::fail(d::err(errno));
+          return true;
+        }
+        if (local.ss_family != AF_INET && local.ss_family != AF_INET6) {
+          *out = Sys::fail(d::ENOTSUP_);
+          return true;
+        }
+        sockaddr unspec{};
+        unspec.sa_family = AF_UNSPEC;
+        if (connect(fd, &unspec, sizeof unspec) < 0) {
+          *out = Sys::fail(d::err(errno));
+          return true;
+        }
+        *out = Sys::ok();
+        return true;
+      }
+      if (type == SOCK_STREAM) {
+        if (shutdown(fd, SHUT_RDWR) < 0 && errno != ENOTCONN) {
+          *out = Sys::fail(d::err(errno));
+          return true;
+        }
+        *out = Sys::ok();
+        return true;
+      }
+      *out = Sys::fail(d::ENOTSUP_);
+      return true;
+    }
     case B_socketpair: {
       if (!vm::range_in_guest(a[3], sizeof(int[2]))) { *out = Sys::fail(d::EFAULT_); return true; }
       int pair[2];
@@ -2056,13 +2139,30 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       if (!vm::range_in_guest(a[1], sizeof(Endpoints))) { *out = Sys::fail(d::EFAULT_); return true; }
       if (a[6] && !vm::range_in_guest(a[6], sizeof(size_t))) { *out = Sys::fail(d::EFAULT_); return true; }
       if (a[7] && !vm::range_in_guest(a[7], sizeof(uint32_t))) { *out = Sys::fail(d::EFAULT_); return true; }
+      if (a[5] > 1024 || (a[5] && !a[4])) { *out = Sys::fail(d::EINVAL_); return true; }
+      if (a[5] && !vm::range_in_guest(a[4], a[5] * sizeof(iovec))) {
+        *out = Sys::fail(d::EFAULT_);
+        return true;
+      }
+      auto* initial_iov = a[5] ? gp<iovec>(a[4]) : nullptr;
+      for (uint64_t i = 0; initial_iov && i < a[5]; ++i) {
+        uint64_t base = reinterpret_cast<uint64_t>(initial_iov[i].iov_base);
+        if (initial_iov[i].iov_len && !vm::range_in_guest(base, initial_iov[i].iov_len)) {
+          *out = Sys::fail(d::EFAULT_);
+          return true;
+        }
+      }
       Endpoints ep;
       memcpy(&ep, gp<void>(a[1]), sizeof ep);
-      if ((ep.srcif && ep.srcif != kInterfaceIndex) || a[5]) { *out = Sys::fail(d::ENOTSUP_); return true; }
+      // a[3] holds connectx's flags (RESUME_ON_READ_WRITE, DATA_IDEMPOTENT, ...): hints
+      // about how the caller waits, not something the host connection needs. a[5] is the
+      // iov count of the initial bytes.
+      if (ep.srcif && ep.srcif != kInterfaceIndex) { *out = Sys::fail(d::ENOTSUP_); return true; }
       Address dst, src;
       int e = dst.read(ep.dst, ep.dst_len);
-      // WebKit retries QUIC path migration indefinitely without NECP flow
-      // registrations. Let its TCP candidate win before it starts migrating.
+      // WebKit retries QUIC path migration indefinitely without NECP flow registrations.
+      // Let its TCP candidate win before it starts migrating; other UDP 443 clients keep
+      // their own QUIC path.
       if (!e && dst.storage.ss_family == AF_INET &&
           reinterpret_cast<sockaddr_in*>(dst.ptr())->sin_port == htons(443) &&
           std::string_view(g_exe_path).ends_with("/com.apple.WebKit.Networking")) {
@@ -2081,7 +2181,24 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       if (!e) e = lo_route(fd, dst, false, &done);
       *out = e ? Sys::fail(e) : lo_connected(fd, dst, connect_socket(fd, dst));
       if (!out->err || out->err == d::EINPROGRESS_) {
-        if (a[6]) *gp<size_t>(a[6]) = 0;
+        if (a[6]) *gp<size_t>(a[6]) = 0;  // bytes written: none yet
+        // Network.framework may pass the first bytes (a TLS ClientHello) in an iov.
+        // They are guest memory, mapped in this process, so writev can take them directly.
+        size_t written = 0;
+        if (initial_iov) {
+          ssize_t n = writev(fd, initial_iov, static_cast<int>(a[5]));
+          if (n >= 0) {
+            written = static_cast<size_t>(n);
+          } else if (errno != EAGAIN && errno != EWOULDBLOCK &&
+                     errno != EINPROGRESS && errno != ENOTCONN) {
+            // Don't hide a failed initial write behind a successful connect.
+            *out = Sys::fail(d::err(errno));
+            return true;
+          }
+        }
+        if (a[6]) *gp<size_t>(a[6]) = written;
+        // connid: libconnectx gives it back to the caller and uses it for disconnectx.
+        // SAE_CONNID_ANY is all ones, so a real id must be nonzero.
         if (a[7]) *gp<uint32_t>(a[7]) = 1;
       }
       return true;
@@ -2145,6 +2262,14 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       int e = a[4] ? addr.read(a[4], a[5]) : 0;
       bool done;
       if (!e && a[4]) e = lo_route(fd, addr, false, &done);
+      if (!e && a[4] && !wifi::internet_allowed() && !loopback(addr.storage)) {
+        *out = Sys::fail(d::err(ENETDOWN));
+        return true;
+      }
+      if (!e && !a[4] && !net_send_allowed(fd)) {
+        *out = Sys::fail(d::err(ENETDOWN));
+        return true;
+      }
       bool dgram = !e && local_dgram(fd);
       int sflags = MSG_NOSIGNAL | message_flags(a[3]) | (is_inert_ctl(fd) || dgram ? MSG_DONTWAIT : 0);
       auto send = [&] {
