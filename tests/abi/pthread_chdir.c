@@ -72,16 +72,17 @@ static void* worker(void* arg) {
   REC("process chdir", "r=%d errno=%d", r, r ? errno : 0);
   REC("thread after process chdir", "%s", where());
 
-  int fd = open(dir_b, O_RDONLY | O_DIRECTORY);
+  // -1 drops the thread's own directory: back to the process's (b).
+  r = __pthread_fchdir(-1);
+  REC("pthread_fchdir -1", "r=%d errno=%d", r, r ? errno : 0);
+  REC("thread after pthread_fchdir -1", "%s", where());
+
+  // A descriptor for a, which is not the process's directory.
+  int fd = open(dir_a, O_RDONLY | O_DIRECTORY);
   r = __pthread_fchdir(fd);
   REC("pthread_fchdir", "r=%d errno=%d", r, r ? errno : 0);
   REC("thread after pthread_fchdir", "%s", where());
   close(fd);
-
-  r = __pthread_chdir(dir_a);
-  r = __pthread_fchdir(-1);
-  REC("pthread_fchdir -1", "r=%d errno=%d", r, r ? errno : 0);
-  REC("thread after pthread_fchdir -1", "%s", where());
 
   r = __pthread_chdir(file_in_a);
   REC("pthread_chdir to a file", "r=%d errno=%d", r, r ? errno : 0);
