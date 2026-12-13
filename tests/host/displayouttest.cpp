@@ -54,6 +54,10 @@ struct AImageReader_ImageListener {
   void* context;
   void (*onImageAvailable)(void* context, AImageReader* reader);
 };
+struct AImageReader_BufferRemovedListener {
+  void* context;
+  void (*onBufferRemoved)(void* context, AImageReader* reader, AHardwareBuffer* buffer);
+};
 
 namespace {
 
@@ -107,6 +111,10 @@ static media_status_t AImageReader_setImageListener(AImageReader*, AImageReader_
   return AMEDIA_OK;
 }
 
+static media_status_t AImageReader_setBufferRemovedListener(AImageReader*, AImageReader_BufferRemovedListener*) {
+  return AMEDIA_OK;
+}
+
 static void AImageReader_delete(AImageReader* reader) {
   ++g_mock->deleted_readers;
   delete reader;
@@ -129,6 +137,8 @@ static media_status_t AImage_getHardwareBuffer(const AImage* image, AHardwareBuf
   return AMEDIA_OK;
 }
 
+static void AHardwareBuffer_acquire(AHardwareBuffer*) {}
+static void AHardwareBuffer_release(AHardwareBuffer*) {}
 static void AHardwareBuffer_getId(const AHardwareBuffer* buf, uint64_t* id) { *id = buf->id; }
 static void AHardwareBuffer_describe(const AHardwareBuffer*, AHardwareBuffer_Desc* d) {
   d->width = 1080;

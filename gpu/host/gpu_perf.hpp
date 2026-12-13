@@ -16,7 +16,11 @@
 #include <sys/resource.h>
 #include <unistd.h>
 
+#include <chrono>
 #include <mutex>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "cpu_topology.h"
 
@@ -37,6 +41,10 @@ struct GpuPerf {
   int source = kCpuTopoFallback;
   cpu_set_t p_mask{};
   std::mutex lock;  // one look at /proc at a time
+  // Under lock: each thread already given render priority, by the name it had: a thread whose
+  // TID the kernel gives to another is not mistaken for the one that had it.
+  std::unordered_map<int32_t, std::string> boosted_;
+  std::chrono::steady_clock::time_point placed_at_{};  // under lock: the last full scan
 
   void init() {
     CpuTopology topo;
@@ -91,15 +99,26 @@ struct GpuPerf {
   // and is no part of a frame.
   static bool is_frame_thread_comm(const char* comm) {
     return strncmp(comm, "reims-vgpu.wind", 15) == 0 || strncmp(comm, "reims-vgpu.rt-h", 15) == 0 ||
-           strncmp(comm, "m2v-submit", 10) == 0 || strncmp(comm, "m2v-complete", 12) == 0;
+           strncmp(comm, "m2v-submit", 10) == 0 || strncmp(comm, "m2v-complete", 12) == 0 ||
+           strncmp(comm, "gpu-service", 11) == 0 || strncmp(comm, "display-link", 12) == 0;
   }
 
+  // QueueCreate bursts call this often: a full scan waits 500 ms after the last (the first
+  // always scans), and a thread it has placed is not placed again unless its TID now names
+  // another thread.
   void apply_placement() {
     std::lock_guard<std::mutex> hold(lock);
+    const auto now = std::chrono::steady_clock::now();
+    if (!placed_at_.time_since_epoch().count() || now - placed_at_ >= std::chrono::milliseconds(500))
+      placed_at_ = now;
+    else
+      return;
+    std::unordered_set<int32_t> live;
     if (DIR* d = opendir("/proc/self/task")) {
       while (dirent* e = readdir(d)) {
         if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
         int32_t tid = static_cast<int32_t>(atoi(e->d_name));
+        live.insert(tid);
         char path[96], comm[64] = {};
         snprintf(path, sizeof path, "/proc/self/task/%d/comm", tid);
         int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -107,10 +126,16 @@ struct GpuPerf {
         ssize_t n = read(fd, comm, sizeof comm - 1);
         close(fd);
         if (n <= 0) continue;
-        if (is_frame_thread_comm(comm)) boost_tid(tid, -8, true);
+        if (is_frame_thread_comm(comm)) {
+          auto it = boosted_.find(tid);
+          if (it != boosted_.end() && it->second == comm) continue;
+          if (boost_tid(tid, -8, true)) boosted_[tid] = comm;
+        }
       }
       closedir(d);
     }
+    for (auto it = boosted_.begin(); it != boosted_.end();)
+      if (live.count(it->first)) ++it; else it = boosted_.erase(it);
   }
 
  private:

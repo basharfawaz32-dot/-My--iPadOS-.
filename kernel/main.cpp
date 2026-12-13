@@ -15,6 +15,7 @@
 
 #include "battery.h"
 #include "darwin.h"
+#include "fileport.h"
 #include "gpu.h"
 #include "hostlink.h"
 #include "identity.h"
@@ -210,6 +211,7 @@ int main(int argc, char** argv) {
   if (first_pid < 0) first_pid = strcmp(program, "/sbin/launchd") == 0 ? 1 : 100;
   ipc::init(first_pid);
   proc::init_first(first_pid);
+  fileport::init();
   memobj::init();
   iosurface::init();
   iokit::init_input();
