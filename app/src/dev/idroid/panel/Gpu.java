@@ -398,13 +398,14 @@ final class Gpu {
         RefreshMode mode = RefreshMode.current(c);
         int limit = mode.hz;
         if (limit > 0 && allowed > limit) allowed = limit;
-        // 120 Hz is the screen's own mode near it (a 119.88 Hz panel runs that, not 120), so the
-        // guest's beat and the window's request name the same rate.
+        // 120 Hz is the screen's own mode near it. The guest's `--refresh` is whole Hz (ikernel
+        // parses an integer), so it beats at the nearest whole Hz — 120 for a 119.88 Hz panel —
+        // while PanelView asks Android for the advertised fractional rate itself.
         if (mode == RefreshMode.HZ120) {
             float fast = rate120(c);
             if (fast > 0) allowed = fast;
         }
-        if (allowed >= 10) Collections.addAll(o, "--refresh", String.valueOf(Math.round(allowed)));
+        if (allowed >= 10) Collections.addAll(o, "--refresh", String.valueOf(RefreshRates.guestHz(allowed)));
         return o;
     }
 
@@ -477,11 +478,12 @@ final class Gpu {
      */
     static int limitedRate(Context c) {
         RefreshMode mode = RefreshMode.current(c);
-        // 120 Hz is the screen's own mode near it (a 118 Hz mode, not 120), so the CPU boot
-        // names that rate too, as options() does for a GPU boot.
+        // 120 Hz is the screen's own mode near it; `--refresh` is whole Hz, so the guest beats
+        // at the nearest whole Hz (120 for 119.88 Hz) while the window asks for the advertised
+        // rate, as options() does for a GPU boot.
         if (mode == RefreshMode.HZ120) {
             float fast = rate120(c);
-            return fast > 0 ? Math.round(fast) : 0;
+            return RefreshRates.guestHz(fast);
         }
         int limit = mode.hz;
         return limit > 0 && allowedRate(c, false) > limit ? limit : 0;

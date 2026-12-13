@@ -25,5 +25,15 @@ final class RefreshRates {
         return best;
     }
 
+    /**
+     * The guest's beat for an advertised rate: the nearest whole Hz, 0 for none. ikernel's
+     * `--refresh` takes an integer, so a fractional mode (119.88 Hz) beats at 120 a second in
+     * the guest, while the window asks Android for the advertised rate itself. The guest never
+     * beats at a fractional rate; the window never asks for the rounded one.
+     */
+    static int guestHz(float advertised) {
+        return advertised > 0 ? Math.round(advertised) : 0;
+    }
+
     private RefreshRates() {}
 }
