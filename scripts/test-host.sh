@@ -35,7 +35,9 @@ if [ -x "$CXX" ]; then
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     tests/host/xattrtest.cpp kernel/darwin.cpp kernel/path.cpp -o build/host/xattrtest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
-    tests/host/torchtest.cpp kernel/torch.cpp kernel/hostlink.cpp kernel/shm.cpp -o build/host/torchtest
+    -Wl,-z,separate-code tests/host/fileporttest.cpp kernel/fileport.cpp kernel/shm.cpp kernel/log.cpp -o build/host/fileporttest
+  "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
+    -Wl,-z,separate-code tests/host/torchtest.cpp kernel/torch.cpp kernel/hostlink.cpp kernel/shm.cpp -o build/host/torchtest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     tests/host/machotest.cpp -o build/host/machotest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
@@ -69,6 +71,10 @@ if [ "$TARGET" = local ] && [ ! -x build/host/socktest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/socktest.cpp kernel/bsd_net.cpp kernel/shm.cpp kernel/darwin.cpp -o build/host/socktest
 fi
+if [ "$TARGET" = local ] && [ ! -x build/host/fileporttest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    tests/host/fileporttest.cpp kernel/fileport.cpp kernel/shm.cpp kernel/log.cpp -o build/host/fileporttest
+fi
 if [ "$TARGET" = local ] && [ ! -x build/host/machotest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/machotest.cpp -o build/host/machotest
@@ -101,7 +107,7 @@ fi
 [ "$1" = build ] && exit 0
 if [ "$TARGET" = local ]; then
   . scripts/device.sh
-  chmod 755 build/host/locktest build/host/pathtest build/host/fdtest build/host/waittest build/host/socktest build/host/stattest build/host/xattrtest build/host/torchtest build/host/machotest build/host/msgtest build/host/memobjtest build/host/iokittest build/host/signtest build/host/framehinttest build/host/iosurfacetest
+  chmod 755 build/host/locktest build/host/pathtest build/host/fdtest build/host/waittest build/host/socktest build/host/stattest build/host/xattrtest build/host/torchtest build/host/fileporttest build/host/machotest build/host/msgtest build/host/memobjtest build/host/iokittest build/host/signtest build/host/framehinttest build/host/iosurfacetest
   build/host/machotest
   build/host/pathtest
   build/host/fdtest
@@ -110,6 +116,7 @@ if [ "$TARGET" = local ]; then
   build/host/stattest
   build/host/xattrtest
   build/host/torchtest
+  build/host/fileporttest
   build/host/msgtest
   build/host/memobjtest
   build/host/iokittest
@@ -118,7 +125,7 @@ if [ "$TARGET" = local ]; then
   build/host/iosurfacetest
   exec build/host/locktest
 fi
-adb push -q build/host/locktest build/host/pathtest build/host/fdtest build/host/waittest build/host/socktest build/host/stattest build/host/xattrtest build/host/torchtest build/host/machotest build/host/msgtest build/host/memobjtest build/host/iokittest build/host/signtest build/host/framehinttest build/host/iosurfacetest /data/local/tmp/idroid/ >/dev/null
+adb push -q build/host/locktest build/host/pathtest build/host/fdtest build/host/waittest build/host/socktest build/host/stattest build/host/xattrtest build/host/torchtest build/host/fileporttest build/host/machotest build/host/msgtest build/host/memobjtest build/host/iokittest build/host/signtest build/host/framehinttest build/host/iosurfacetest /data/local/tmp/idroid/ >/dev/null
 adb shell /data/local/tmp/idroid/machotest
 adb shell /data/local/tmp/idroid/pathtest
 adb shell /data/local/tmp/idroid/fdtest
@@ -127,6 +134,7 @@ adb shell /data/local/tmp/idroid/socktest
 adb shell /data/local/tmp/idroid/stattest
 adb shell /data/local/tmp/idroid/xattrtest
 adb shell /data/local/tmp/idroid/torchtest
+adb shell /data/local/tmp/idroid/fileporttest
 adb shell /data/local/tmp/idroid/msgtest
 adb shell /data/local/tmp/idroid/memobjtest
 adb shell /data/local/tmp/idroid/iokittest

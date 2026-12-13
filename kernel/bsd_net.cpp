@@ -922,6 +922,7 @@ struct NecpDescriptor {
   struct Fd {
     int number;
     bool clofork;
+    bool fileport = false;
     bool operator==(int fd) const { return number == fd; }
   };
   struct Unmap {
@@ -1354,10 +1355,10 @@ void net_fd_closed(int fd) {
   }
 }
 
-void necp_duplicated(int from, int to, bool clofork) {
+void necp_duplicated(int from, int to, bool clofork, bool fileport) {
   if (!g_has_necp || from == to) return;
   std::lock_guard<std::mutex> lock(g_necp_lock);
-  if (auto* desc = necp_descriptor(from)) desc->fds.push_back({to, clofork});
+  if (auto* desc = necp_descriptor(from)) desc->fds.push_back({to, clofork, fileport});
 }
 
 // Darwin's FD_CLOFORK (sys/fcntl.h) has no Linux fcntl counterpart.
@@ -1389,6 +1390,9 @@ void necp_reset(NecpReset how) {
   std::vector<int> closing;
   for (auto& desc : g_necp) {
     std::erase_if(desc.fds, [&](const auto& f) {
+      // fileport owns its private duplicate across exec and has already closed
+      // it in a forked child. Only remove the child's bookkeeping here.
+      if (f.fileport) return how != NecpReset::Exec;
       bool drop = how == NecpReset::Exec ? (fcntl(f.number, F_GETFD) & FD_CLOEXEC) : f.clofork;
       if (!drop) return false;
       closing.push_back(f.number);

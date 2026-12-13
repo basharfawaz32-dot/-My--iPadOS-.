@@ -16,6 +16,7 @@
 #include <ctime>
 
 #include "commpage.h"
+#include "fileport.h"
 #include "gpu.h"
 #include "iosurface.h"
 #include "lock.h"
@@ -222,40 +223,45 @@ struct WakeBatch {
 };
 thread_local WakeBatch* g_wakes = nullptr;
 
-// Collects IOSurface ids whose last send right vanished so iosurface::port_gone (which may
-// invoke blocking GPU RPCs or fallocate) runs after g->lock is released.
-struct GoneSurfaces {
+// Releasing either handle can take other locks or block on a host call.
+// Defer it until after dropping the IPC lock.
+struct GoneHandles {
   static constexpr int kInline = 16;
-  uint32_t ids[kInline];
+  static constexpr uint64_t kFileport = 1ull << 63;
+  uint64_t ids[kInline];
   int n = 0;
-  std::vector<uint32_t> extra;
-  void push(uint32_t id) {
+  std::vector<uint64_t> extra;
+  static void release(uint64_t id) {
+    if (id & kFileport) fileport::port_gone(id & ~kFileport);
+    else iosurface::port_gone(static_cast<uint32_t>(id));
+  }
+  void push(uint64_t id) {
     if (n < kInline) ids[n++] = id;
     else extra.push_back(id);
   }
   void flush() {
-    for (int i = 0; i < n; ++i) iosurface::port_gone(ids[i]);
-    for (uint32_t id : extra) iosurface::port_gone(id);
+    for (int i = 0; i < n; ++i) release(ids[i]);
+    for (uint64_t id : extra) release(id);
     n = 0;
     extra.clear();
   }
 };
-thread_local GoneSurfaces* g_gone_surfaces = nullptr;
+thread_local GoneHandles* g_gone_handles = nullptr;
 
 struct IpcHold {
   WakeBatch batch;
-  GoneSurfaces surfaces;
+  GoneHandles handles;
   IpcHold() {
     g->lock.lock();
     g_wakes = &batch;
-    g_gone_surfaces = &surfaces;
+    g_gone_handles = &handles;
   }
   ~IpcHold() {
     g_wakes = nullptr;
-    g_gone_surfaces = nullptr;
+    g_gone_handles = nullptr;
     g->lock.unlock();
     batch.flush();
-    surfaces.flush();
+    handles.flush();
   }
   IpcHold(const IpcHold&) = delete;
   IpcHold& operator=(const IpcHold&) = delete;
@@ -609,7 +615,7 @@ void drop_io_callbacks(uint32_t wake, uint64_t key) {
 // its own to them): the port goes with its last send right.
 bool handle_object(mig::Kobj k) {
   return k == mig::Kobj::kIoObject || k == mig::Kobj::kIoIterator || k == mig::Kobj::kIoConnect ||
-         k == mig::Kobj::kIoInterest ||
+         k == mig::Kobj::kIoInterest || k == mig::Kobj::kFileport ||
          k == mig::Kobj::kIoMain || k == mig::Kobj::kMemEntry || k == mig::Kobj::kIoSurface ||
          k == mig::Kobj::kVoucher || k == mig::Kobj::kEventlink || k == mig::Kobj::kTaskIdentityToken;
 }
@@ -647,10 +653,11 @@ void drop_send(uint32_t id) {
     }
     if (p.used && p.kind == Kind::kKobj && handle_object(p.kobj)) {
       if (p.kobj == mig::Kobj::kMemEntry && p.alive) memobj::port_gone(p.kobj_data);
-      if (p.kobj == mig::Kobj::kIoSurface && p.alive) {
-        uint32_t sid = static_cast<uint32_t>(p.kobj_data);
-        if (g_gone_surfaces) g_gone_surfaces->push(sid);
-        else iosurface::port_gone(sid);
+      if ((p.kobj == mig::Kobj::kIoSurface || p.kobj == mig::Kobj::kFileport) && p.alive) {
+        uint64_t handle = p.kobj == mig::Kobj::kFileport ? GoneHandles::kFileport | p.kobj_data
+                                                         : static_cast<uint32_t>(p.kobj_data);
+        if (g_gone_handles) g_gone_handles->push(handle);
+        else GoneHandles::release(handle);
       }
       // A shared event's port of the GPU's: its name goes with it.
       if (p.kobj == mig::Kobj::kIoConnect && p.alive && (p.kobj_data & gpu::kEventPortTag))
@@ -1617,7 +1624,7 @@ void become_task(int t) {
   // In a new process (after fork): this process is task t; helper threads restart.
   g_task = t;
   g_wakes = nullptr;
-  g_gone_surfaces = nullptr;
+  g_gone_handles = nullptr;
   g_timer_started = false;
   g_watch_started = false;
   g_ntimers = 0;

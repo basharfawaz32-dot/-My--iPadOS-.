@@ -3,6 +3,7 @@
 #include "proc.h"
 
 #include "battery.h"
+#include "fileport.h"
 #include "gpu.h"
 #include "hostlink.h"
 #include "identity.h"
@@ -55,10 +56,12 @@ pid_t fork_guest() {
   hostlink::volume_before_fork();
   torch::before_fork();
   hostlink::torch_before_fork();
+  fileport::before_fork();
   trap::necp_before_fork();
   pid_t child = ::fork();
   const int saved_errno = errno;
   trap::necp_after_fork();
+  fileport::after_fork(child == 0);
   hostlink::torch_after_fork(child == 0);
   torch::after_fork(child == 0);
   hostlink::volume_after_fork(child == 0);
@@ -243,7 +246,7 @@ int linux_signal_to_darwin(int sig) {
 }
 
 namespace {
-const char* const kSlotNames[8] = {"personas", "fileports", "audit"};
+const char* const kSlotNames[8] = {"personas", "audit"};
 }
 
 void* shared_slot(const char* name, size_t size) {
@@ -261,7 +264,6 @@ void init_first(int32_t pid) {
   g->next_pid = pid + 1;
   g->mem_level = 80;  // until the first pressure look, as this level always answered
   shared_slot("personas", 32 * 1024);
-  shared_slot("fileports", 64 * 1024);
   shared_slot("audit", 16 * 1024);
   Proc& p = g->procs[0];
   p.used = true;

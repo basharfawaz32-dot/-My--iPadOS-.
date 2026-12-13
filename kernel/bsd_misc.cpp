@@ -14,15 +14,17 @@
 #include <cstring>
 
 #include "darwin.h"
+#include "fileport.h"
 #include "identity.h"
 #include "ipc.h"
-#include "kevent.h"
 #include "loader.h"
 #include "log.h"
-#include "pidfd.h"
 #include "proc.h"
 #include "shm.h"
+#include "signals.h"
+#include "torch.h"
 #include "trap.h"
+#include "vm.h"
 #include "gen/trap_names.inc"
 
 namespace idroid::trap {
@@ -148,67 +150,29 @@ PersonaTable* personas() {
   return g_personas;
 }
 
-// Fileports: a descriptor sent in a Mach message (xpc_fd_create). The sender keeps a
-// duplicate at a high descriptor; another process takes it over with pidfd_getfd (or, if
-// that is refused, reopens it through /proc, which works for files).
-struct Fileport { int32_t host_pid; int32_t fd; };
-struct FileportTable {
-  shm::Lock lock;
-  uint32_t n;
-  Fileport f[4096];
-};
-FileportTable* fileports() {
-  static FileportTable* t;
-  if (!t) t = static_cast<FileportTable*>(proc::shared_slot("fileports", sizeof(FileportTable)));
-  return t;
-}
-
+// A descriptor carried by a Mach send right (xpc_fd_create).
 Sys fileport_makeport(int fd, uint64_t name_out) {
-  FileportTable* t = fileports();
-  if (!t) return Sys::fail(d::ENOMEM_);
-  int keep = fcntl(fd, F_DUPFD_CLOEXEC, 2000);
-  if (keep < 0) return Sys::fail(d::err(errno));
-  kevent::socket_duplicated(fd, keep);
-  necp_duplicated(fd, keep, true);
-  uint32_t idx;
-  {
-    shm::Hold h(t->lock);
-    idx = t->n++ % 4096;
-    t->f[idx] = {static_cast<int32_t>(getpid()), keep};
+  if (torch::is_writable_fd(fd)) return Sys::fail(d::EPERM_);
+  if (!vm::range_in_guest(name_out, sizeof(uint32_t))) return Sys::fail(d::EFAULT_);
+  uint64_t key = fileport::keep(fd);
+  if (!key) return Sys::fail(d::err(errno));
+  uint32_t name = ipc::kobject_port(mig::Kobj::kFileport, key);
+  if (!name || idroid_guest_store32(gp<void>(name_out), name) < 0) {
+    if (name) ipc::port_deallocate(name);
+    else fileport::port_gone(key);
+    return Sys::fail(name ? d::EFAULT_ : d::ENOMEM_);
   }
-  uint32_t name = ipc::kobject_port(mig::Kobj::kFileport, idx);
-  memcpy(gp<uint8_t>(name_out), &name, 4);
   return Sys::ok(0);
 }
 
 Sys fileport_makefd(uint32_t name) {
-  uint64_t idx = 0;
-  if (ipc::kobject_of(name, &idx) != mig::Kobj::kFileport) return Sys::fail(d::EINVAL_);
-  FileportTable* t = fileports();
-  Fileport fp;
-  {
-    shm::Hold h(t->lock);
-    fp = t->f[idx % 4096];
-  }
-  int fd = -1;
-  if (fp.host_pid == getpid()) {
-    fd = fcntl(fp.fd, F_DUPFD, 0);
-    if (fd >= 0) {
-      kevent::socket_duplicated(fp.fd, fd);
-      necp_duplicated(fp.fd, fd);
-    }
-  } else {
-    fd = pidfd::duplicate(fp.host_pid, fp.fd);
-    if (fd < 0) {
-      char p[64];
-      snprintf(p, sizeof p, "/proc/%d/fd/%d", fp.host_pid, fp.fd);
-      fd = open(p, O_RDWR);
-      if (fd < 0) fd = open(p, O_RDONLY);
-    }
-  }
+  uint64_t key;
+  if (ipc::kobject_of(name, &key) != mig::Kobj::kFileport) return Sys::fail(d::EINVAL_);
+  int fd = fileport::copy(key);
   if (fd < 0) {
-    ILOG(kMissing, "fileport_makefd: pid %d fd %d: %s", fp.host_pid, fp.fd, strerror(errno));
-    return Sys::fail(d::err(errno));
+    int error = errno;
+    ILOG(kMissing, "fileport_makefd: %s", strerror(error));
+    return Sys::fail(d::err(error));
   }
   return Sys::ok(static_cast<uint64_t>(fd));
 }
