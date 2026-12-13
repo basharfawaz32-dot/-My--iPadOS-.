@@ -106,7 +106,9 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
   // (lstat, rename, unlink), and open(2) is told, so that it does not follow one either.
   static constexpr char kNoFollow[] = "/.nofollow/";
   bool prefixed = false;
-  if (plen > sizeof kNoFollow - 1 && !memcmp(pending, kNoFollow, sizeof kNoFollow - 1)) {
+  // The prefix is "/.nofollow/" of itself as well, which XNU takes too (it asks for len
+  // >= sizeof "/.nofollow/" and leaves the path after it, "/", to resolve: the root).
+  if (plen >= sizeof kNoFollow - 1 && !memcmp(pending, kNoFollow, sizeof kNoFollow - 1)) {
     memmove(pending + 1, pending + sizeof kNoFollow - 1, plen - (sizeof kNoFollow - 1) + 1);
     pending[0] = '/';
     prefixed = true;

@@ -192,6 +192,9 @@ int main() {
   // The name alone is not the prefix: it is an ordinary component, which is not there.
   snprintf(want, sizeof want, "%s/.nofollow", root);
   expect("/.nofollow", 0, want, true, 0);
+  // With the slash after it the prefix is the whole path: the root, as XNU resolves it.
+  snprintf(want, sizeof want, "%s/", root);
+  expect("/.nofollow/", 0, want, true, 1);
 
   // Clean up.
   at("/dir/file", p); unlink(p);
