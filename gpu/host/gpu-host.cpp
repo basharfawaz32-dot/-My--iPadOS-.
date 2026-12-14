@@ -399,10 +399,8 @@ struct GpuPerf {
         ssize_t n = read(fd, comm, sizeof comm - 1);
         close(fd);
         if (n <= 0) continue;
-        if (strncmp(comm, "reims-vgpu.wind", 15) == 0 || strncmp(comm, "m2v-submit", 10) == 0 ||
-            strncmp(comm, "m2v-complete", 12) == 0 || strncmp(comm, "gpu-service", 11) == 0 ||
-            strncmp(comm, "display-link", 12) == 0 || strncmp(comm, "rvg-lane", 8) == 0 ||
-            strncmp(comm, "rvg-queue", 9) == 0 || strncmp(comm, "reims-vgpu.rt-h", 15) == 0) {
+        const auto kind = FrameHint::classify_comm(comm);
+        if (kind == FrameHint::ThreadKind::kWindow || kind == FrameHint::ThreadKind::kFrame) {
           auto it = boosted_.find(tid);
           if (it != boosted_.end() && it->second == comm) continue;
           if (boost_tid(tid, -8, true)) boosted_[tid] = comm;

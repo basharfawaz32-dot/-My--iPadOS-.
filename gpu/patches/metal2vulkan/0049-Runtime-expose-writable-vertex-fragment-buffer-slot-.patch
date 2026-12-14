@@ -4,6 +4,9 @@ Date: Mon, 14 Dec 2026 05:29:30 -0600
 Subject: [PATCH] Runtime: expose writable vertex/fragment buffer slot masks on
  RenderPipelineState
 
+Expose the vertex and fragment buffer slot bitmasks that draws using a compiled render pipeline can write (or (u32::MAX, u32::MAX) when draws.writes_unbound is set), so reims-vgpu can skip host-visible merge_back syncs on copied buffers bound only to read-only shader slots.
+
+Upstream-Status: Pending
 Signed-off-by: Cris <114834266+crisazas@users.noreply.github.com>
 ---
  crates/metal2vulkan-runtime/src/render.rs | 21 +++++++++++++++++++++
