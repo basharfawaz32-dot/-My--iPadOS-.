@@ -105,17 +105,12 @@ final class PanelLink {
      * 0: now, as the server gets it.
      */
     synchronized void touch(long nanos, int finger, int phase, float x, float y) {
-        if (nanos != touchTime) {
-            touchTime = nanos;
-            send(packet(TIME).putLong(nanos).putLong(0));
-        }
-        send(packet(TOUCH).putInt(finger).putInt(phase).putFloat(x).putFloat(y));
+        send(timedPacket(nanos, TOUCH).putInt(finger).putInt(phase).putFloat(x).putFloat(y));
     }
 
     /** Pointer movement (relative pixels, or normalized 0..1 with POINTER_ABSOLUTE) and button mask. */
     synchronized void pointer(long nanos, int buttons, int flags, float x, float y) {
-        time(nanos);
-        send(packet(POINTER).putInt(buttons).putInt(flags).putFloat(x).putFloat(y));
+        send(timedPacket(nanos, POINTER).putInt(buttons).putInt(flags).putFloat(x).putFloat(y));
     }
 
     /** A motion sensor's sample (MotionSensors), taken at `nanos` of the monotonic clock. */
@@ -123,24 +118,28 @@ final class PanelLink {
         // A stalled writer must not build a backlog of samples ahead of touches. The
         // orientation is sent only when it changes: never left out.
         if (sensor != MotionSensors.ORIENTATION && outgoing.size() > 8) return;
-        time(nanos);
-        send(packet(SENSOR).putInt(sensor).putFloat(x).putFloat(y).putFloat(z));
+        send(timedPacket(nanos, SENSOR).putInt(sensor).putFloat(x).putFloat(y).putFloat(z));
     }
 
     /** Device motion: attitude x, y, z, w, rotation rate, user acceleration (hostlink.h). */
     synchronized void deviceMotion(long nanos, float[] m) {
         if (outgoing.size() > 8) return;
-        time(nanos);
-        ByteBuffer b = ByteBuffer.allocate(48).order(ByteOrder.LITTLE_ENDIAN).putInt(DEVICE_MOTION);
+        ByteBuffer b = timedPacket(nanos, DEVICE_MOTION);
         for (float v : m) b.putFloat(v);
         send(b.putInt(0));
     }
 
-    private void time(long nanos) {
+    // One queue item and TCP write per sample. The reader still consumes the
+    // optional 20-byte TIME record before the event, including after reconnect.
+    private ByteBuffer timedPacket(long nanos, int magic) {
+        int bytes = magic == DEVICE_MOTION ? 48 : 20;
+        ByteBuffer b = ByteBuffer.allocate(bytes + (nanos == touchTime ? 0 : 20))
+                .order(ByteOrder.LITTLE_ENDIAN);
         if (nanos != touchTime) {
             touchTime = nanos;
-            send(packet(TIME).putLong(nanos).putLong(0));
+            b.putInt(TIME).putLong(nanos).putLong(0);
         }
+        return b.putInt(magic);
     }
 
     void key(int usage, boolean down) {
