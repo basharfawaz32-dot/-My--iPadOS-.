@@ -671,6 +671,15 @@ public final class MainActivity extends Activity {
                         root.addView(pad ? panel.withZoomButton() : panel);
                     }
                     floatingButton = new QuickButton(root, this::showMenu);
+                    if (!pad) {
+                        PanelView currentPanel = panel;
+                        floatingButton.setTooltipText(getString(R.string.nav_button_detail));
+                        floatingButton.setOnLongClickListener(v -> {
+                            if (resumed && panel == currentPanel && !isInPictureInPictureMode())
+                                currentPanel.home(false);
+                            return true;
+                        });
+                    }
                     floatingButton.setActive(resumed && !isInPictureInPictureMode());
                     if (!pad && hasPip(this)) panel.onLayout(this::updatePip);
                     setContentView(root);
