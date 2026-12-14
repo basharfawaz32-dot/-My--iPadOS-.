@@ -150,6 +150,7 @@ final class Kernel {
         ended.delete();  // what an earlier system said as it ended
         final int thisBoot = generation;
         try {
+            if (device == Device.PHONE) WlanLink.start(c.getApplicationContext(), home);
             process = new ProcessBuilder(cmd)
                     .directory(home)
                     .redirectErrorStream(true)

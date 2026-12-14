@@ -7,6 +7,7 @@
 #include <cerrno>
 #include <ifaddrs.h>
 #include <linux/rtnetlink.h>
+#include <net/if.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -17,6 +18,7 @@
 #include <vector>
 
 #include "darwin.h"
+#include "network_link.h"
 #include "path.h"
 #include "proc.h"
 #include "trap.h"
@@ -29,6 +31,7 @@ namespace d = idroid::darwin;
 struct NetIfInfo {
   uint32_t addr = 0, mask = 0, gateway = 0;  // network byte order
   bool has_default = false;
+  NetworkLink link{};
 };
 
 int en0_flags(const NetIfInfo& info) {
@@ -111,7 +114,8 @@ NetIfInfo net_if_info() {
       if (entry[0] != info.addr) continue;
       info.mask = entry[1];
       info.gateway = entry[2];
-      info.has_default = entry[3] != 0;
+      info.link.flags = ntohl(entry[3]);
+      info.has_default = info.link.routed();
       fclose(f);
       return info;
     }
@@ -397,6 +401,36 @@ Sys interface_list(uint64_t arg) {
   return copy_out(arg, &len, sizeof len) ? Sys::ok() : Sys::fail(d::EFAULT_);
 }
 
+// Only map a guest interface to the current source address. Never accept
+// arbitrary host indices from a guest. Older panels omit the host index.
+uint32_t net_host_index(uint32_t guest) {
+  if (guest == 1) return if_nametoindex("lo");
+  if (guest != 4) return 0;
+  auto info = net_if_info();
+  if (!info.addr) return 0;
+  if (info.link.index()) return info.link.index();
+  ifaddrs* list = nullptr;
+  if (getifaddrs(&list)) return 0;
+  uint32_t index = 0;
+  for (auto* i = list; i; i = i->ifa_next) {
+    if (i->ifa_addr && i->ifa_addr->sa_family == AF_INET &&
+        reinterpret_cast<sockaddr_in*>(i->ifa_addr)->sin_addr.s_addr == info.addr) {
+      index = if_nametoindex(i->ifa_name);
+      break;
+    }
+  }
+  freeifaddrs(list);
+  return index;
+}
+
+uint32_t net_guest_index(uint32_t host_index) {
+  if (!host_index) return 0;
+  if (host_index == net_host_index(1)) return 1;
+  return host_index == net_host_index(4) ? 4 : 0;
+}
+
+uint32_t net_functional_type() { return net_if_info().link.functional(); }
+
 bool net_loopback(const sockaddr_storage& addr);
 
 // SIOCGCONNINFO64 (XNU bsd/sys/socket_private.h, so_cinforeq64). Only
@@ -428,6 +462,10 @@ Sys connection_info(int fd, uint64_t arg) {
   req.error = 0;
   req.aux_type = req.aux_len = 0;
   auto address = [](sockaddr_storage& sa, socklen_t size, uint64_t ptr, uint32_t& len) {
+    if (sa.ss_family == AF_INET6) {
+      auto& scope = reinterpret_cast<sockaddr_in6&>(sa).sin6_scope_id;
+      scope = net_guest_index(scope);
+    }
     auto* bytes = reinterpret_cast<uint8_t*>(&sa);
     uint8_t family = sa.ss_family == AF_INET ? 2 : 30;
     bytes[0] = static_cast<uint8_t>(size);
@@ -533,7 +571,7 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
     }
     // The functional classification is the one Network.framework already gets
     // from NECP COPY_INTERFACE. It is independent of the Ethernet medium.
-    case 0xc02069adu: return answer(lo ? 1u : 3u);  // SIOCGIFFUNCTIONALTYPE
+    case 0xc02069adu: return answer(lo ? 1u : net_functional_type());  // SIOCGIFFUNCTIONALTYPE
     case 0xc02c6938u:  // SIOCGIFMEDIA
     case 0xc02c6948u: {  // SIOCGIFXMEDIA
       if (lo) { *out = Sys::fail(d::ENXIO_); return true; }

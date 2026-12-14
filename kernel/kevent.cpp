@@ -995,7 +995,15 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
     case EVFILT_WRITE: {
       int fd = static_cast<int>(k.kev.ident);
       int avail = 0;
-      if (k.kev.filter == EVFILT_READ && ioctl(fd, FIONREAD, &avail) != 0) {
+      if (k.kev.filter == EVFILT_WRITE) {
+        // XNU filt_sowrite reports remaining socket buffer space. Check
+        // SO_SNDBUF first so pipes and other descriptors keep data == 0.
+        int capacity = 0, queued = 0;
+        socklen_t len = sizeof capacity;
+        if (!getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &capacity, &len) &&
+            !ioctl(fd, TIOCOUTQ, &queued) && queued >= 0 && queued < capacity)
+          avail = capacity - queued;
+      } else if (ioctl(fd, FIONREAD, &avail) != 0) {
         // A listening socket: the data is its queue's length in XNU, which Linux does not
         // tell. One at least, or it would not be readable.
         int listening = 0;
