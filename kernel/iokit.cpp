@@ -1828,7 +1828,8 @@ void* show_swaps(void*) {
       if (g_front_on_host.exchange(false)) gpu::present_surface(0);
       continue;
     }
-    const uint64_t taken_ms = frames_now_ms();
+    const bool trace_frames = log_on(Log::kFrames);
+    const uint64_t taken_ms = trace_frames ? frames_now_ms() : 0;
     for (const SwapEvent& e : swap.waits)
       if (!gpu::event_wait(e.name, e.value, kSwapWaitMs))
         ILOG(kMissing, "framebuffer: swap %u is shown before its event %llu reached %llu", swap.id,
@@ -1836,7 +1837,7 @@ void* show_swaps(void*) {
     bool copied = false;
     if (swap.surface) present(swap.id, swap.surface, true, &copied, swap.queued_ns);
     if (swap.held) iosurface::unhold(swap.surface);
-    if (log_on(Log::kFrames)) frames_note(taken_ms, swap.queued_ns / 1000000);
+    if (trace_frames) frames_note(taken_ms, swap.queued_ns / 1000000);
     // The surfaces of the swap before are off the glass.
     for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
     shown = std::move(swap.signals);
@@ -2164,9 +2165,10 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   } __attribute__((packed));
   Element q[6] = {};
   HidEventHeader head{};
-  const uint64_t arrived = commpage::absolute_time();
+  const bool trace_move = phase == 1 && log_on(Log::kFrames);
+  const uint64_t arrived = trace_move ? commpage::absolute_time() : 0;
   head.timestamp = mach_time_of(d.input_time, time_ns);
-  if (phase == 1 && log_on(Log::kFrames)) touches_note(arrived, head.timestamp);
+  if (trace_move) touches_note(arrived, head.timestamp);
   head.sender = g_nodes[d.node].id;
   HidDigitizerEventData hand{};
   hand.size = sizeof hand;
