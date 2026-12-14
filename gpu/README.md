@@ -57,11 +57,16 @@ Besides the device and build requirements ([README.md](../README.md),
   features as it starts). Tested on Adreno 840 (Qualcomm's driver, Vulkan 1.4.295,
   Android 16), ARM Mali-G715 (Google Pixel 9a / Tensor G4, driver `v1.r54p3`, Vulkan
   1.4.343), and ARM Mali-G2 Ultra NX MC12 (MediaTek MT6995 / Dimensity 9600 Pro, driver
-  `v1.r56p0`, Android 17). A watch's system draws with less: where no driver's device is
-  over the floor, the app starts its host once more under the small floor
-  (`M2V_SMALL_FLOOR`; floor.rs, `small`: `shaderOutputLayer` not required, compute
-  workgroups of 512), and the GPU then draws for the apps alone, the window server
-  compositing on the CPU (`--gpu-not backboardd`, with fwprep's `idroid-restore-apps`).
+  `v1.r56p0`, Android 17). A device the floor refuses for what it leaves optional draws
+  under a second, smaller floor: where no driver's device is over the floor, the app starts
+  its host once more under the small floor (`M2V_SMALL_FLOOR`; floor.rs, `small`:
+  `shaderOutputLayer` and 16-bit values in buffers not required, compute workgroups of 512).
+  A watch's system then draws for the apps alone, the window server compositing on the CPU
+  (`--gpu-not backboardd`, with fwprep's `idroid-restore-apps`). Turnip reports no 16-bit
+  storage access on an Adreno 6xx (tested on the 640, Snapdragon 855, Android 12 and Linux
+  4.14), the width the small floor leaves out beside `shaderOutputLayer` (8-bit access is
+  optional for every device: metal2vulkan 0041), so a phone or iPad using Turnip draws the
+  system itself under the small floor.
   On ARM Mali-G78 (Google Pixel 6 / Tensor, driver `v1.r54p3`), a phone's full compositor
   still cannot run. The app retries the small floor for the built-in wallpaper
   extensions and the camera service. For a development boot, start the host with
@@ -97,6 +102,11 @@ Where the device's own driver is below the floor and the package carries Turnip
 hooks and `libidroid_vulkan.so`, which `build-apk.sh` packs as native libraries), the host
 is started again with `--driver` on the package's library directory, and Turnip draws:
 the Adreno 740's case ([docs/gpu/adreno-740-turnip.md](../docs/gpu/adreno-740-turnip.md)).
+`--driver` is strict: libadrenotools returns a loader even where the driver given fails to
+load, so `libidroid_vulkan.so` asks each physical device which driver it is
+(`VK_DRIVER_ID_MESA_TURNIP` for Turnip, `VK_DRIVER_ID_MESA_PANVK` for PanVK) and leaves
+out every other one. A bundled driver that does not load leaves that attempt with no device,
+never taking the vendor's driver in its place.
 `files/gpu-driver` keeps which driver the last host took a device with, tried first at
 the next boot while the package and the system are the same (an update of either tries the
 device's own driver first again). The `driver` part needs Meson, Python's mako, packaging and pyyaml, flex,

@@ -95,12 +95,16 @@ final class Gpu {
      * where there is no host to start (a package built without it, a file `no-gpu` beside
      * the root, a GPU the library does not take): iOS then draws on the CPU. The driver the
      * last boot's host had is tried first, then the other, where the package carries Turnip.
-     * A watch's system asks less of a GPU than a phone's: where no driver's device is over
-     * metal2vulkan's floor, its host is tried once more under the small floor (floor.rs,
-     * `small`: ARM's Mali-G78 is over that one), and then draws for the apps alone, the window
-     * server compositing on the CPU (`--gpu-not backboardd`; the translator refuses the
-     * two-plane blends it composites with). On a phone allow the wallpaper providers and,
-     * with the Camera2 provider installed, the capture service. The display stays on the CPU.
+     * A GPU the floor refuses for what it leaves optional — a watch's, and a phone's or a pad's
+     * whose driver reports no 16-bit values in buffers (Turnip on Qualcomm's Adreno 640 and
+     * below, docs/gpu/): where no driver's device is over metal2vulkan's floor, its host is
+     * tried once more under the small floor (floor.rs, `small`: ARM's Mali-G78 and Adreno 640
+     * are over that one). A watch's then draws for the apps alone, the window server compositing
+     * on the CPU (`--gpu-not backboardd`; the translator refuses the two-plane blends it
+     * composites with); a phone's or a pad's on Turnip draws the system itself (and a package
+     * whose Turnip does not load never takes the system driver there). On a phone with
+     * the system driver (e.g. Mali-G78), allow the wallpaper providers and, with the Camera2
+     * provider installed, the capture service while the display stays on the CPU.
      */
     static List<String> start(Context c, File home, PhoneDisplay display, boolean enableCamera) {
         if (!supportsHost()) return Collections.emptyList();
@@ -121,12 +125,11 @@ final class Gpu {
             List<Driver> order = drivers(c, home);
             log.delete();
             boolean watch = device == Device.WATCH;
-            boolean hasPanvk = hasDriver(c, Driver.PANVK);
             boolean stuck = false;
-            for (int pass = 0; pass < (watch || device == Device.PHONE || hasPanvk ? 2 : 1) && !stuck; pass++)
+            for (int pass = 0; pass < 2 && !stuck; pass++)
             for (Driver drv : order) {
                 boolean small = pass == 1;
-                if (small && !watch && device != Device.PHONE && drv != Driver.PANVK) continue;
+                if (small && !smallPass(device, drv)) continue;
                 // The frames go to this app's window through the relay the package carries for a
                 // host of another user (the development boot's): for this one it only connects.
                 // For debugging, a file gpu-host.args beside the root, one argument a line: the
@@ -150,7 +153,7 @@ final class Gpu {
                     if (panel != null)
                         Collections.addAll(cmd, "--mode", panel[0] + "x" + panel[1]);
                 }
-                boolean restricted = small && device == Device.PHONE && drv != Driver.PANVK;
+                boolean restricted = small && device == Device.PHONE && drv == Driver.SYSTEM;
                 if (!restricted) Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so");
                 cmd.add(SOCKET);
                 long from = log.length();
@@ -158,7 +161,9 @@ final class Gpu {
                 // It listens once it has its device: a moment where there is one.
                 if (listens(p, log, from, SOCKET)) {
                     Log.i(TAG, "the GPU's host is up (" + drv.label
-                            + (restricted ? ", for selected services" : small && watch ? ", for the apps alone" : "") + ")");
+                            + (restricted ? ", for selected services"
+                                    : small ? (watch ? ", for the apps alone" : ", under the small floor")
+                                            : "") + ")");
                     remember(c, home, drv);
                     if (restricted) {
                         try {
@@ -234,12 +239,11 @@ final class Gpu {
         try {
             Device device = Device.current(c);
             boolean watch = device == Device.WATCH;
-            boolean hasPanvk = hasDriver(c, Driver.PANVK);
             boolean stuck = false;
-            for (int pass = 0; pass < (watch || device == Device.PHONE || hasPanvk ? 2 : 1) && !stuck; pass++)
+            for (int pass = 0; pass < 2 && !stuck; pass++)
             for (Driver drv : drivers(c, null)) {
                 boolean small = pass == 1;
-                if (small && !watch && device != Device.PHONE && drv != Driver.PANVK) continue;
+                if (small && !smallPass(device, drv)) continue;
                 List<String> cmd = new ArrayList<>();
                 cmd.add(host.getPath());
                 cmd.addAll(driver(c, drv));
@@ -251,7 +255,7 @@ final class Gpu {
                 if (up) {
                     remember(c, home, drv);
                     if (small && watch) return Probe.APPS;
-                    if (small && device == Device.PHONE && drv != Driver.PANVK) return Probe.SERVICES;
+                    if (small && device == Device.PHONE && drv == Driver.SYSTEM) return Probe.SERVICES;
                     return drv == Driver.PANVK ? Probe.EXPERIMENTAL : Probe.YES;
                 }
                 if (!ended) { stuck = true; break; }
@@ -261,6 +265,20 @@ final class Gpu {
             Log.w(TAG, "the GPU's host did not start", e);
         }
         return Probe.REFUSED;
+    }
+
+    /**
+     * Whether a second pass's small floor (floor.rs, `small`) is tried with this driver: a
+     * watch's with any driver, PanVK on any device, a phone's with the system driver (for
+     * selected services) or the package's Turnip (full system on Adreno 6xx), a pad's with the
+     * package's Turnip (full system on Adreno 6xx), and never system or Turnip on macOS.
+     * `--driver`'s shim takes no device but the driver it names (gpu/host/vulkan_shim.c), so a
+     * Turnip or PanVK pass that listens there took that driver or drew nothing.
+     */
+    private static boolean smallPass(Device device, Driver drv) {
+        if (device == Device.WATCH || drv == Driver.PANVK) return true;
+        if (drv == Driver.TURNIP) return device.ios();
+        return device == Device.PHONE;
     }
 
     private static boolean hasDriver(Context c, Driver drv) {
