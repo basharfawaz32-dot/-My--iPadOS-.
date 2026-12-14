@@ -47,9 +47,17 @@ add_executable(ikernel
   kernel/battery.cpp
   kernel/torch.cpp
   kernel/wifi.cpp
+  kernel/settings.cpp
   kernel/hostlink.cpp
   kernel/threads.cpp
   kernel/kevent.cpp
 )
 target_include_directories(ikernel PRIVATE kernel)
+# What iOS's Settings shows of this build (settings.cpp), as git describes it.
+execute_process(COMMAND git describe --tags --match "v[0-9]*" --always --dirty WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+  OUTPUT_VARIABLE IDROID_VERSION OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+if(NOT IDROID_VERSION)
+  set(IDROID_VERSION unknown)
+endif()
+set_source_files_properties(kernel/settings.cpp PROPERTIES COMPILE_DEFINITIONS "IDROID_VERSION=\"${IDROID_VERSION}\"")
 target_link_options(ikernel PRIVATE -static)

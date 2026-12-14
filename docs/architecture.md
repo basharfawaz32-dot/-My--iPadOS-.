@@ -83,6 +83,8 @@ preparation step, compiled both as `libfwprep.so` for the Android app and as a h
    files themselves live in the root directory).
 6. **Launchd jobs (`fwprep job`).** Registers iDroid's own guest daemons into the firmware's
    `launchd` job cache (`/System/Library/xpc/launchd.plist`).
+7. **Settings (`fwprep settings`).** Puts the section "iDroid" into iOS's own Settings, before
+   each boot ([settings.md](settings.md)).
 
 `fwprep install` reports each completed step's elapsed time on stderr. These timings appear
 in the CI install log and in the app's `fwprep.log`. Download and first boot are separate.
@@ -327,10 +329,11 @@ and malformed names. A standalone guest does not run the system daemons.
 | `kernel/threads.cpp`, `kevent.cpp` | pthreads, the workqueue, semaphores; `kqueue`, `kevent`, workloops |
 | `kernel/proc.cpp`, `shm.cpp`, `vm.cpp`, `memobj.cpp` | processes; the shared arena and its locks; the guest address space; memory entries |
 | `kernel/iokit.cpp`, `iosurface.cpp`, `hostlink.cpp` | IOKit registry and user clients (framebuffer, HID, keybag); IOSurface; the panel link and the audio link |
+| `kernel/settings.cpp` | the choices made in iOS's Settings, in the section "iDroid" ([settings.md](settings.md)) |
 | `kernel/isa_compat.cpp`, `codesign.cpp`, `gpu.cpp` | software fallbacks for missing Armv8.3 instructions; code-signing stubs; GPU IOKit transport |
 | `kernel/gen/` | trap and MIG routine names, generated from XNU's tables (`tools/gen_*_names.py`) |
 | `fw/` | `isa_census.py` (which instructions the firmware's cache uses) |
-| `tools/fwprep/` | firmware preparation (Go), on device and host alike: AEA/APFS extraction, shared cache (`cache.go`), IOKit registry (`registry.go`), Data volume (`data.go`), launchd job cache (`launchd.go`); built by `scripts/build-fwprep.sh` |
+| `tools/fwprep/` | firmware preparation (Go), on device and host alike: AEA/APFS extraction, shared cache (`cache.go`), IOKit registry (`registry.go`), Data volume (`data.go`), launchd job cache (`launchd.go`), the section "iDroid" of iOS's Settings (`settings.go`, `settings.json`); built by `scripts/build-fwprep.sh` |
 | `tools/` | `panel.py` (panel and audio link client), `display-relay.c`, `gen_logo.py`, `gen_mig_names.py`, `gen_trap_names.py` |
 | `guest/audio/` | speaker and actuator driver loaded by iOS's audio server (built with the iOS SDK, `arm64e`) |
 | `guest/dns/` | IPv4 DNS bridge (`idroid-dns`) for libc and `Network.framework` (`scripts/build-dns.sh`) |

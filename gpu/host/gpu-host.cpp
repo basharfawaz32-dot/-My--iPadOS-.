@@ -90,6 +90,10 @@
 #include "RgfxRegionSpans.hpp"
 #include "RgfxSharedEventPorts.hpp"
 #include "RgfxSubmitGate.hpp"
+
+#ifndef IDROID_VERSION
+#define IDROID_VERSION "unknown"  // scripts/build-gpu.sh says it
+#endif
 #include "RgfxUserClientABI.hpp"
 
 #include "gpu_link.h"
@@ -3473,6 +3477,13 @@ int main(int argc, char** argv) {
         else host.dump();
       }
   }).detach();
+  // For the page in iOS's Settings (kernel/settings.cpp): this build, once it has its device.
+  if (const char* about = getenv("IDROID_ABOUT")) {
+    if (FILE* f = fopen(about, "we")) {
+      fprintf(f, "%s\n", IDROID_VERSION);
+      fclose(f);
+    }
+  }
   say("listening on %s", path);
   for (;;) {
     int fd = accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);

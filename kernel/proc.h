@@ -34,6 +34,9 @@ bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, in
 void on_exit(int status);
 // Does not return on a thread of a process that another of its threads is ending.
 void stay_if_ending();
+// Ends the whole system from launchd's process, as its reboot() asks (bsd_misc.cpp): the host
+// boots it again unless it is a shut down.
+[[noreturn]] void end_system(bool halt);
 
 trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a);
 trap::Sys execve(trap::Ctx& c, const uint64_t* a);

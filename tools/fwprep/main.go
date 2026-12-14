@@ -13,6 +13,8 @@
 //	                                                         (data.go; scripts/prepare-data.sh)
 //	fwprep job -root DIR                                      iDroid's own daemons into launchd's
 //	                                                         job cache (launchd.go)
+//	fwprep settings -root DIR [-platform P] [-add FILE]...  the section "iDroid" of iOS's
+//	                                                         Settings (settings.go); -off: not
 //	fwprep locale -root DIR [-locale L ...]                  Android's language, region,
 //	                                                         clock format, appearance (locale.go)
 //	fwprep ls IMAGE.aea [PATH], extract, decrypt              looking into the images
@@ -52,6 +54,8 @@ func main() {
 		err = decryptCmd(os.Args[2:])
 	case "job":
 		err = jobCmd(os.Args[2:])
+	case "settings":
+		err = settingsCmd(os.Args[2:])
 	case "locale":
 		err = localeCmd(os.Args[2:])
 	case "wifi":
@@ -77,6 +81,7 @@ func usage() {
        fwprep registry -root DIR [DEVICETREE]
        fwprep data -root DIR -ikernel PATH [-lockscreen]
        fwprep job -root DIR
+       fwprep settings -root DIR [-platform P] [-add FILE]... [-off]
        fwprep locale -root DIR [-locale L] [-languages A,B] [-hour24 yes|no] [-dark yes|no]
        fwprep wifi -root DIR [-remove]`)
 	os.Exit(2)

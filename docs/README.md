@@ -11,6 +11,8 @@ Developer and technical documentation for iDroid.
 - [Development & debugging](development.md) — `IDROID_TARGET` (`shell`, `app` or
   `local`), running tests, `ikernel` CLI options, `tools/panel.py`, `fwprep data`/`cache`
   workflows, and common debugging pitfalls.
+- [The section "iDroid" in iOS's Settings](settings.md) — adding a switch or a list to it, and
+  how it works.
 - [GPU engineering notes](gpu/README.md) — deep-dive investigations and Vulkan driver
   workarounds (for GPU architecture, build, tests, and benchmarks, see
   [gpu/README.md](../gpu/README.md)).

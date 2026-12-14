@@ -52,6 +52,7 @@ final class GuestFiles {
         shallowFramebuffer(root);
         timeZone(root, device);
         registry(c, root);
+        settings(c, root);
         if (enableCamera) camera(c, root);
     }
 
@@ -204,6 +205,27 @@ final class GuestFiles {
             else if (p.exitValue() != 0) Log.w(TAG, "fwprep job failed (files/fwprep-job.log)");
         } catch (IOException e) {
             Log.w(TAG, "cannot register guest daemons", e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * The section "iDroid" in iOS's own Settings (docs/settings.md), of this build: what differs
+     * in the root is written, and nothing where it is current. What was chosen there ikernel reads.
+     */
+    private static void settings(Context c, File root) {
+        File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
+        if (!fwprep.exists()) return;
+        try {
+            Process p = new ProcessBuilder(fwprep.getPath(), "settings", "-root", root.getPath(), "-platform", "android")
+                    .redirectErrorStream(true)
+                    .redirectOutput(new File(root.getParentFile(), "fwprep-settings.log"))
+                    .start();
+            if (!p.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) p.destroy();
+            else if (p.exitValue() != 0) Log.w(TAG, "fwprep settings failed (files/fwprep-settings.log)");
+        } catch (IOException e) {
+            Log.w(TAG, "cannot put iDroid's section into Settings", e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
