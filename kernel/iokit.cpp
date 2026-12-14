@@ -92,20 +92,18 @@ constexpr uint32_t kWrappedKeyMagic = 0x574b4449;  // 'IDKW': AppleKeyStore wrap
 
 // ---- values (OSObject trees) ---------------------------------------------------------------
 
+struct DictEntry;
+
 struct Value {
   enum T : uint8_t { kNone, kDict, kArray, kSet, kNumber, kString, kData, kBool } t = kNone;
   uint64_t num = 0;
   uint32_t bits = 64;
   bool b = false;
   std::string s;  // string or data bytes
-  std::vector<std::pair<std::string, Value>> dict;
+  std::vector<DictEntry> dict;
   std::vector<Value> arr;
 
-  const Value* get(const char* key) const {
-    for (const auto& kv : dict)
-      if (kv.first == key) return &kv.second;
-    return nullptr;
-  }
+  const Value* get(const char* key) const;
 
   // IOKit's serializer marks a floating-point CFNumber by its size, 63 bits for a double and
   // 31 for a float, and sends its bits as they are (Flutter gives an IOSurface's width and
@@ -135,6 +133,17 @@ struct Value {
     return d > -9.2e18 && d < 9.2e18 ? static_cast<uint64_t>(static_cast<int64_t>(d)) : UINT64_MAX;
   }
 };
+
+struct DictEntry {
+  std::string first;
+  Value second;
+};
+
+inline const Value* Value::get(const char* key) const {
+  for (const auto& kv : dict)
+    if (kv.first == key) return &kv.second;
+  return nullptr;
+}
 
 bool equal(const Value& a, const Value& b) {
   if (a.t != b.t) {

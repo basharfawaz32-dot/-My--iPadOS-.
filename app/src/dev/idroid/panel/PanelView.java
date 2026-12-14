@@ -502,25 +502,37 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (w >= 2 * panelWidth) w = (float) Math.floor(w / panelWidth) * panelWidth;
         }
         h = w / aspect;
-        pixelScale = panelWidth > 0 ? w / panelWidth : 0;
         laidOutSize = hostSize;  // 0 where the rectangle is not made for the host's pictures
         float left = (width - w) / 2, top = (height - h) / 2;
+        int l, t, r, b;
         synchronized (lock) {
             if (zoomButton != null && zoom > 1f) {
                 // Larger, about the point the fingers left in the middle; never further than
                 // its own edge, so no side of the view is empty that the panel could fill.
                 w *= zoom;
                 h *= zoom;
-                pixelScale *= zoom;
                 left = w <= width ? (width - w) / 2 : Math.max(width - w, Math.min(0, width / 2f - zoomX * w));
                 top = h <= height ? (height - h) / 2 : Math.max(height - h, Math.min(0, height / 2f - zoomY * h));
                 zoomX = (width / 2f - left) / w;
                 zoomY = (height / 2f - top) / h;
             }
-            screen.set(left, top, left + w, top + h);
+            l = Math.round(left);
+            t = Math.round(top);
+            r = Math.round(left + w);
+            b = Math.round(top + h);
+            if (w <= width) {
+                l = Math.max(0, l);
+                r = Math.min(width, r);
+            }
+            if (h <= height) {
+                t = Math.max(0, t);
+                b = Math.min(height, b);
+            }
+            screen.set(l, t, r, b);
             outline.rewind();
-            if (watch) outline.addRoundRect(screen, w * WATCH_CORNER, w * WATCH_CORNER, android.graphics.Path.Direction.CW);
+            if (watch) outline.addRoundRect(screen, (r - l) * WATCH_CORNER, (r - l) * WATCH_CORNER, android.graphics.Path.Direction.CW);
         }
+        pixelScale = panelWidth > 0 ? (r - l) / (float) panelWidth : 0;
         placeLayer();
         Runnable told = onLayout;
         if (told != null) post(told);
@@ -614,8 +626,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         synchronized (lock) {
             l = Math.round(screen.left);
             t = Math.round(screen.top);
-            w = Math.round(screen.width());
-            h = Math.round(screen.height());
+            w = Math.round(screen.right) - l;
+            h = Math.round(screen.bottom) - t;
             alpha = shown(SystemClock.uptimeMillis());
         }
         // A failure keeps the layer hidden here too: a relayout or a power update must not
@@ -630,9 +642,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             boolean byFrame;
             SurfaceHolder target;
             boolean showTrackpad;
+            boolean layerOnScreen = DisplayLink.onScreen(this);
             synchronized (lock) {
                 target = externalHolder != null ? externalHolder : (surfaceReady ? getHolder() : null);
                 if (target == null) return;
+                if (layerOnScreen) frame = null;
                 showTrackpad = externalHolder != null && surfaceReady;
                 byFrame = frame == null;  // the link's pictures, not the GPU's, are the panel here
             }
@@ -889,6 +903,17 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         layoutScreen(w, h);
     }
 
+    /** Clears any stale CPU fallback bitmap once the GPU layer has completed on screen. */
+    void onLayerShown() {
+        if (!DisplayLink.onScreen(this)) return;
+        boolean hadFrame;
+        synchronized (lock) {
+            hadFrame = frame != null;
+            frame = null;
+        }
+        if (hadFrame) draw();
+    }
+
     /** Keeps the picture moving while the animation tells its story or fades, or may soon start. */
     private void keepMoving() {
         boolean moving;
@@ -989,6 +1014,16 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     @Override
     public void onFrame(int width, int height, ByteBuffer pixels) {
+        if (DisplayLink.onScreen(this)) {
+            boolean hadFrame;
+            synchronized (lock) {
+                hadFrame = frame != null;
+                frame = null;
+                ++linkFrames;
+            }
+            if (hadFrame) draw();
+            return;
+        }
         boolean resized = false;
         synchronized (lock) {
             if (frame == null || frame.getWidth() != width || frame.getHeight() != height) {
