@@ -1,0 +1,346 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TangYuanqing <22631775+TangYuanqing@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 20:43:40 +0800
+Subject: [PATCH] extended-range: lower single-sample two-plane and BGR10_XR
+ shader blends over in-place inputs
+
+Single-sample own_inputs render passes on unordered GPUs (such as Adreno 750 without VK_EXT_rasterization_order_attachment_access) already split multi-triangle framebuffer-fetch draws with per-triangle BY_REGION barriers. Allow plan_shader_blend and graphics pipeline linking to lower single-sample RGB10A8_2P_XR10 and BGR10_XR shader-emulated blends over Set 3 input attachments on unordered profiles (recording PrecisionNote::UnorderedFetchWithinDraw) so Core Animation fixed_frag_lph_cph and WebKit GPU compositing no longer fail with FormatCause::TwoPlaneBlend. Two-plane multiply on an unordered device keeps lowering's fixed-function window blend (fixed_plane_multiply) even where the function fetches the target itself, so link keeps the Vulkan blend its output is written for.
+
+SEMANTICS_VERSION 2435 -> 2436.
+
+Upstream-Status: Pending
+Signed-off-by: TangYuanqing <22631775+TangYuanqing@users.noreply.github.com>
+---
+ crates/metal2vulkan/src/cache/mod.rs          |   2 +-
+ .../lower/stage_io/extended_unorm_color.rs    |  25 ++-
+ .../src/pipeline/link/graphics.rs             |  17 +-
+ .../tests/engine_extended_range/targets.rs    | 171 ++++++++++++++++--
+ 4 files changed, 188 insertions(+), 27 deletions(-)
+
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 9a7914d7a72cb535c1def0239ad380a1b80d175c..5dc6062fb52282b3385d6a45d54ae0652eae86d7 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2435;
++pub const SEMANTICS_VERSION: u32 = 2436;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
+index b6ed3e4ef276bb09a6a985dcc2e00f5c72fb8bef..732fda4e0eec76c2bcf547edc50576e582e1aa01 100644
+--- a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
++++ b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
+@@ -127,12 +127,13 @@ fn refused_blend(e: ExtendedUnormColor) -> Error {
+ }
+ 
+ /// Plan a shader-emulated RGB blend for color attachment `color` (`RGB10A8_2P_XR10` or
+-/// `BGR10_XR`) strictly over the ordered in-place input-attachment path
+-/// (`VK_EXT_rasterization_order_attachment_access` + `LoweringInputs::input_attachments`).
+-/// Retains the pipeline refusal whenever primitive-order reads of every destination plane the
+-/// blend uses cannot be guaranteed (e.g. feedback-loop / dynamic-rendering paths, `bare` passes
+-/// without input attachments, devices without rasterization-order color attachment access,
+-/// arrayed fetches, or planes past `IN_PLACE_COLORS`).
++/// `BGR10_XR`) over the in-place input-attachment path (`LoweringInputs::input_attachments`).
++/// Ordered devices (`VK_EXT_rasterization_order_attachment_access`) execute overlapping fragments
++/// in raster order; single-sample unordered devices rely on the runtime's per-triangle `BY_REGION`
++/// barriers and record `PrecisionNote::UnorderedFetchWithinDraw`. Retains the pipeline refusal
++/// whenever `input_attachments` cannot serve the reads (multisampled unordered passes, feedback-loop
++/// / dynamic-rendering / `bare` passes without input attachments, arrayed fetches, or planes past
++/// `IN_PLACE_COLORS`).
+ fn plan_shader_blend(
+     cx: &mut SelectCx<'_>,
+     color: u32,
+@@ -145,8 +146,13 @@ fn plan_shader_blend(
+     if e.plane.is_some() && cx.inputs.multisampled {
+         return Err(Unsupported::format_use(FormatCause::TwoPlaneSamples).into());
+     }
+-    let ordered = VkFeature::RasterizationOrderColorAttachmentAccess;
+-    if !cx.profile.fields().enabled.features.contains(&ordered) {
++    let ordered = cx
++        .profile
++        .fields()
++        .enabled
++        .features
++        .contains(&VkFeature::RasterizationOrderColorAttachmentAccess);
++    if !ordered && cx.inputs.multisampled {
+         return Err(refused_blend(e));
+     }
+     if cx.inputs.arrayed_fetches.contains(&color)
+@@ -176,6 +182,9 @@ fn plan_shader_blend(
+     cx.families.fragment.in_place_colors.insert(color, false);
+     cx.facts.insert(RuntimeFact::FramebufferFetch { color });
+     crate::lower::fragment::fetch::plan_sample(cx)?;
++    if !ordered {
++        cx.precision.insert(PrecisionNote::UnorderedFetchWithinDraw);
++    }
+     cx.precision.insert(PrecisionNote::ExtendedRangeFetch);
+     cx.precision.insert(PrecisionNote::ExtendedRangeBlend);
+     cx.families.stage_io.extended_unorm_shader_blends.insert(
+diff --git a/crates/metal2vulkan/src/pipeline/link/graphics.rs b/crates/metal2vulkan/src/pipeline/link/graphics.rs
+index 5df1940ceb3acff4770e5b7db92f45591c67d905..d3a5eb542d2a331eb1df4de62528d9cef0c1142c 100644
+--- a/crates/metal2vulkan/src/pipeline/link/graphics.rs
++++ b/crates/metal2vulkan/src/pipeline/link/graphics.rs
+@@ -420,12 +420,23 @@ pub fn graphics_state(
+                             && color_writes::extended_unorm_blended(a)
+                             && fs.is_some_and(|f| {
+                                 let b = crate::pipeline::lower_inputs::ExtendedUnormBlend::of(a);
++                                let multisampled =
++                                    r.raster_sample_count > 1 && r.rasterization_enabled;
++                                let ordered = p.fields().enabled.features.contains(
++                                    &crate::device::requirements::VkFeature::RasterizationOrderColorAttachmentAccess,
++                                );
++                                // Lowering keeps an unordered device's two-plane multiply
++                                // fixed-function (its output the mask's complement and XR
++                                // black) even where the function fetches the target itself.
+                                 if !crate::pipeline::extended_blend::shader_blend_supported(
+                                     a.pixel_format,
+                                     &b,
+-                                ) || !p.fields().enabled.features.contains(
+-                                    &crate::device::requirements::VkFeature::RasterizationOrderColorAttachmentAccess,
+-                                ) {
++                                ) || crate::pipeline::extended_blend::fixed_plane_multiply(
++                                    a.pixel_format,
++                                    &b,
++                                    p,
++                                ) || (!ordered && multisampled)
++                                {
+                                     return false;
+                                 }
+                                 let has_input = |slot: u32| {
+diff --git a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
+index 4c3d760566589816ec460ac0d5d5ab83e2d2fac9..ce27161002a14186a3b69052bf8c4d5f89f323d8 100644
+--- a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
++++ b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
+@@ -1116,9 +1116,10 @@ fn uncovered_two_plane_and_bgr10_blends_require_ordered_input_attachments() {
+         check_words_valid(&w, &f.requirements, &ordered).expect("plane-4 multiply L3");
+     }
+ 
+-    // 3. Profile WITHOUT `RasterizationOrderColorAttachmentAccess` (`moltenvk-m3`): even WITH
+-    //    `input_attachments` populated, shader blending MUST refuse because overlapping fragments
+-    //    within a draw are unordered.
++    // 3. Profile WITHOUT `RasterizationOrderColorAttachmentAccess` (`moltenvk-m3`): `multiply`
++    //    keeps its fixed-function window blend, while other single-sample shader blends lower over
++    //    `input_attachments` (recording `PrecisionNote::UnorderedFetchWithinDraw`). Without
++    //    `input_attachments` (`bare` / feedback-loop), shader blends stay refused.
+     let unordered = venue("moltenvk-m3");
+     assert!(
+         !unordered
+@@ -1128,7 +1129,8 @@ fn uncovered_two_plane_and_bgr10_blends_require_ordered_input_attachments() {
+             .contains(&VkFeature::RasterizationOrderColorAttachmentAccess),
+         "moltenvk-m3 lacks RasterizationOrderColorAttachmentAccess"
+     );
+-    for (name, src, dst, op, _, _) in cases {
++    let v_unordered = compile(&bc, "rt6_fill_vertex", &unordered).expect("vertex");
++    for (name, src, dst, op, needs_alpha, want_plane_blend) in cases {
+         let mut r = pipeline_of(PixelFormat::RGB10A82PXR10, ColorWriteMask::ALL, true);
+         let c = r.color_attachments[0].as_mut().unwrap();
+         c.source_rgb_blend_factor = src;
+@@ -1145,14 +1147,13 @@ fn uncovered_two_plane_and_bgr10_blends_require_ordered_input_attachments() {
+         );
+         if name == "multiply" {
+             inputs.input_attachments.clear();
+-            let v = compile(&bc, "rt6_fill_vertex", &unordered).expect("vertex");
+             let f = compile_with(&bc, "rt6_fill_rgba16float", &unordered, &inputs)
+                 .expect("fixed-function multiply");
+             assert!(f.interface.in_place_colors.is_empty());
+             assert!(f
+                 .precision
+                 .contains(&PrecisionNote::ExtendedRangeBlendWindow));
+-            let l = link(&[&v, &f], &render(&r), &unordered).expect("multiply link");
++            let l = link(&[&v_unordered, &f], &render(&r), &unordered).expect("multiply link");
+             let states = &l.graphics.as_ref().unwrap().color_attachments;
+             let rgb = states[0].unwrap().blend.unwrap();
+             assert_eq!(
+@@ -1166,18 +1167,53 @@ fn uncovered_two_plane_and_bgr10_blends_require_ordered_input_attachments() {
+             check_words_valid(&w, &f.requirements, &unordered).expect("multiply L3");
+             continue;
+         }
+-        let e = compile_with(&bc, "rt6_fill_rgba16float", &unordered, &inputs)
+-            .expect_err("unordered device must refuse shader blend");
++        let f = compile_with(&bc, "rt6_fill_rgba16float", &unordered, &inputs)
++            .unwrap_or_else(|e| panic!("unordered {name}: {e}"));
++        assert_eq!(f.interface.in_place_colors, [0u32], "unordered {name}");
++        assert!(
++            f.precision
++                .contains(&PrecisionNote::UnorderedFetchWithinDraw),
++            "unordered {name}: records unordered fetch note"
++        );
++        assert_eq!(
++            f.interface
++                .descriptors
++                .iter()
++                .any(|desc| desc.slot.kind == ResourceKind::InputAttachment(1)),
++            needs_alpha,
++            "unordered {name}: alpha plane input attachment"
++        );
++        let l = link(&[&v_unordered, &f], &render(&r), &unordered)
++            .unwrap_or_else(|e| panic!("unordered {name} link: {e}"));
++        let states = &l.graphics.as_ref().expect("graphics").color_attachments;
++        assert_eq!(states.len(), 2, "unordered {name}");
++        assert!(states[0].expect("color 0").blend.is_none(), "unordered {name}");
++        let pb = states[1].expect("alpha plane").blend.expect("alpha blend");
++        assert_eq!(
++            (pb.src_color, pb.dst_color, pb.color_op),
++            want_plane_blend,
++            "unordered {name}"
++        );
++        for s in [&*v_unordered, &*f] {
++            let w = relocate(s, &l.table).expect("relocate");
++            check_words_valid(&w, &s.requirements, &unordered)
++                .unwrap_or_else(|e| panic!("unordered {name} L3: {e}"));
++        }
++
++        let bare_inputs = fragment_inputs(&r, &unordered);
++        let e = compile_with(&bc, "rt6_fill_rgba16float", &unordered, &bare_inputs)
++            .expect_err("unordered bare must refuse");
+         assert!(
+             matches!(&e, Error::Unsupported(u)
+                 if u.cause == Some(Cause::Format(FormatCause::TwoPlaneBlend))),
+-            "unordered {name}: {e:?}"
++            "unordered bare {name}: {e:?}"
+         );
+     }
+ 
+     // 4. `BGR10_XR` clip-mask multiply (`DestinationColor`/`Zero`) and `ReverseSubtract`:
+-    //    succeeds with ordered `input_attachments`, refuses without `input_attachments` or
+-    //    without `RasterizationOrderColorAttachmentAccess`.
++    //    single-sample succeeds with `input_attachments` on both ordered and unordered profiles
++    //    (recording `UnorderedFetchWithinDraw` when unordered); refuses without
++    //    `input_attachments` or when multisampled on an unordered profile.
+     for (name, src, dst, op) in [
+         ("multiply", F::DestinationColor, F::Zero, O::Add),
+         ("reverse-subtract", F::One, F::One, O::ReverseSubtract),
+@@ -1218,16 +1254,54 @@ fn uncovered_two_plane_and_bgr10_blends_require_ordered_input_attachments() {
+             .expect_err("bgr10 bare must refuse");
+         assert!(is_format_refusal(&e), "bgr10 bare {name}: {e:?}");
+ 
+-        // With input_attachments on unordered profile: refused.
++        // Single-sample with input_attachments on unordered profile: succeeds in place.
+         let mut u_inputs = fragment_inputs(&r, &unordered);
+         u_inputs.input_attachments = crate::pipeline::color_writes::input_attachments(
+             &r.color_attachments,
+             false,
+             &unordered,
+         );
+-        let e = compile_with(&bc, "rt6_fill_rgba16float", &unordered, &u_inputs)
+-            .expect_err("bgr10 unordered must refuse");
+-        assert!(is_format_refusal(&e), "bgr10 unordered {name}: {e:?}");
++        let uf = compile_with(&bc, "rt6_fill_rgba16float", &unordered, &u_inputs)
++            .unwrap_or_else(|e| panic!("bgr10 unordered {name}: {e}"));
++        assert_eq!(uf.interface.in_place_colors, [0u32], "bgr10 unordered {name}");
++        assert!(
++            uf.precision
++                .contains(&PrecisionNote::UnorderedFetchWithinDraw),
++            "bgr10 unordered {name}: records unordered fetch note"
++        );
++        let ul = link(&[&v_unordered, &uf], &render(&r), &unordered)
++            .unwrap_or_else(|e| panic!("bgr10 unordered {name} link: {e}"));
++        assert!(
++            ul.graphics.as_ref().expect("graphics").color_attachments[0]
++                .unwrap()
++                .blend
++                .is_none(),
++            "bgr10 unordered {name}"
++        );
++        for s in [&*v_unordered, &*uf] {
++            let w = relocate(s, &ul.table).expect("relocate");
++            check_words_valid(&w, &s.requirements, &unordered)
++                .unwrap_or_else(|e| panic!("bgr10 unordered {name} L3: {e}"));
++        }
++
++        // Bare and multisampled on unordered profile: refused.
++        let u_bare = fragment_inputs(&r, &unordered);
++        let e = compile_with(&bc, "rt6_fill_rgba16float", &unordered, &u_bare)
++            .expect_err("bgr10 unordered bare must refuse");
++        assert!(is_format_refusal(&e), "bgr10 unordered bare {name}: {e:?}");
++
++        let mut ms_r = r.clone();
++        ms_r.raster_sample_count = 4;
++        let mut ms_inputs = fragment_inputs(&ms_r, &unordered);
++        ms_inputs.multisampled = true;
++        ms_inputs.input_attachments = crate::pipeline::color_writes::input_attachments(
++            &ms_r.color_attachments,
++            false,
++            &unordered,
++        );
++        let e = compile_with(&bc, "rt6_fill_rgba16float", &unordered, &ms_inputs)
++            .expect_err("bgr10 unordered multisampled must refuse");
++        assert!(is_format_refusal(&e), "bgr10 unordered ms {name}: {e:?}");
+     }
+ }
+ 
+@@ -1293,3 +1367,70 @@ fn ordered_r32_add_reads_the_input_only_without_native_blend() {
+         check_words_valid(&words, &f.requirements, p).unwrap();
+     }
+ }
++
++/// On an unordered device (`moltenvk-m3`), a function that fetches its `RGB10A8_2P_XR10` target
++/// itself (`exf_fetch_blend` reads `float4 [[color(0)]]`) under two-plane multiply
++/// (`DestinationColor` and `Zero`, added) keeps lowering's fixed-function window blend
++/// (`pipeline::extended_blend::fixed_plane_multiply`): its own in-place read of the target does not
++/// make link drop the Vulkan blend its output, the mask's complement and XR black, is written for.
++#[test]
++fn unordered_two_plane_multiply_keeps_its_fixed_blend_under_a_fetch() {
++    use crate::device::requirements::VkFeature;
++    use crate::metal::BlendFactor as F;
++    use crate::pipeline::artifact::PrecisionNote;
++    use vk::BlendFactor as V;
++    let Some(bc) = fixture() else {
++        return;
++    };
++    let fetch = match llvm_assemble(&engine_dir().join("exf_fetch_blend.ll")) {
++        Ok(b) => b,
++        Err(AssembleError::Missing(why)) => {
++            eprintln!("SKIPPED: {why}");
++            return;
++        }
++        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected exf_fetch_blend.ll: {why}"),
++    };
++    let unordered = venue("moltenvk-m3");
++    assert!(!unordered
++        .fields()
++        .enabled
++        .features
++        .contains(&VkFeature::RasterizationOrderColorAttachmentAccess));
++    let v = compile(&bc, "rt6_fill_vertex", &unordered).expect("vertex");
++    let mut r = pipeline_of(PixelFormat::RGB10A82PXR10, ColorWriteMask::ALL, true);
++    let c = r.color_attachments[0].as_mut().unwrap();
++    c.source_rgb_blend_factor = F::DestinationColor;
++    c.destination_rgb_blend_factor = F::Zero;
++    c.source_alpha_blend_factor = F::DestinationColor;
++    c.destination_alpha_blend_factor = F::Zero;
++    let mut inputs = fragment_inputs(&r, &unordered);
++    inputs.input_attachments =
++        crate::pipeline::color_writes::input_attachments(&r.color_attachments, false, &unordered);
++    let f = compile_with(&fetch, "exf_fetch_blend", &unordered, &inputs)
++        .unwrap_or_else(|e| panic!("fetching multiply: {e}"));
++    assert_eq!(
++        f.interface.in_place_colors,
++        [0u32],
++        "the fetch reads color 0 in place"
++    );
++    assert!(f
++        .precision
++        .contains(&PrecisionNote::ExtendedRangeBlendWindow));
++    let l = link(&[&v, &f], &render(&r), &unordered).expect("link");
++    let states = &l.graphics.as_ref().expect("graphics").color_attachments;
++    let rgb = states[0]
++        .expect("color 0")
++        .blend
++        .expect("fixed-function multiply keeps its blend");
++    assert_eq!(
++        (rgb.src_color, rgb.dst_color, rgb.color_op),
++        (V::SRC_ALPHA, V::ONE_MINUS_SRC_COLOR, vk::BlendOp::ADD)
++    );
++    assert_eq!((rgb.src_alpha, rgb.dst_alpha), (V::ZERO, V::ZERO));
++    let alpha = states[1].expect("alpha plane").blend.expect("alpha blend");
++    assert_eq!((alpha.src_color, alpha.dst_color), (V::DST_COLOR, V::ZERO));
++    for s in [&*v, &*f] {
++        let w = relocate(s, &l.table).expect("relocate");
++        check_words_valid(&w, &s.requirements, &unordered).expect("L3");
++    }
++}

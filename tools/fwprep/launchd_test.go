@@ -158,9 +158,10 @@ func TestDNSJob(t *testing.T) {
 // `fwprep job` restores previously pruned jobs and extensions without a firmware install.
 // v7 predates eager chronod, v10 still disabled photoanalysisd, v11 siriactionsd and linkd,
 // v12 intelligentroutingd and generativeexperiencesd, v13 kept the iPad's fairplayd.A2, v14
-// the App Store's daemons, and v15 duetexpertd and mobileassetd.
+// the App Store's daemons, v15 duetexpertd and mobileassetd, and v16 kept StandBy-only
+// poster extensions.
 func TestJobRepruneOldRoot(t *testing.T) {
-	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", ""} {
+	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", ""} {
 		name := strings.TrimSpace(stamp)
 		if name == "" {
 			name = "unstamped"
@@ -226,10 +227,15 @@ func repruneOldRoot(t *testing.T, stamp string) {
 	original[jobKey(fairplay)] = map[string]any{
 		"Label": fairplay, "MachServices": map[string]any{"com.apple.fairplayd.versioned": true}}
 	const poster = "/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex"
+	const clockAmbient = "/System/Library/ExtensionKit/Extensions/ClockPosterExtension.appex"
+	posterTemp := filepath.Join(root, "private/var/mobile/Library/Application Support/com.apple.PosterKit/temp/ClockPoster_1")
+	if err := os.MkdirAll(posterTemp, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	cache := filepath.Join(xpc, "launchd.plist")
 	if err := writePlist(cache+".orig", map[string]any{
 		"LaunchDaemons": original,
-		"AppExtensions": map[string]any{poster: map[string]any{}},
+		"AppExtensions": map[string]any{poster: map[string]any{}, clockAmbient: map[string]any{}},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -272,6 +278,12 @@ func repruneOldRoot(t *testing.T, stamp string) {
 	}
 	if _, ok := doc["AppExtensions"].(map[string]any)[poster]; !ok {
 		t.Error("poster extension still pruned")
+	}
+	if _, ok := doc["AppExtensions"].(map[string]any)[clockAmbient]; ok {
+		t.Error("StandBy-only ClockPosterExtension was not pruned")
+	}
+	if _, err := os.Stat(posterTemp); !os.IsNotExist(err) {
+		t.Errorf("PosterKit temp dir not cleaned by jobCmd: %v", err)
 	}
 	var disabled map[string]any
 	raw, _ = os.ReadFile(filepath.Join(db, "disabled.plist"))

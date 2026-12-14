@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v16\n"
+const launchdPruneVersion = "p1-2-v17\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -327,13 +327,20 @@ var launchdReenabledLabels = []string{
 	"com.apple.mobileassetd",
 }
 
-// Poster (wallpaper) AppExtensions removed from launchd.plist's AppExtensions table. None:
-// the wallpaper PosterBoard shows is whichever poster the Data volume has chosen, which can be
-// one other than MercuryPosterExtension; with that poster's extension gone from the table the
-// Home Screen has no wallpaper (and a folder's backdrop, drawn from it, is blank). Keeping them
-// costs some boot time where PosterBoard starts them. The auto-removable proxy apps stay aside
-// (data.go).
-var launchdDisabledAppExtensions = []string{}
+// Poster AppExtensions removed from launchd.plist's AppExtensions table. Lock Screen,
+// Incoming Call, and Backdrop wallpaper extensions stay: the wallpaper PosterBoard shows
+// is whichever poster the Data volume has chosen, and removing a Lock Screen poster's
+// extension leaves the Home Screen without a wallpaper (and folder backdrops blank).
+// StandBy-only providers (PRSupportedRoles = ["PRPosterRoleAmbient"] only) never serve
+// Lock Screen or Home Screen wallpapers, and leaving them registered makes PosterBoard
+// spawn a 6-extension refresh burst every 4 s and trap in ClockPosterExtension's
+// PRPosterRoleAmbient descriptor check ("descriptors must have descriptorIdentifiers").
+var launchdDisabledAppExtensions = []string{
+	"/System/Library/ExtensionKit/Extensions/AmbientPhotoFramePosterProvider.appex",
+	"/System/Library/ExtensionKit/Extensions/ClockPosterExtension.appex",
+	"/System/Library/PrivateFrameworks/AmbientUI.framework/PlugIns/InfographPoster.appex",
+	"/System/Library/PrivateFrameworks/ClockPoster.framework/PlugIns/ClockPosterExtension.appex",
+}
 
 // Daemons that keep their eager RunAtLoad through the prune. A client that asks for a Mach
 // service launchd only starts on demand gets an answer only if launchd can start it then;
@@ -690,6 +697,9 @@ func jobCmd(args []string) error {
 		return err
 	}
 	if err := pruneLaunchdCache(*root); err != nil {
+		return err
+	}
+	if err := cleanAmbientPosterStores(*root); err != nil {
 		return err
 	}
 	if err := refreshWatchCachePatches(*root); err != nil {

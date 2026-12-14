@@ -116,6 +116,9 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 	if err := pruneLaunchdCache(root); err != nil {
 		return err
 	}
+	if err := cleanAmbientPosterStores(root); err != nil {
+		return err
+	}
 	if err := ensureOwnJobs(root); err != nil {
 		return err
 	}

@@ -250,8 +250,12 @@ func TestPruneLaunchdCache(t *testing.T) {
 	origDoc := map[string]any{
 		"VersionNumber": uint64(42),
 		"AppExtensions": map[string]any{
-			"/System/Library/ExtensionKit/Extensions/MercuryPosterExtension.appex": map[string]any{"_executablePath": "mercury"},
-			"/System/Library/ExtensionKit/Extensions/PhotosPosterProvider.appex":   map[string]any{"_executablePath": "photos"},
+			"/System/Library/ExtensionKit/Extensions/MercuryPosterExtension.appex":                       map[string]any{"_executablePath": "mercury"},
+			"/System/Library/ExtensionKit/Extensions/PhotosPosterProvider.appex":                         map[string]any{"_executablePath": "photos"},
+			"/System/Library/ExtensionKit/Extensions/AmbientPhotoFramePosterProvider.appex":              map[string]any{"_executablePath": "ambient-photos"},
+			"/System/Library/ExtensionKit/Extensions/ClockPosterExtension.appex":                         map[string]any{"_executablePath": "clock"},
+			"/System/Library/PrivateFrameworks/AmbientUI.framework/PlugIns/InfographPoster.appex":        map[string]any{"_executablePath": "infograph"},
+			"/System/Library/PrivateFrameworks/ClockPoster.framework/PlugIns/ClockPosterExtension.appex": map[string]any{"_executablePath": "clock-fw"},
 		},
 		"LaunchDaemons": map[string]any{
 			"/System/Library/LaunchDaemons/com.apple.SpringBoard.plist": map[string]any{
@@ -311,6 +315,11 @@ func TestPruneLaunchdCache(t *testing.T) {
 	}
 	if _, ok := appex["/System/Library/ExtensionKit/Extensions/PhotosPosterProvider.appex"]; !ok {
 		t.Fatalf("PhotosPosterProvider was removed from AppExtensions: a chosen poster needs its extension")
+	}
+	for _, ax := range launchdDisabledAppExtensions {
+		if _, ok := appex[ax]; ok {
+			t.Fatalf("StandBy-only extension %q was not pruned from AppExtensions", ax)
+		}
 	}
 	lds := got["LaunchDaemons"].(map[string]any)
 
