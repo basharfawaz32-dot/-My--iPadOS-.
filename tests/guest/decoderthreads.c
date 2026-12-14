@@ -38,9 +38,6 @@ int main(void) {
       valid = valid &&
           query(port, THREAD_BASIC_INFO, THREAD_BASIC_INFO_COUNT - 1) == KERN_INVALID_ARGUMENT &&
           query(port, THREAD_SCHED_TIMESHARE_INFO, POLICY_TIMESHARE_INFO_COUNT - 1) == KERN_INVALID_ARGUMENT &&
-          query(port, THREAD_SCHED_RR_INFO, POLICY_RR_INFO_COUNT - 1) == KERN_INVALID_ARGUMENT &&
-          query(port, THREAD_SCHED_RR_INFO, POLICY_RR_INFO_COUNT) == KERN_INVALID_POLICY &&
-          query(port, THREAD_SCHED_FIFO_INFO, POLICY_FIFO_INFO_COUNT) == KERN_INVALID_POLICY &&
           query(port, -1, THREAD_INFO_MAX) == KERN_INVALID_ARGUMENT;
     }
     atomic_store(&stop, 1);

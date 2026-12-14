@@ -1269,29 +1269,24 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       return 0;
     }
     case gen::MIG_thread_info: {
-      // mach/thread_act.defs: (flavor, capacity) -> count, natural_t words.
-      uint32_t suspends;
-      if (kind != Kobj::kThread || (rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.data_size != 8 ||
-          !ipc::kobject_key(rq.remote, kind) || !thread_suspend_count_port(rq.remote, &suspends)) {
+      // (flavor, thread_info_outCnt) -> thread_info_outCnt, thread_info_out[...]
+      if (kind != Kobj::kThread || rq.data_size < 8) {
         n = r.simple(KERN_INVALID_ARGUMENT);
         return 0;
       }
-      uint32_t flavor = arg<uint32_t>(rq, 0), count = arg<uint32_t>(rq, 4);
-      // mach/thread_info.h and mach/policy.h. As in thread_policy_get, this is a
-      // timeshare thread. CPU accounting and sleep time are not tracked here.
-      if (flavor == 3 && count >= 10) {  // THREAD_BASIC_INFO
-        uint32_t state = suspends ? 2u /* STOPPED */ : 1u /* RUNNING */;
-        uint32_t info[] = {10, 0, 0, 0, 0, 0, 1 /* POLICY_TIMESHARE */, state, 0, suspends, 0};
-        n = r.simple(KERN_SUCCESS, info, sizeof info);
-      } else if (flavor == 10 && count >= 5) {  // THREAD_SCHED_TIMESHARE_INFO
-        // Default maximum, base and current priority, not depressed, no saved priority.
-        uint32_t info[] = {5, 63, 31, 31, 0, ~0u};
-        n = r.simple(KERN_SUCCESS, info, sizeof info);
-      } else if ((flavor == 11 && count >= 5) || (flavor == 12 && count >= 4)) {
-        n = r.simple(28 /* KERN_INVALID_POLICY */);  // THREAD_SCHED_RR_INFO / FIFO_INFO
-      } else {
+      int32_t flavor = arg<int32_t>(rq, 0);
+      // Scheduling information is only available through a live send right in this task.
+      if (flavor == 10 && ((rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.data_size != 8 ||
+                           !ipc::kobject_key(rq.remote, kind))) {
         n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
       }
+      uint32_t count = arg<uint32_t>(rq, 4);
+      if (count > 32) count = 32;  // THREAD_INFO_MAX
+      uint32_t reply[1 + 32] = {};
+      int kr = thread_info_port(rq.remote, flavor, reply + 1, &count);
+      reply[0] = count;
+      n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, reply, 4 * (1 + count));
       return 0;
     }
     case gen::MIG_thread_policy_get: {
