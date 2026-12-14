@@ -127,17 +127,11 @@ interactive web viewer. See [Dockerfile](Dockerfile) and
 [docker-compose.yml](docker-compose.yml) to build locally or mount optional guest
 components.
 
-#### macOS (experiment, does not boot to the desktop yet)
+#### macOS (experiment)
 
-> **Limitation:** macOS's WindowServer needs a Metal device and, unlike iOS, has no CPU
-> fallback. In the app that device is `reims-graphics.bundle` (built with Xcode) plus `gpu-host`
-> (Android-only, Metal on Vulkan). This image has neither, so macOS installs and starts but
-> `SkyLight` aborts with `No suitable Metal devices present after 30 seconds` and no desktop
-> appears. Use the Android app for macOS; the iPhone device works in Docker.
-
-The image can install and start the macOS 27.2.1 guest (MacBook Air M1) by choosing its
-device. It needs ~14 GB of downloads and ~65 GB of free disk, and keeps its own root in
-`/data/mac`, so the iPhone's files in the same volume stay as they are:
+The same image can boot the macOS 27.2.1 guest (MacBook Air M1, as in the app's macOS
+experiment) by choosing its device. It needs ~14 GB of downloads and ~65 GB of free disk, and
+keeps its own root in `/data/mac`, so the iPhone's files in the same volume stay as they are:
 
 ```sh
 docker run --rm -it \
@@ -148,6 +142,19 @@ docker run --rm -it \
   -e IDROID_DEVICE=MacBookAir10,1 \
   ghcr.io/ducminh1110/idroid:latest
 ```
+
+macOS's WindowServer needs a Metal device and, unlike iOS, has no CPU fallback. As in the app,
+it comes from reims-vgpu: the guest's Metal driver (`reims-graphics.bundle`, which only Xcode
+builds, so the Docker workflow builds it on a macOS runner and puts it in the image) and
+`gpu-host`, which the image carries (`scripts/build-gpu-linux.sh`) and which carries the
+commands out on Vulkan. With no GPU in the container that is Mesa's llvmpipe, on the CPU: slow.
+Pass a GPU's device (`--device /dev/dri`) to use its driver. `IDROID_GPU=0` starts no GPU host;
+the host's log is `/data/mac/gpu-host.log`. An image built locally with `docker build` has no
+bundle: mount one built with `scripts/build-gpu.sh bundle-mac` on a Mac at
+`/opt/idroid/guest/reims-graphics.bundle`.
+
+**Not yet verified end to end:** the Linux GPU host starts and creates its device on llvmpipe
+here, but a macOS guest drawing through it in a container has not been run.
 
 (With Compose: `IDROID_DEVICE=MacBookAir10,1 docker compose up --build`.) The web viewer
 then shows a landscape desktop: the mouse (left, right and middle buttons), the scroll

@@ -94,16 +94,59 @@ fi
 DEVICE_ARGS=()
 WEB_MODE=ios
 if [ "$DEVICE" = "$MAC_DEVICE" ]; then
-  # macOS's WindowServer (SkyLight) aborts after 30 s without a Metal device, and unlike iOS
-  # it has no CPU fallback. The device comes from reims-graphics.bundle (built with Xcode)
-  # and gpu-host (Android-only), neither of which this image has.
-  if [ ! -e "$ROOT_DIR/System/Library/Extensions/reims-graphics.bundle/Contents/MacOS/reims-graphics" ]; then
-    echo "[idroid] WARNING: no Metal driver (reims-graphics.bundle) in the macOS root, and this image" >&2
-    echo "[idroid] has no GPU host: expect 'No suitable Metal devices present' and no desktop." >&2
-    echo "[idroid] macOS is supported through the Android app; iOS (the default device) works here." >&2
-  fi
-  DEVICE_ARGS=(--panel "${IDROID_MAC_PANEL:-1920x1080@166}" --touch-rotate 0)
+  MAC_PANEL="${IDROID_MAC_PANEL:-1920x1080@166}"
+  DEVICE_ARGS=(--panel "$MAC_PANEL" --touch-rotate 0)
   WEB_MODE=mac
+
+  # macOS's WindowServer (SkyLight) aborts after 30 s without a Metal device, and unlike iOS it
+  # has no CPU fallback. Its device is reims-graphics.bundle (the guest's Metal driver, built
+  # with Xcode by the Docker workflow's macOS job, or mounted at
+  # /opt/idroid/guest/reims-graphics.bundle) and gpu-host, which carries its commands out on
+  # Vulkan: a GPU's driver (docker run --device /dev/dri), or Mesa's llvmpipe on the CPU.
+  GPU_ARGS=()
+  BUNDLE=""
+  for b in /opt/idroid/guest/reims-graphics.bundle /opt/idroid/docker/gpu-bundle-mac/reims-graphics.bundle; do
+    if [ -f "$b/Contents/MacOS/reims-graphics" ]; then BUNDLE="$b"; break; fi
+  done
+  GPU_HOST=/opt/idroid/gpu/bin/gpu-host
+  if [ "${IDROID_GPU:-1}" = "0" ]; then
+    echo "[idroid] IDROID_GPU=0: no GPU host; macOS will not reach its desktop (no Metal device)" >&2
+  elif [ -z "$BUNDLE" ]; then
+    echo "[idroid] WARNING: no Metal driver (reims-graphics.bundle) in this image and none mounted at" >&2
+    echo "[idroid] /opt/idroid/guest/reims-graphics.bundle: expect 'No suitable Metal devices present'." >&2
+    echo "[idroid] The image's macOS bundle comes from the Docker workflow's macOS job." >&2
+  elif [ ! -x "$GPU_HOST" ]; then
+    echo "[idroid] WARNING: no gpu-host in this image: expect 'No suitable Metal devices present'." >&2
+  else
+    EXT="$ROOT_DIR/System/Library/Extensions"
+    mkdir -p "$EXT" "$STATE/gpu/tmp"
+    rm -rf "$EXT/reims-graphics.bundle"
+    cp -a "$BUNDLE" "$EXT/reims-graphics.bundle"
+    chmod -R a+rX "$EXT/reims-graphics.bundle"
+    GPU_SOCKET="@idroid.gpu"
+    GPU_LOG="$STATE/gpu-host.log"
+    : > "$GPU_LOG"
+    HOME="$STATE/gpu" TMPDIR="$STATE/gpu/tmp" "$GPU_HOST" -v --mode "${MAC_PANEL%@*}" "$GPU_SOCKET" >> "$GPU_LOG" 2>&1 &
+    GPU_PID=$!
+    for _ in $(seq 1 150); do
+      if grep -q "gpu-host: listening on $GPU_SOCKET" "$GPU_LOG" 2>/dev/null; then break; fi
+      if ! kill -0 "$GPU_PID" 2>/dev/null; then break; fi
+      sleep 0.2
+    done
+    if grep -q "gpu-host: listening on $GPU_SOCKET" "$GPU_LOG" 2>/dev/null && kill -0 "$GPU_PID" 2>/dev/null; then
+      echo "[idroid] GPU host is up ($(grep -m1 -o 'deviceName[^,]*' "$GPU_LOG" || echo 'Vulkan device')); log: $GPU_LOG"
+      # What the app gives ikernel with a GPU (Gpu.options): the guest draws through it.
+      GPU_ARGS=(--gpu "$GPU_SOCKET" --gpu-not cameracaptured
+                --guest-env RB_DISABLE_GPU=1
+                --guest-env CA_DISABLE_COMPUTE_BLUR=1
+                --guest-env CA_DISABLE_BACKDROP_COMPUTE=1)
+    else
+      echo "[idroid] WARNING: the GPU host did not start (no usable Vulkan device?); last lines of $GPU_LOG:" >&2
+      tail -n 8 "$GPU_LOG" >&2 || true
+      echo "[idroid] macOS will not reach its desktop without a Metal device." >&2
+    fi
+  fi
+  DEVICE_ARGS+=("${GPU_ARGS[@]}")
 fi
 
 if [ "$WEB_PORT" != "0" ]; then

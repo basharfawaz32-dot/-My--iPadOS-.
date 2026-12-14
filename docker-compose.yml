@@ -18,12 +18,18 @@ services:
       # separate roots in the one idroid-data volume (/data and /data/mac), so switching is free.
       IDROID_DEVICE: "${IDROID_DEVICE:-iPhone14,7}"
       IDROID_MAC_PANEL: "${IDROID_MAC_PANEL:-1920x1080@166}"
+      IDROID_GPU: "${IDROID_GPU:-1}"   # macOS: start gpu-host (Metal on Vulkan); 0 for none
       IDROID_PANEL_BIND: "0.0.0.0"
       IDROID_WEB_PORT: "8080"
       IDROID_KEEP_FIRMWARE: "${IDROID_KEEP_FIRMWARE:-0}"
       IDROID_ARGS: "${IDROID_ARGS:-}"
+    # macOS draws through Vulkan: Mesa's llvmpipe (CPU) by default. For a GPU, pass its device:
+    # devices:
+    #   - /dev/dri:/dev/dri
     volumes:
       - idroid-data:/data
+      # macOS's Metal driver where the image was built without one (it needs Xcode):
+      # - ./build/gpu/bundle-mac/reims-graphics.bundle:/opt/idroid/guest/reims-graphics.bundle:ro
       # Optional macOS/Xcode-built guest components (see Dockerfile for details):
       # - ./build/guest-dns/idroid-dns:/opt/idroid/guest/idroid-dns:ro
       # - ./build/guest-audio/iDroidAudio.driver:/opt/idroid/guest/iDroidAudio.driver:ro
