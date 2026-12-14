@@ -1753,8 +1753,13 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       socklen_t size = sizeof peer;
       if (!getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &size)) value = kInterfaceIndex;
       else if (errno == ENOTCONN) {
-        sockaddr_in local{}; socklen_t n=sizeof local;
-        if (!getsockname(fd,reinterpret_cast<sockaddr*>(&local),&n) && local.sin_family==AF_INET && local.sin_addr.s_addr) value=kInterfaceIndex;
+        // A TCP handshake has selected a route. A local bind alone has not.
+        constexpr uint8_t kSynSent = 2;  // Linux TCP_SYN_SENT
+        tcp_info info{};
+        socklen_t n = sizeof info;
+        if (domain == AF_INET && !getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &n) &&
+            info.tcpi_state == kSynSent)
+          value = kInterfaceIndex;
       } else return Sys::fail(d::err(errno));
     } else {
       if (getsockopt(fd, level, opt, &value, len) < 0) return Sys::fail(d::err(errno));
