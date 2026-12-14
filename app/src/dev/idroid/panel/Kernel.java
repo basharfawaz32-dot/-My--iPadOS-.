@@ -152,6 +152,7 @@ final class Kernel {
             cmd.add("--panel-port");
             cmd.add(String.valueOf(port));
         }
+        cmd.addAll(AndroidStorage.kernelArgs(c, new File(home, "root"), device, extra));
         cmd.addAll(extra);
         boolean requestsGpu = BootStats.requestsGpu(cmd);
         if (device.ios()) Locales.apply(c, new File(home, "root"));  // Android's languages, region, clock format

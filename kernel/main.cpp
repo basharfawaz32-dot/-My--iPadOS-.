@@ -46,7 +46,7 @@ namespace {
 
 void usage() {
   fprintf(stderr,
-          "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
+          "usage: ikernel --root DIR [--mount[-ro] GUEST=HOST]... [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
           "[--phone-display WxH@SCALE] [--panel-port N] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
           "[--scratch DIR] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
           "/guest/program [args...]\n");
@@ -93,6 +93,12 @@ int main(int argc, char** argv) {
   const char* battery_socket = nullptr;
   const char* torch_socket = nullptr;
   const char* wifi_socket = nullptr;
+  struct PendingMount {
+    const char* spec;
+    bool read_only;
+  };
+  PendingMount mounts[path::kMaxMounts];
+  int nmount = 0;
   int first_pid = -1;
   const char* envs[64];
   int nenv = 0;
@@ -102,6 +108,10 @@ int main(int argc, char** argv) {
   int i = 1;
   for (; i < argc && argv[i][0] == '-'; ++i) {
     if (!strcmp(argv[i], "--root") && i + 1 < argc) root = argv[++i];
+    else if ((!strcmp(argv[i], "--mount") || !strcmp(argv[i], "--mount-ro")) && i + 1 < argc) {
+      if (nmount >= path::kMaxMounts) usage();
+      mounts[nmount++] = {argv[++i], strcmp(argv[i - 1], "--mount-ro") == 0};
+    }
     else if (!strcmp(argv[i], "--log") && i + 1 < argc) g_log_mask |= parse_log(argv[++i]);
     else if (!strcmp(argv[i], "-e") && i + 1 < argc && nenv < 62) envs[nenv++] = argv[++i];
     else if ((!strcmp(argv[i], "--guest-env") || !strcmp(argv[i], "--system-env")) && i + 1 < argc &&
@@ -180,6 +190,14 @@ int main(int argc, char** argv) {
          files.rlim_cur <= fileport::kPrivate ? ": too few for fileports" : "");
   if (scratch) path::set_shm_parent(scratch);
   path::set_root(root);
+  for (int m = 0; m < nmount; ++m) {
+    const char* eq = strchr(mounts[m].spec, '=');
+    if (!eq || eq == mounts[m].spec || !eq[1]) usage();
+    std::string guest(mounts[m].spec, static_cast<size_t>(eq - mounts[m].spec));
+    const char* host = eq + 1;
+    if (!path::add_mount(guest.c_str(), host, mounts[m].read_only)) usage();
+    logf("ikernel: mount %s -> %s (%s)", guest.c_str(), host, mounts[m].read_only ? "ro" : "rw");
+  }
   if (display) {
     if (!identity::configure_display(display)) usage();
     // 和 --panel 共用显示时序更新，避免缩放后仍上报固件的原始尺寸。

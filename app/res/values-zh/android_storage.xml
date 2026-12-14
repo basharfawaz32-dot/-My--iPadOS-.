@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="android_storage_title">安卓文件访问</string>
+    <string name="android_storage_off">关闭</string>
+    <string name="android_storage_ro">只读（推荐）</string>
+    <string name="android_storage_rw">读写</string>
+    <string name="android_storage_summary_off">关闭</string>
+    <string name="android_storage_summary_ro">只读</string>
+    <string name="android_storage_summary_rw">读写</string>
+    <string name="android_storage_need_perm">%1$s · 需要授予权限</string>
+    <string name="android_storage_grant">授予所有文件访问权限</string>
+    <string name="android_storage_grant_detail">允许 iDroid 读取安卓共享存储中的 EPUB 及其他全部文件</string>
+    <string name="android_storage_footer_off">将安卓共享存储直接挂载到“文件” App（我的 %1$s → Android），以便在“文件”及阅读类 App 中直接打开 EPUB 和其他所有文件，无需手动复制。</string>
+    <string name="android_storage_footer_off_mac">将安卓共享存储直接挂载到 /Users/darwin/Android，以便在 macOS 应用中直接打开本机文件。</string>
+    <string name="android_storage_footer_perm">请在安卓设置中授予“所有文件访问权限”，然后重启 %1$s 以生效。</string>
+    <string name="android_storage_footer_ready">将挂载到“我的 %1$s → Android”。下次启动时生效。</string>
+    <string name="android_storage_footer_fallback">当前暂挂载在 /var/mobile/Android。请在 %1$s 中打开一次“文件” App 并重启，即可出现在“我的 %2$s → Android”。</string>
+    <string name="android_storage_footer_mac_ready">将挂载到 /Users/darwin/Android。下次启动 macOS 时生效。</string>
+</resources>

@@ -390,6 +390,190 @@ int main() {
     }
   }
 
+  // Host bind mounts (--mount / --mount-ro): forward resolution (including /.nofollow/),
+  // reverse path::from_host, symlink confinement inside guest root, read-only guards,
+  // and virtualized mobile ownership (501) for paths mounted under /private/var/mobile.
+  {
+    char ext[path::kMax];
+    snprintf(ext, sizeof ext, "%s/pathtest-ext.XXXXXX", tmp);
+    if (!mkdtemp(ext)) {
+      perror("mkdtemp ext");
+      ++failures;
+    } else {
+      char ext_real[path::kMax];
+      const char* ext_canon = realpath(ext, ext_real) ? ext_real : ext;
+      std::string ext_books = std::string(ext_canon) + "/Books";
+      std::string ext_epub = ext_books + "/dune.epub";
+      std::string ext_escape = std::string(ext_canon) + "/escape";
+      std::string ext_rel = std::string(ext_canon) + "/rel";
+      mkdir(ext_books.c_str(), 0755);
+      if (FILE* f = fopen(ext_epub.c_str(), "w")) {
+        fputs("epub-bytes", f);
+        fclose(f);
+      }
+      chmod(ext_epub.c_str(), 0644);
+      symlink("/dir/file", ext_escape.c_str());
+      symlink("Books/dune.epub", ext_rel.c_str());
+
+      const char* guest_dirs[] = {
+          "/private",
+          "/private/var",
+          "/private/var/mobile",
+          "/private/var/mobile/Containers",
+          "/private/var/mobile/Containers/Shared",
+          "/private/var/mobile/Containers/Shared/AppGroup",
+          "/private/var/mobile/Containers/Shared/AppGroup/TEST-UUID",
+          "/private/var/mobile/Containers/Shared/AppGroup/TEST-UUID/File Provider Storage",
+          "/private/var/mobile/Containers/Shared/AppGroup/TEST-UUID/File Provider Storage/Android",
+      };
+      for (const char* gd : guest_dirs) {
+        at(gd, p);
+        mkdir(p, 0755);
+      }
+      const char* mount_guest =
+          "/private/var/mobile/Containers/Shared/AppGroup/TEST-UUID/File Provider Storage/Android";
+
+      // Validation checks.
+      if (path::add_mount("/", ext_canon, true) ||
+          path::add_mount("relative/path", ext_canon, true) ||
+          path::add_mount("/private/../tmp", ext_canon, true) ||
+          path::add_mount(mount_guest, "/", true)) {
+        fprintf(stderr, "FAIL add_mount accepted invalid path\n");
+        ++failures;
+      }
+
+      std::string mount_with_slash = std::string(mount_guest) + "/";
+      if (!path::add_mount(mount_with_slash.c_str(), ext_canon, true)) {
+        fprintf(stderr, "FAIL add_mount ro\n");
+        ++failures;
+      } else {
+        // Forward resolution, including /.nofollow/ used by LocalStorageFileProvider.
+        expect(mount_guest, 0, ext_canon);
+        std::string epub_guest = std::string(mount_guest) + "/Books/dune.epub";
+        expect(epub_guest.c_str(), 0, ext_epub.c_str());
+        std::string nofollow_epub = std::string("/.nofollow") + epub_guest;
+        expect(nofollow_epub.c_str(), 0, ext_epub.c_str());
+        // Sibling sharing name prefix must NOT match the mount.
+        std::string sibling = std::string(mount_guest) + "Extra";
+        at(sibling.c_str(), want);
+        expect(sibling.c_str(), 0, want);
+        // ".." inside and crossing out of the mount point.
+        std::string dotdot_in = std::string(mount_guest) + "/Books/../Books/dune.epub";
+        expect(dotdot_in.c_str(), 0, ext_epub.c_str());
+        std::string dotdot_out = std::string(mount_guest) + "/..";
+        at("/private/var/mobile/Containers/Shared/AppGroup/TEST-UUID/File Provider Storage", want);
+        expect(dotdot_out.c_str(), 0, want);
+        // Absolute symlink inside mounted host tree stays confined to guest root.
+        std::string escape_guest = std::string(mount_guest) + "/escape";
+        at("/dir/file", want);
+        expect(escape_guest.c_str(), 0, want);
+        // /.nofollow/ still rejects symlinks inside the mounted tree.
+        std::string nofollow_rel = std::string("/.nofollow") + mount_guest + "/rel";
+        expect(nofollow_rel.c_str(), darwin::ELOOP_);
+
+        // Reverse lookup path::from_host.
+        char rev[path::kMax];
+        if (!path::from_host(ext_canon, rev, sizeof rev) || strcmp(rev, mount_guest) != 0) {
+          fprintf(stderr, "FAIL from_host mount root: %s\n", rev);
+          ++failures;
+        }
+        if (!path::from_host(ext_epub.c_str(), rev, sizeof rev) || strcmp(rev, epub_guest.c_str()) != 0) {
+          fprintf(stderr, "FAIL from_host epub: %s\n", rev);
+          ++failures;
+        }
+        std::string bad_sibling_host = std::string(ext_canon) + "2/file";
+        if (path::from_host(bad_sibling_host.c_str(), rev, sizeof rev)) {
+          fprintf(stderr, "FAIL from_host matched sibling host prefix\n");
+          ++failures;
+        }
+        at("/dir/file", p);
+        if (!path::from_host(p, rev, sizeof rev) || strcmp(rev, "/dir/file") != 0) {
+          fprintf(stderr, "FAIL from_host guest root file: %s\n", rev);
+          ++failures;
+        }
+
+        // Read-only predicates, ownership (mobile 501), and mode write-bit stripping.
+        if (!path::is_mounted_host(ext_epub.c_str()) ||
+            !path::is_readonly_host(ext_epub.c_str()) ||
+            !path::is_readonly_guest(epub_guest.c_str()) ||
+            !path::is_mount_point_guest(mount_guest) ||
+            !path::is_mount_point_host(ext_canon) ||
+            path::is_mount_point_host(ext_epub.c_str()) ||
+            !darwin::is_readonly_host_path(ext_epub.c_str()) ||
+            !darwin::is_readonly_guest_path(epub_guest.c_str())) {
+          fprintf(stderr, "FAIL ro mount predicates\n");
+          ++failures;
+        }
+        if (darwin::set_guest_mode(ext_epub.c_str(), -1, 0600) != darwin::EROFS_ ||
+            darwin::set_owner(ext_epub.c_str(), -1, 501, 501) != darwin::EROFS_ ||
+            darwin::set_guest_flags(ext_epub.c_str(), -1, 0) != darwin::EROFS_) {
+          fprintf(stderr, "FAIL ro mount write guards\n");
+          ++failures;
+        }
+        struct stat st{};
+        if (stat(ext_epub.c_str(), &st) != 0) {
+          fprintf(stderr, "FAIL stat ext_epub\n");
+          ++failures;
+        } else {
+          darwin::apply_guest_mode(st, ext_epub.c_str(), -1);
+          if (st.st_uid != 501 || st.st_gid != 501 || (st.st_mode & 0777) != 0644) {
+            fprintf(stderr, "FAIL ro mount apply_guest_mode uid=%u gid=%u mode=%o\n",
+                    static_cast<unsigned>(st.st_uid), static_cast<unsigned>(st.st_gid),
+                    static_cast<unsigned>(st.st_mode & 0777));
+            ++failures;
+          } else {
+            printf("ok bind mount ro owner and mode\n");
+          }
+          // Group-only FUSE permissions (0060) are promoted to owner bits for mobile (501).
+          struct stat fuse_st = st;
+          fuse_st.st_mode = S_IFREG | 0060;
+          darwin::apply_guest_mode(fuse_st, ext_epub.c_str(), -1);
+          if (fuse_st.st_uid != 501 || (fuse_st.st_mode & 0777) != 0660) {
+            fprintf(stderr, "FAIL fuse group-only mode promotion mode=%o\n",
+                    static_cast<unsigned>(fuse_st.st_mode & 0777));
+            ++failures;
+          } else {
+            printf("ok bind mount fuse group-only mode promotion\n");
+          }
+        }
+
+        // Replacing same guest mount point as read-write flips read-only flags cleanly.
+        if (!path::add_mount(mount_guest, ext_canon, false) ||
+            path::is_readonly_host(ext_epub.c_str()) ||
+            path::is_readonly_guest(epub_guest.c_str()) ||
+            darwin::is_readonly_host_path(ext_epub.c_str())) {
+          fprintf(stderr, "FAIL rw mount override\n");
+          ++failures;
+        } else if (stat(ext_epub.c_str(), &st) == 0) {
+          darwin::apply_guest_mode(st, ext_epub.c_str(), -1);
+          if (st.st_uid != 501 || st.st_gid != 501 || (st.st_mode & 0200) == 0) {
+            fprintf(stderr, "FAIL rw mount apply_guest_mode uid=%u gid=%u mode=%o\n",
+                    static_cast<unsigned>(st.st_uid), static_cast<unsigned>(st.st_gid),
+                    static_cast<unsigned>(st.st_mode & 0777));
+            ++failures;
+          } else if (darwin::set_owner(ext_epub.c_str(), -1, 501, 501) != 0 ||
+                     darwin::set_guest_flags(ext_epub.c_str(), -1, 0) != 0) {
+            fprintf(stderr, "FAIL rw mount metadata no-op\n");
+            ++failures;
+          } else {
+            printf("ok bind mount rw owner and mode\n");
+          }
+        }
+      }
+
+      path::clear_mounts();
+      for (int idx = static_cast<int>(sizeof(guest_dirs) / sizeof(guest_dirs[0])) - 1; idx >= 0; --idx) {
+        at(guest_dirs[idx], p);
+        rmdir(p);
+      }
+      unlink(ext_rel.c_str());
+      unlink(ext_escape.c_str());
+      unlink(ext_epub.c_str());
+      rmdir(ext_books.c_str());
+      rmdir(ext_canon);
+    }
+  }
+
   // Clean up.
   at("/dir/file", p); unlink(p);
   at("/dir/sub", p); rmdir(p);

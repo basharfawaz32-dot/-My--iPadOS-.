@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="android_storage_title">Android ファイル</string>
+    <string name="android_storage_off">オフ</string>
+    <string name="android_storage_ro">読み取り専用（推奨）</string>
+    <string name="android_storage_rw">読み取りと書き込み</string>
+    <string name="android_storage_summary_off">オフ</string>
+    <string name="android_storage_summary_ro">読み取り専用</string>
+    <string name="android_storage_summary_rw">読み取りと書き込み</string>
+    <string name="android_storage_need_perm">%1$s・権限が必要</string>
+    <string name="android_storage_grant">すべてのファイルへのアクセスを許可</string>
+    <string name="android_storage_grant_detail">Android の共有ストレージから EPUB やその他のファイルを読み取れるようにします</string>
+    <string name="android_storage_footer_off">Android の共有ストレージを「ファイル」（この %1$s 内 → Android）に直接マウントし、コピーせずに EPUB やあらゆるファイルをファイル App や読書アプリから開けるようにします。</string>
+    <string name="android_storage_footer_off_mac">Android の共有ストレージを /Users/darwin/Android に直接マウントし、macOS アプリから開けるようにします。</string>
+    <string name="android_storage_footer_perm">Android の設定ですべてのファイルへのアクセスを許可してから、%1$s を再起動してください。</string>
+    <string name="android_storage_footer_ready">「この %1$s 内 → Android」にマウントされます。次回の起動時に適用されます。</string>
+    <string name="android_storage_footer_fallback">現在は /var/mobile/Android にマウントされます。%1$s で「ファイル」App を一度開いて再起動すると、「この %2$s 内 → Android」に表示されます。</string>
+    <string name="android_storage_footer_mac_ready">/Users/darwin/Android にマウントされます。次回の macOS 起動時に適用されます。</string>
+</resources>

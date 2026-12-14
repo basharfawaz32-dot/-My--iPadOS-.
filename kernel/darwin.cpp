@@ -122,18 +122,41 @@ void stat_from_linux(const struct ::stat& s, stat64_* o) {
 
 namespace {
 constexpr const char* kModeAttr = "user.idroid.mode";
+
+const char* resolve_host_path(const char* host_path, int fd, char* buf, size_t cap) {
+  if (host_path && strncmp(host_path, "/proc/self/fd/", 14) != 0) return host_path;
+  if (!host_path && fd < 0) return nullptr;
+  char link[64];
+  if (!host_path) snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+  ssize_t n = readlink(host_path ? host_path : link, buf, cap - 1);
+  if (n <= 0) return nullptr;
+  buf[n] = 0;
+  return buf;
+}
+
+bool is_mounted_target(const char* host_path, int fd) {
+  if (!path::has_mounts()) return false;
+  char buf[4096];
+  const char* p = resolve_host_path(host_path, fd, buf, sizeof buf);
+  return p && path::is_mounted_host(p);
+}
 }
 
 int set_guest_mode(const char* host_path, int fd, uint32_t mode, bool follow) {
-  if (host_path ? is_macos_sealed_host_path(host_path) : is_macos_sealed_fd(fd)) return EROFS_;
+  if (host_path ? is_readonly_host_path(host_path) : is_readonly_fd(fd)) return EROFS_;
   struct ::stat st;
   int r = fd >= 0 ? fstat(fd, &st) : (follow ? stat(host_path, &st) : lstat(host_path, &st));
   if (r != 0) return err(errno);
   if (S_ISLNK(st.st_mode)) return 0;  // symlink modes do not matter on Linux
+  const bool mounted = is_mounted_target(host_path, fd);
   uint32_t perms = mode & 07777;
   uint32_t host_perms = perms | (S_ISDIR(st.st_mode) ? 0700 : 0600);
   r = fd >= 0 ? fchmod(fd, host_perms) : chmod(host_path, host_perms);
-  if (r != 0) return err(errno);
+  if (r != 0) {
+    if (mounted && (errno == EPERM || errno == ENOTSUP || errno == EOPNOTSUPP)) return 0;
+    return err(errno);
+  }
+  if (mounted) return 0;  // Host bind mounts (e.g. Android FUSE) do not keep user.idroid.* xattrs.
   uint16_t v = static_cast<uint16_t>(perms);
   if (host_perms != perms) {
     if (fd >= 0) fsetxattr(fd, kModeAttr, &v, 2, 0);
@@ -168,10 +191,11 @@ bool is_immutable_system_path(const char* host_path) {
 }
 
 int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow) {
-  if (host_path ? is_macos_sealed_host_path(host_path) : is_macos_sealed_fd(fd)) return EROFS_;
+  if (host_path ? is_readonly_host_path(host_path) : is_readonly_fd(fd)) return EROFS_;
   struct ::stat st;
   int r = fd >= 0 ? fstat(fd, &st) : (follow ? stat(host_path, &st) : lstat(host_path, &st));
   if (r != 0) return err(errno);
+  if (is_mounted_target(host_path, fd)) return 0;
   // Linux forbids user.* xattrs (EPERM) on anything other than regular files and directories
   // (sockets, FIFOs, symlinks, device nodes).
   if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return 0;
@@ -218,6 +242,24 @@ bool is_macos_sealed_fd(int fd) {
   return is_macos_sealed_host_path(buf);
 }
 
+bool is_readonly_guest_path(const char* guest_path) {
+  return is_macos_sealed_guest_path(guest_path) || path::is_readonly_guest(guest_path);
+}
+
+bool is_readonly_host_path(const char* host_path) {
+  return is_macos_sealed_host_path(host_path) || path::is_readonly_host(host_path);
+}
+
+bool is_readonly_fd(int fd) {
+  if (fd < 0 || (!g_macos_ssv && !path::has_mounts())) return false;
+  char proc[32], buf[4096];
+  snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+  ssize_t n = readlink(proc, buf, sizeof buf - 1);
+  if (n <= 0) return false;
+  buf[n] = 0;
+  return is_readonly_host_path(buf);
+}
+
 uint32_t get_guest_flags(const char* host_path, int fd, bool follow) {
   char fd_buf[4096];
   const char* p = host_path;
@@ -231,7 +273,7 @@ uint32_t get_guest_flags(const char* host_path, int fd, bool follow) {
     }
   }
   if (p && is_macos_sealed_host_path(p)) return 0x00080000u;  // SF_RESTRICTED
-  if (p && is_immutable_system_path(p)) return 0;
+  if (p && (is_immutable_system_path(p) || path::is_mounted_host(p))) return 0;
   uint32_t flags = 0;
   ssize_t n = fd >= 0 ? fgetxattr(fd, kFlagsAttr, &flags, 4)
                       : (follow ? getxattr(host_path, kFlagsAttr, &flags, 4)
@@ -252,15 +294,19 @@ uint32_t default_owner(const char* host_path, int fd) {
     buf[n] = 0;
     host_path = buf;
   }
-  const char* m = strstr(host_path, "/private/var/mobile");
+  char guest[path::kMax];
+  const char* p = host_path;
+  if (path::has_mounts() && path::from_host(host_path, guest, sizeof guest)) p = guest;
+  const char* m = strstr(p, "/private/var/mobile");
   if (m && (m[19] == 0 || m[19] == '/')) return 501;
-  const char* u = strstr(host_path, "/Users/");
+  const char* u = strstr(p, "/Users/");
   if (u && u[7] != 0 && strncmp(u + 7, "Shared", 6) != 0) return 501;
   return 0;
 }
 
 int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool follow, bool is_new) {
-  if (host_path ? is_macos_sealed_host_path(host_path) : is_macos_sealed_fd(fd)) return EROFS_;
+  if (host_path ? is_readonly_host_path(host_path) : is_readonly_fd(fd)) return EROFS_;
+  if (is_mounted_target(host_path, fd)) return 0;
   uint32_t v[2] = {uid, gid};
   uint32_t def = default_owner(host_path, fd);
   int r;
@@ -301,6 +347,22 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
   if (host_path && is_immutable_system_path(host_path)) {
     if (need_owner) st.st_uid = st.st_gid = 0;
     return;
+  }
+  if (path::has_mounts()) {
+    char fd_buf[4096];
+    const char* p = resolve_host_path(host_path, fd, fd_buf, sizeof fd_buf);
+    if (p && path::is_mounted_host(p)) {
+      if (need_owner) st.st_uid = st.st_gid = default_owner(p, -1);
+      if (need_mode && !S_ISLNK(st.st_mode)) {
+        // Android FUSE shared storage can expose group-only permission bits on some OEMs;
+        // mirror them into owner bits so the guest user (mobile/darwin) can read them.
+        // Keep write bits intact as XNU does on MNT_RDONLY volumes (read-only enforcement
+        // happens via EROFS, MNT_RDONLY, and ATTR_CMN_USERACCESS so clonefile copies stay writable).
+        if ((st.st_mode & 0700) == 0 && (st.st_mode & 0070) != 0)
+          st.st_mode |= (st.st_mode & 0070) << 3;
+      }
+      return;
+    }
   }
   if (need_owner) {
     uint32_t own[2];

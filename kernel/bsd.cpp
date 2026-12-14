@@ -89,17 +89,14 @@ const char* gstr(uint64_t addr) { return reinterpret_cast<const char*>(addr); }
 Sys host(long r) { return r < 0 ? Sys::fail(d::err(errno)) : Sys::ok(static_cast<uint64_t>(r)); }
 
 
-// Guest path of an open directory fd (for *at calls): the host path minus the root.
+// Guest path of an open directory fd (for *at calls): maps host bind mounts and root.
 bool fd_guest_path(int fd, char* out) {
   char proc[64], host[path::kMax];
   snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
   ssize_t n = readlink(proc, host, sizeof host - 1);
   if (n <= 0) return false;
   host[n] = 0;
-  size_t rl = strlen(path::root());
-  if (strncmp(host, path::root(), rl) != 0) return false;
-  strcpy(out, host[rl] ? host + rl : "/");
-  return true;
+  return path::from_host(host, out, path::kMax);
 }
 
 // devfs disk nodes. A disk IOKit publishes has a block node (/dev/disk0s1) and a raw one
@@ -243,7 +240,7 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   // final component to a symlink after path::resolve() cannot open or truncate its target.
   if (path::has_nofollow_prefix(gpth)) lflags |= O_NOFOLLOW;
   if (((lflags & O_ACCMODE) != O_RDONLY || (lflags & (O_CREAT | O_TRUNC | O_APPEND))) &&
-      d::is_macos_sealed_host_path(host_path)) {
+      d::is_readonly_host_path(host_path)) {
     return Sys::fail(d::EROFS_);
   }
   if ((lflags & O_TRUNC) && is_log_file(-1, host_path)) {
@@ -700,18 +697,31 @@ Sys do_getdirentries64(const uint64_t* a) {
   // without it there is nothing to put a listed entry under, and no table to fill.
   char dir[path::kMax];
   if (n > 0 && fd_guest_path(static_cast<int>(a[0]), dir)) {
-    const uint8_t* block = gp<const uint8_t>(a[1]);
+    uint8_t* block = gp<uint8_t>(a[1]);
     const int32_t fsid = volume_dev(static_cast<int>(a[0]));
     size_t at = 0;
     bsd_fd::Listed e;
-    while (bsd_fd::listed_at(block, static_cast<size_t>(n), &at, &e)) {
+    while (true) {
+      const size_t entry_off = at;
+      if (!bsd_fd::listed_at(block, static_cast<size_t>(n), &at, &e)) break;
       // "." and ".." are the folder itself and its parent, not entries of it: a path built
       // from one names a folder other than the one the id is kept under.
       if (!e.namlen || bsd_fd::listed_is_dot(e)) continue;
       char g[path::kMax];
       int k = snprintf(g, sizeof g, "%s/%.*s", strcmp(dir, "/") ? dir : "", static_cast<int>(e.namlen),
                        e.name);
-      if (k > 0 && k < static_cast<int>(sizeof g)) note_inode_path(fsid, e.ino, g);
+      if (k > 0 && k < static_cast<int>(sizeof g)) {
+        uint64_t ino = e.ino;
+        if (path::has_mounts() && path::is_mount_point_guest(g)) {
+          char mh[path::kMax];
+          struct stat mst;
+          if (path::to_host(g, mh) && lstat(mh, &mst) == 0) {
+            ino = mst.st_ino;
+            memcpy(block + entry_off, &ino, 8);
+          }
+        }
+        note_inode_path(fsid, ino, g);
+      }
     }
   }
   return Sys::ok(static_cast<uint64_t>(n));
@@ -1572,7 +1582,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (!strcmp(hp, torch::kDevice)) {
         return (amode & X_OK) ? Sys::fail(d::EACCES_) : Sys::ok();
       }
-      if ((amode & W_OK) && d::is_macos_sealed_host_path(hp)) return Sys::fail(d::EROFS_);
+      if ((amode & W_OK) && d::is_readonly_host_path(hp)) return Sys::fail(d::EROFS_);
       const bool use_eff = n == B_faccessat && (a[3] & d::AT_EACCESS_);
       int r = access_guest(hp, amode, use_eff);
       return r ? Sys::fail(r) : Sys::ok();
@@ -1600,7 +1610,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           if (flags & ((1 << 9) | 4)) mode |= R_OK;
           if (flags & ((1 << 11) | 1)) mode |= X_OK;
           if (flags & (0x1ff400 | 2) & ~(1 << 11)) mode |= W_OK;
-          if ((mode & W_OK) && d::is_macos_sealed_host_path(hp)) res = d::EROFS_;
+          if ((mode & W_OK) && d::is_readonly_host_path(hp)) res = d::EROFS_;
           else res = access_guest(hp, mode, true);
         }
         if (a[2]) memcpy(gp<uint8_t>(a[2]) + i * 4, &res, 4);
@@ -2260,7 +2270,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // The flags are open(2)'s, with O_SYMLINK and O_NOFOLLOW_ANY already among them.
       int lflags = d::open_flags_to_linux(dflags);
       if (((lflags & O_ACCMODE) != O_RDONLY || (lflags & (O_CREAT | O_TRUNC | O_APPEND))) &&
-          d::is_macos_sealed_host_path(host)) {
+          d::is_readonly_host_path(host)) {
         return Sys::fail(d::EROFS_);
       }
       // The descriptor is the call's result, and it is answered only if it is the file that was
