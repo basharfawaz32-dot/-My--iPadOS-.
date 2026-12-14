@@ -372,13 +372,59 @@ int map_anon(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, in
   return 0;
 }
 
+namespace {
+
+// Promotes a private file-backed [addr, addr + len) range into an anonymous private mapping
+// with `target_prot` in one atomic mremap step so concurrent threads executing in the same
+// 16 KiB page never fault and Android SELinux FILE__EXECMOD denials on dirtied app_data_file
+// pages are avoided. Never used on MAP_SHARED mappings so shared alias coherence is preserved.
+bool promote_private_exec_anon(void* at, uint64_t addr, uint64_t len, int target_prot) {
+  void* copy = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (copy == MAP_FAILED) return false;
+  memcpy(copy, at, len);
+  if (mprotect(copy, len, target_prot) != 0 ||
+      mremap(copy, len, len, MREMAP_MAYMOVE | MREMAP_FIXED, at) == MAP_FAILED) {
+    munmap(copy, len);
+    return false;
+  }
+  __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
+  return true;
+}
+
+}  // namespace
+
 int protect(uint64_t a, uint64_t size, int prot) {
   uint64_t addr = round_down(a), len = round_up(a + size - addr);
   if (!len) return 0;
   if (!range_in_guest(addr, len)) return 1;
+  const bool ro_hit = overlaps_ro_cache(addr, len);
   if (prot & PROT_WRITE) note_ro_cache_write(addr, len);
+  memobj::Region cur_reg{};
+  const bool have_private_reg = ((ro_hit && (prot & PROT_WRITE) && !(prot & PROT_EXEC)) || (prot & PROT_EXEC)) &&
+                                memobj::region(addr, &cur_reg) && cur_reg.lo <= addr &&
+                                addr + len <= cur_reg.hi && !cur_reg.shared;
+  const bool was_exec_ro = ro_hit && (prot & PROT_WRITE) && !(prot & PROT_EXEC) &&
+                           len <= (4ull << 20) && have_private_reg && (cur_reg.prot & PROT_EXEC);
   memobj::on_protect(addr, len, prot);
-  return mprotect(reinterpret_cast<void*>(addr), len, prot) == 0 ? 0 : 2;  // KERN_PROTECTION_FAILURE
+  void* at = reinterpret_cast<void*>(addr);
+  if (was_exec_ro) {
+    // Keep PROT_EXEC intact while a live private dyld_shared_cache code page is made writable
+    // so concurrent threads executing in the same 16 KiB page do not fault.
+    int rwx = prot | PROT_EXEC;
+    if (mprotect(at, len, rwx) == 0 || promote_private_exec_anon(at, addr, len, rwx)) return 0;
+  }
+  if (mprotect(at, len, prot) == 0) return 0;
+  // Recover from Android SELinux EACCES (FILE__EXECMOD) when restoring PROT_EXEC on a dirtied
+  // private file-backed mapping.
+  if (errno == EACCES && (prot & PROT_EXEC) && have_private_reg && len <= (16ull << 20)) {
+    if (cur_reg.prot & PROT_READ) {
+      if (promote_private_exec_anon(at, addr, len, prot)) return 0;
+    } else if (mprotect(at, len, PROT_READ) == 0) {
+      if (promote_private_exec_anon(at, addr, len, prot)) return 0;
+      mprotect(at, len, cur_reg.prot);
+    }
+  }
+  return 2;  // KERN_PROTECTION_FAILURE
 }
 
 int deallocate(uint64_t a, uint64_t size) {
