@@ -755,7 +755,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       }
       int32_t flavor = arg<int32_t>(rq, 0);
       // XNU osfmk/kern/task.c: TASK_DYLD_INFO requires task-read/control, not task-name.
-      if (flavor == 17 && kind != Kobj::kTask) {
+      if (flavor == 17 && kind == Kobj::kTaskName) {
         n = r.simple(KERN_INVALID_ARGUMENT);
         return 0;
       }

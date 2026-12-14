@@ -171,7 +171,7 @@ int main(int argc, char** argv) {
       char* cargv[3] = {argv[0], (char*)"c", NULL};
       pid_t spid = 0;
       if (posix_spawn(&spid, argv[0], NULL, &attr, cargv, environ) == 0) {
-        mach_port_t ctask = MACH_PORT_NULL;
+        mach_port_t ctask = MACH_PORT_NULL, read_port = MACH_PORT_NULL;
         if (task_for_pid(self, spid, &ctask) == KERN_SUCCESS) {
           task_dyld_info_data_t sinfo = {0};
           mach_msg_type_number_t scnt = TASK_DYLD_INFO_COUNT;
@@ -179,6 +179,22 @@ int main(int argc, char** argv) {
           bad |= scnt != TASK_DYLD_INFO_COUNT || sinfo.all_image_info_addr == 0 ||
                  sinfo.all_image_info_size == 0 ||
                  sinfo.all_image_info_format != TASK_DYLD_ALL_IMAGE_INFO_64;
+          // task_read_for_pid (BSD 539) is private on iOS, as in fork.c.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+          int err = syscall(539, self, spid, &read_port);
+#pragma clang diagnostic pop
+          if (err != 0 || read_port == MACH_PORT_NULL) {
+            bad = 1;
+          } else {
+            task_dyld_info_data_t rinfo = {0};
+            mach_msg_type_number_t rcnt = TASK_DYLD_INFO_COUNT;
+            bad |= task_info(read_port, TASK_DYLD_INFO, (task_info_t)&rinfo, &rcnt) != KERN_SUCCESS;
+            bad |= rcnt != TASK_DYLD_INFO_COUNT ||
+                   rinfo.all_image_info_addr != sinfo.all_image_info_addr ||
+                   rinfo.all_image_info_size != sinfo.all_image_info_size ||
+                   rinfo.all_image_info_format != sinfo.all_image_info_format;
+          }
           bad |= task_resume(ctask) != KERN_SUCCESS;
           bad |= mach_port_deallocate(self, ctask) != KERN_SUCCESS;
         } else {
@@ -187,6 +203,12 @@ int main(int argc, char** argv) {
         kill(spid, SIGCONT);
         int st = 0;
         if (waitpid(spid, &st, 0) != spid || !WIFEXITED(st) || WEXITSTATUS(st) != 0) bad = 1;
+        if (read_port != MACH_PORT_NULL) {
+          task_dyld_info_data_t stale = {0};
+          mach_msg_type_number_t n = TASK_DYLD_INFO_COUNT;
+          bad |= task_info(read_port, TASK_DYLD_INFO, (task_info_t)&stale, &n) == KERN_SUCCESS;
+          bad |= mach_port_deallocate(self, read_port) != KERN_SUCCESS;
+        }
       } else {
         bad = 1;
       }
