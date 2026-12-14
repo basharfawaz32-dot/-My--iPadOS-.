@@ -182,6 +182,7 @@
     <string name="settings_refresh_30_detail">30 Hz：对较慢的处理器负担最小</string>
     <string name="settings_turnip_mode">Turnip GPU 模式</string>
     <string name="settings_turnip_detail">%1$s · 下次启动时生效</string>
+    <string name="settings_turnip_a840">Adreno 840（私有图像启用 UBWC）</string>
     <string name="settings_turnip_safe">安全模式（禁用 UBWC）</string>
     <string name="settings_turnip_ubwc_hint">启用 UBWC 和标志提示</string>
     <string name="settings_turnip_ubwc">启用 UBWC</string>

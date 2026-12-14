@@ -12,6 +12,7 @@ import android.view.Display;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.RandomAccessFile;
 import java.util.ArrayList;
@@ -60,7 +61,8 @@ final class Gpu {
         SAFE(R.string.settings_turnip_safe, "TU_DEBUG=noubwc"),
         UBWC_HINT(R.string.settings_turnip_ubwc_hint, "TU_DEBUG=", "FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1"),
         UBWC(R.string.settings_turnip_ubwc, "TU_DEBUG="),
-        SYSMEM(R.string.settings_turnip_sysmem, "TU_DEBUG=sysmem,noubwc");
+        SYSMEM(R.string.settings_turnip_sysmem, "TU_DEBUG=sysmem,noubwc"),
+        A840(R.string.settings_turnip_a840, "TU_DEBUG=noubwc,idroid840");
 
         private static final String PREF = "turnip_mode";
         final int label;
@@ -72,9 +74,26 @@ final class Gpu {
         }
 
         static TurnipMode current(Context c) {
-            String saved = c.getSharedPreferences("panel", Context.MODE_PRIVATE).getString(PREF, SAFE.name());
-            try { return valueOf(saved); }
-            catch (IllegalArgumentException e) { return SAFE; }
+            return resolve(c.getSharedPreferences("panel", Context.MODE_PRIVATE).getString(PREF, null),
+                    hasA840Profile(c));
+        }
+
+        static TurnipMode resolve(String saved, boolean profile) {
+            if (saved == null) return profile ? A840 : SAFE;
+            try {
+                TurnipMode mode = valueOf(saved);
+                return mode == A840 && !profile ? SAFE : mode;
+            } catch (IllegalArgumentException e) {
+                return SAFE;
+            }
+        }
+
+        static TurnipMode[] choices(Context c) {
+            return hasA840Profile(c) ? values() : new TurnipMode[] { SAFE, UBWC_HINT, UBWC, SYSMEM };
+        }
+
+        void addOptions(List<String> options) {
+            for (String value : env) Collections.addAll(options, "--env", value);
         }
 
         void save(Context c) {
@@ -85,15 +104,15 @@ final class Gpu {
     /**
      * Starts the host and returns ikernel's options for a boot that draws with it; none
      * where there is no host to start (a package built without it, a file `no-gpu` beside
-     * the root, a GPU the library does not take): iOS then draws on the CPU. The driver the
-     * last boot's host had is tried first, then the other, where the package carries Turnip.
+     * the root, a GPU the library does not take): iOS then draws on the CPU. The driver choice is
+     * cached by package and firmware version (drivers).
      * A watch's system asks less of a GPU than a phone's: where no driver's device is over
      * metal2vulkan's floor, its host is tried once more under the small floor (floor.rs,
      * `small`: ARM's Mali-G78 is over that one), and then draws for the apps alone, the window
      * server compositing on the CPU (`--gpu-not backboardd`; the translator refuses the
      * two-plane blends it composites with).
      */
-    static List<String> start(Context c, File home, PhoneDisplay display) {
+    static List<String> start(Context c, File home, PhoneDisplay display, List<String> extra) {
         if (!supportsHost()) return Collections.emptyList();
         String libs = c.getApplicationInfo().nativeLibraryDir;
         File host = new File(libs, HOST);
@@ -111,21 +130,21 @@ final class Gpu {
             }
             List<Boolean> order = drivers(c, home);
             log.delete();
+            int refresh = bootRefreshRate(c, extra);
             boolean watch = device == Device.WATCH;
             boolean stuck = false;
             for (int pass = 0; pass < (watch ? 2 : 1) && !stuck; pass++)
             for (boolean turnip : order) {
                 boolean small = pass == 1;
-                // The frames go to this app's window through the relay the package carries for a
-                // host of another user (the development boot's): for this one it only connects.
+                // Both ends run as this app; pass buffers and release fences directly.
                 // For debugging, a file gpu-host.args beside the root, one argument a line: the
-                // host's options in place of -v (--trace: a line for each command buffer), after
+                // host's options (-v: per-command GPU statistics), after
                 // the driver's, so that they can change them.
                 List<String> cmd = new ArrayList<>();
                 cmd.add(host.getPath());
                 cmd.addAll(driver(c, turnip));
-                List<String> flags = Kernel.lines(new File(home, "gpu-host.args"));
-                if (flags.isEmpty()) cmd.add("-v"); else cmd.addAll(flags);
+                Collections.addAll(cmd, "--env", "REIMS_VGPU_WINDOW_REFRESH_RATE=" + refresh);
+                cmd.addAll(Kernel.lines(new File(home, "gpu-host.args")));
                 // The pictures are the guest's panel (--mode): the app lays the panel out by
                 // them, and the identity says what the guest was told to draw. A watch's stay the
                 // iPhone's, as its case is sized from the watch's own (PanelView, WatchCase).
@@ -139,7 +158,7 @@ final class Gpu {
                     if (panel != null)
                         Collections.addAll(cmd, "--mode", panel[0] + "x" + panel[1]);
                 }
-                Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so", SOCKET);
+                Collections.addAll(cmd, "--display", "direct", SOCKET);
                 long from = log.length();
                 Process p = launch(cmd, dir, log, small);
                 // It listens once it has its device: a moment where there is one.
@@ -147,7 +166,7 @@ final class Gpu {
                     Log.i(TAG, "the GPU's host is up (" + (turnip ? "Turnip" : "the device's driver")
                             + (small ? ", for the apps alone" : "") + ")");
                     remember(c, home, turnip);
-                    List<String> o = options(c, home);
+                    List<String> o = options(c, home, refresh);
                     if (small) Collections.addAll(o, "--gpu-not", "backboardd");
                     return o;
                 }
@@ -207,28 +226,33 @@ final class Gpu {
     }
 
     /**
-     * The drivers to try, in order: false for the device's own, true for Turnip. Turnip only
-     * where the package carries it; first if it worked last or macOS lost the system GPU early, with
-     * this package and this system (`home`'s record, stamped: an update of either can change
-     * which driver takes the device, the device's own first again then; none given: the device's
-     * own first).
+     * Prefer Turnip on a profiled A840 unless this install already recorded a
+     * successful driver. macOS also retries Turnip after an early system GPU loss.
      */
     private static List<Boolean> drivers(Context c, File home) {
-        boolean carried = carriesTurnip(c);
-        boolean preferTurnip = carried && home != null && preferTurnip(home, stamp(c), Device.current(c));
-        List<Boolean> order = new ArrayList<>();
-        order.add(preferTurnip);
-        if (carried) order.add(!preferTurnip);
-        return order;
+        if (!carriesTurnip(c)) return Collections.singletonList(false);
+        boolean profile = hasA840Profile(c);
+        boolean first = home == null ? profile : preferTurnip(home, stamp(c), Device.current(c), profile);
+        return java.util.Arrays.asList(first, !first);
     }
 
-    static boolean preferTurnip(File home, String stamp, Device device) {
+    static boolean preferTurnip(File home, String stamp, Device device, boolean profile) {
         List<String> record = Kernel.lines(new File(home, DRIVER));
         if (record.equals(java.util.Arrays.asList("turnip", stamp))) return true;
-        // The probe only creates a device. It can still be lost drawing the first
-        // login frame. Check the previous boot's first 64 KiB before clearing it.
-        return device == Device.MAC && record.equals(java.util.Arrays.asList("system", stamp))
-                && says(new File(home, "gpu-host.log"), 0, "(rt-device-lost)");
+        if (!record.equals(java.util.Arrays.asList("system", stamp))) return profile;
+        // The probe can pass even if drawing the first login frame loses the device.
+        // Check the previous boot's first 64 KiB before clearing the log.
+        return device == Device.MAC && says(new File(home, "gpu-host.log"), 0, "(rt-device-lost)");
+    }
+
+    private static boolean hasA840Profile(Context c) {
+        if (android.os.Build.VERSION.SDK_INT < 31 || !"SM8850".equals(android.os.Build.SOC_MODEL))
+            return false;
+        try (InputStream profile = c.getAssets().open("gpu-profiles/a840")) {
+            return true;
+        } catch (IOException absent) {
+            return false;
+        }
     }
 
     static boolean carriesTurnip(Context c) {
@@ -238,17 +262,25 @@ final class Gpu {
 
     /**
      * The host's options for a driver: none for the device's own; for Turnip, --driver and the
-     * selected mode. By default its buffers are uncompressed (TU_DEBUG=noubwc). With UBWC,
-     * both drivers must set TP_UBWC_FLAG_HINT alike. Where they differ, SurfaceFlinger can show
+     * selected mode. Safe disables UBWC; the A840 profile permits it for private images.
+     * With UBWC, both drivers must set TP_UBWC_FLAG_HINT alike. Where they differ, SurfaceFlinger can show
      * diamond-shaped black dots (docs/gpu/adreno-740-turnip.md). gpu-host.args comes after these
      * options and can override them for debugging.
      */
     private static List<String> driver(Context c, boolean turnip) {
+        if (!turnip) return Collections.emptyList();
         List<String> o = new ArrayList<>();
-        if (!turnip) return o;
-        for (String env : TurnipMode.current(c).env) Collections.addAll(o, "--env", env);
+        boolean profile = hasA840Profile(c);
+        addTurnipOptions(o, profile, TurnipMode.current(c));
         Collections.addAll(o, "--driver", c.getApplicationInfo().nativeLibraryDir);
         return o;
+    }
+
+    static void addTurnipOptions(List<String> options, boolean profile, TurnipMode mode) {
+        // Readable scanout needs the matching Mesa pitch correction even when the
+        // chosen Turnip mode deliberately disallows the private UBWC override.
+        if (profile) Collections.addAll(options, "--env", "IDROID_READABLE_SCANOUT=1");
+        mode.addOptions(options);
     }
 
     /** Records the driver that took the device, with this package's and this system's stamp. */
@@ -364,7 +396,7 @@ final class Gpu {
     }
 
     /** What scripts/boot-gpu.sh gives ikernel, and why, is said there. */
-    private static List<String> options(Context c, File home) {
+    private static List<String> options(Context c, File home, int refresh) {
         List<String> o = new ArrayList<>();
         Collections.addAll(o, "--gpu", SOCKET);
         // cameracaptured is off the GPU only with no ISP provider: with one, its Metal
@@ -382,7 +414,12 @@ final class Gpu {
         Collections.addAll(o, "--guest-env", "RB_DISABLE_GPU=1",
                 "--guest-env", "CA_DISABLE_COMPUTE_BLUR=1",
                 "--guest-env", "CA_DISABLE_BACKDROP_COMPUTE=1");
-        // iOS draws as often as this screen refreshes, up to the rate the system allows.
+        Collections.addAll(o, "--refresh", String.valueOf(refresh));
+        return o;
+    }
+
+    private static int bootRefreshRate(Context c, List<String> extra) {
+        // iOS and the GPU's virtual display share one clock rate for this boot.
         // The fastest advertised mode can be above that (a 165 Hz mode on a panel capped
         // at 120 Hz): asking for it makes SurfaceFlinger repeat and drop frames unevenly.
         // Sampled at boot, this fixes the guest's beat for the session: kernel/main.cpp
@@ -392,13 +429,19 @@ final class Gpu {
         // PanelView caps only its own window and layer requests at 60 Hz while saver
         // is on, and lets them back to the guest's rate when saver goes off. While
         // saver is on the guest may pace above the 60 Hz panel until saver turns off.
-        // Settings' refresh rate lowers that rate, for this boot, the same way: the guest then
-        // paces its frames at the limit and PanelView asks the panel for its reported rate.
-        float allowed = allowedRate(c, false);
+        // The same Settings cap that applies to the CPU path at boot.
+        int refresh = Math.round(allowedRate(c, false));
+        if (refresh < 10 || refresh > 240) refresh = 60;
         int limit = RefreshMode.current(c).hz;
-        if (limit > 0 && allowed > limit) allowed = limit;
-        if (allowed >= 10) Collections.addAll(o, "--refresh", String.valueOf(Math.round(allowed)));
-        return o;
+        if (limit > 0) refresh = Math.min(refresh, limit);
+        for (int i = 0; i + 1 < extra.size(); i++) {
+            if (!"--refresh".equals(extra.get(i))) continue;
+            try {
+                int override = Integer.parseInt(extra.get(++i));
+                if (override >= 10 && override <= 240) refresh = override;
+            } catch (NumberFormatException ignored) {}
+        }
+        return refresh;
     }
 
     /**

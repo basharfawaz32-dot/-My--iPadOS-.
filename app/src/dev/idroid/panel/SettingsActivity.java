@@ -289,10 +289,10 @@ public final class SettingsActivity extends Activity {
     }
 
     private void chooseTurnipMode(Gpu.TurnipMode current) {
-        Gpu.TurnipMode[] modes = Gpu.TurnipMode.values();
+        Gpu.TurnipMode[] modes = Gpu.TurnipMode.choices(this);
         String[] labels = new String[modes.length];
         for (int i = 0; i < modes.length; i++) labels[i] = getString(modes[i].label);
-        ui.choose(getString(R.string.settings_turnip_mode), labels, current.ordinal(), which -> {
+        ui.choose(getString(R.string.settings_turnip_mode), labels, java.util.Arrays.asList(modes).indexOf(current), which -> {
             modes[which].save(this);
             render();
         });

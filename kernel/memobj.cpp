@@ -3,7 +3,9 @@
 #include "memobj.h"
 
 #include <fcntl.h>
+#include <linux/fs.h>
 #include <signal.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -14,6 +16,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -523,37 +526,114 @@ struct MapInfo {
 thread_local char g_maps_chunk[64 << 10];
 thread_local char g_maps_line[1024];
 
+#ifdef PROCMAP_QUERY
+// True once the visitor stopped or the kernel reported no more mappings.
+// False requests a text fallback on the same descriptor, starting at addr.
+template <typename Visit>
+bool query_maps(int fd, uint64_t& addr, Visit& visit, bool need_name) {
+  // Ask the kernel's VMA tree for the first covering or following mapping.
+  // Keep the address as a cursor: if the ioctl is unavailable or a name
+  // does not fit, the text reader resumes at the first unvisited mapping.
+  static std::atomic<bool> can_query{true};
+  while (can_query.load(std::memory_order_relaxed)) {
+    struct procmap_query q = {};
+    q.size = sizeof q;
+    q.query_flags = PROCMAP_QUERY_COVERING_OR_NEXT_VMA;
+    q.query_addr = addr;
+    if (need_name) {
+      q.vma_name_addr = reinterpret_cast<uintptr_t>(g_maps_line);
+      q.vma_name_size = sizeof g_maps_line;
+      g_maps_line[0] = 0;
+    }
+    if (ioctl(fd, PROCMAP_QUERY, &q) < 0) {
+      if (errno == EINTR) continue;
+      if (errno == ENOENT) return true;
+      if (errno == ENOTTY || errno == EACCES || errno == EPERM || errno == ENOSYS)
+        can_query.store(false, std::memory_order_relaxed);
+      break;
+    }
+    const int prot = (q.vma_flags & PROCMAP_QUERY_VMA_READABLE ? PROT_READ : 0) |
+                     (q.vma_flags & PROCMAP_QUERY_VMA_WRITABLE ? PROT_WRITE : 0) |
+                     (q.vma_flags & PROCMAP_QUERY_VMA_EXECUTABLE ? PROT_EXEC : 0);
+    if (!visit(q.vma_start, q.vma_end, q.vma_offset, prot,
+               (q.vma_flags & PROCMAP_QUERY_VMA_SHARED) != 0, need_name ? g_maps_line : "")) {
+      return true;
+    }
+    addr = q.vma_end;
+  }
+  return false;
+}
+#endif
+
 // Streams host mappings from the first one intersecting or following addr.
 template <typename Visit>
 void visit_maps(uint64_t addr, Visit visit) {
   int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
   if (fd < 0) return;
-  size_t ll = 0;
+#ifdef PROCMAP_QUERY
+  if (query_maps(fd, addr, visit, true)) {
+    close(fd);
+    return;
+  }
+#endif
+  size_t partial = 0;
   bool done = false;
-  ssize_t got;
-  auto parse_line = [&]() {
-    g_maps_line[ll] = 0;
-    ll = 0;
-    unsigned long long lo = 0, hi = 0, off = 0;
-    char perms[8] = {};
-    int pos = 0;
-    if (sscanf(g_maps_line, "%llx-%llx %7s %llx %*s %*s%n", &lo, &hi, perms, &off, &pos) < 4)
-      return;
-    if (hi <= addr) return;
-    int prot = (perms[0] == 'r' ? PROT_READ : 0) | (perms[1] == 'w' ? PROT_WRITE : 0) |
-               (perms[2] == 'x' ? PROT_EXEC : 0);
-    done = !visit(lo, hi, off, prot, perms[3] == 's', g_maps_line + pos);
+  auto range_end = [](const char* line, const char* end, uint64_t& hi) -> const char* {
+    const char* dash = static_cast<const char*>(memchr(line, '-', end - line));
+    if (!dash) return nullptr;
+    auto last = std::from_chars(dash + 1, end, hi, 16);
+    return last.ec == std::errc{} ? last.ptr : nullptr;
   };
+  auto parse_line = [&](char* line, char* end) {
+    uint64_t hi = 0, lo = 0, offset = 0;
+    const char* p = range_end(line, end, hi);
+    if (!p || hi <= addr || end - p < 7 || *p++ != ' ') return;
+    if (std::from_chars(line, p, lo, 16).ec != std::errc{}) return;
+    int prot = (p[0] == 'r' ? PROT_READ : 0) | (p[1] == 'w' ? PROT_WRITE : 0) |
+               (p[2] == 'x' ? PROT_EXEC : 0);
+    bool shared = p[3] == 's';
+    auto after_offset = std::from_chars(p + 5, static_cast<const char*>(end), offset, 16);
+    if (after_offset.ec != std::errc{}) return;
+    p = after_offset.ptr;
+    for (int field = 0; field < 2; ++field) {  // device and inode
+      while (p < end && *p == ' ') ++p;
+      while (p < end && *p != ' ') ++p;
+    }
+    *end = 0;
+    done = !visit(lo, hi, offset, prot, shared, p);
+  };
+  ssize_t got;
   while (!done && (got = read(fd, g_maps_chunk, sizeof g_maps_chunk)) > 0) {
-    for (ssize_t i = 0; i < got && !done; ++i) {
-      if (g_maps_chunk[i] != '\n') {
-        if (ll < sizeof g_maps_line - 1) g_maps_line[ll++] = g_maps_chunk[i];
-        continue;
+    char* p = g_maps_chunk;
+    char* end = p + got;
+    // Mappings arrive sorted. If even the last complete line precedes addr,
+    // only a trailing incomplete line can be of interest in the next read.
+    char* last = static_cast<char*>(memrchr(p, '\n', got));
+    if (last) {
+      char* prev = static_cast<char*>(memrchr(p, '\n', last - p));
+      uint64_t hi = 0;
+      if (prev && range_end(prev + 1, last, hi) && hi <= addr) {
+        partial = 0;
+        p = last + 1;
       }
-      parse_line();
+    }
+    while (p < end && !done) {
+      char* nl = static_cast<char*>(memchr(p, '\n', end - p));
+      if (nl && !partial) {
+        parse_line(p, nl);
+      } else {
+        size_t take = std::min(static_cast<size_t>((nl ? nl : end) - p),
+                               sizeof g_maps_line - 1 - partial);
+        memcpy(g_maps_line + partial, p, take);
+        partial += take;
+        if (!nl) break;
+        parse_line(g_maps_line, g_maps_line + partial);
+        partial = 0;
+      }
+      p = nl + 1;
     }
   }
-  if (!done && ll > 0) parse_line();
+  if (!done && partial) parse_line(g_maps_line, g_maps_line + partial);
   close(fd);
 }
 
@@ -950,10 +1030,27 @@ namespace {
 // The first mapping of the guest's that ends above `at`, from the host's map (the PROT_NONE
 // reservation counts as unmapped).
 bool host_region(uint64_t at, Region* out) {
+  const uint64_t guest_hi = vm::guest_hi();
+  if (at >= guest_hi) return false;
   const int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
   if (fd < 0) return false;
-  MapsReader reader(at, vm::kGuestLo, vm::guest_hi());
   bool found = false;
+#ifdef PROCMAP_QUERY
+  at = std::max(at, vm::kGuestLo);
+  auto visit = [&](uint64_t lo, uint64_t hi, uint64_t offset, int prot, bool shared, const char*) {
+    if (lo >= guest_hi) return false;
+    if (prot == PROT_NONE) return true;
+    lo = std::max(lo, vm::kGuestLo);
+    *out = {lo, std::min(hi, guest_hi), offset, logical_prot(lo, prot), shared};
+    found = true;
+    return false;
+  };
+  if (query_maps(fd, at, visit, false)) {
+    close(fd);
+    return found;
+  }
+#endif
+  MapsReader reader(at, vm::kGuestLo, guest_hi);
   for (ssize_t got; !found && (got = read(fd, g_maps_chunk, sizeof g_maps_chunk)) > 0;)
     found = reader.take(g_maps_chunk, static_cast<size_t>(got));
   close(fd);
