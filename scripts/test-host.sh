@@ -67,7 +67,7 @@ if [ -x "$CXX" ]; then
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti -pthread \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
     tests/host/aiotest.cpp kernel/bsd_aio.cpp kernel/shm.cpp kernel/darwin.cpp -o build/host/aiotest
-  "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
+  "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti -pthread \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
     tests/host/shareabletest.cpp kernel/vm.cpp kernel/shm.cpp -o build/host/shareabletest
 elif [ "$1" = build ] || [ "$TARGET" != local ]; then
@@ -144,7 +144,7 @@ if [ "$TARGET" = local ] && [ ! -x build/host/aiotest ]; then
     tests/host/aiotest.cpp kernel/bsd_aio.cpp kernel/shm.cpp kernel/darwin.cpp -o build/host/aiotest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/shareabletest ]; then
-  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
     tests/host/shareabletest.cpp kernel/vm.cpp kernel/shm.cpp -o build/host/shareabletest
 fi

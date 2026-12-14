@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cerrno>
 #include <climits>
+#include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 #include <linux/futex.h>
@@ -488,6 +489,75 @@ bool pwrite_all(int fd, const uint8_t* buf, size_t len, uint64_t off) {
   return true;
 }
 
+enum class ShareSource { kAlreadyShared, kPrivateAnon, kOther };
+
+// Inspects /proc/self/maps under g_share_lock to verify what backs [addr, addr + len) right now:
+// another concurrent remap may already have turned the range into a shared memfd mapping (whose
+// fresh PTEs are not faulted in yet, so skipping absent PTEs would lose data), or part of the
+// range may be file-backed.
+ShareSource classify_share_source(uint64_t addr, uint64_t len) {
+  int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return ShareSource::kOther;
+  const uint64_t end = addr + len;
+  uint64_t covered = addr;
+  bool all_private_anon = true;
+  bool already_shared = false;
+  bool done = false;
+  char chunk[4096];
+  char line[1024];
+  size_t ll = 0;
+  auto parse_line = [&]() {
+    line[ll] = '\0';
+    ll = 0;
+    unsigned long long lo = 0, hi = 0;
+    char perms[8] = {};
+    int pos = 0;
+    if (sscanf(line, "%llx-%llx %7s %*x %*s %*s%n", &lo, &hi, perms, &pos) < 3) return;
+    if (hi <= covered) return;
+    if (lo > covered) {
+      all_private_anon = false;
+      done = true;
+      return;
+    }
+    if (lo <= addr && end <= hi && perms[3] == 's' && perms[0] == 'r') {
+      already_shared = true;
+      done = true;
+      return;
+    }
+    const char* p = line + pos;
+    while (*p == ' ' || *p == '\t') ++p;
+    const bool anon = (*p == '\0' || *p == '[');
+    if (perms[3] != 'p' || perms[0] != 'r' || !anon) {
+      all_private_anon = false;
+      done = true;
+      return;
+    }
+    covered = hi < end ? hi : end;
+    if (covered >= end) done = true;
+  };
+  for (;;) {
+    ssize_t got = read(fd, chunk, sizeof chunk);
+    if (got < 0) {
+      if (errno == EINTR) continue;
+      all_private_anon = false;
+      break;
+    }
+    if (got == 0) break;
+    for (ssize_t i = 0; i < got && !done; ++i) {
+      if (chunk[i] != '\n') {
+        if (ll < sizeof line - 1) line[ll++] = chunk[i];
+        continue;
+      }
+      parse_line();
+    }
+    if (done) break;
+  }
+  if (!done && ll > 0) parse_line();
+  close(fd);
+  if (already_shared) return ShareSource::kAlreadyShared;
+  return (all_private_anon && covered >= end) ? ShareSource::kPrivateAnon : ShareSource::kOther;
+}
+
 // Copies only populated (present or swap-backed) host pages of private anonymous [addr, addr+len)
 // into `fd` via /proc/self/pagemap so untouched pages stay sparse in the memfd while zram-swapped
 // pages are still faulted in and preserved. Returns false if pagemap cannot be read.
@@ -548,6 +618,9 @@ bool make_shareable(uint64_t addr, uint64_t len, int prot) {
   memobj::prepare_write(addr, len);
   memobj::forget_region(addr, len);
   note_ro_cache_write(addr, len);
+  std::lock_guard<std::mutex> hold(g_share_lock);
+  const ShareSource kind = classify_share_source(addr, len);
+  if (kind == ShareSource::kAlreadyShared) return true;
   int fd = static_cast<int>(syscall(SYS_memfd_create, "ikernel-twice", 1 /*MFD_CLOEXEC*/));
   if (fd < 0) return false;
   if (ftruncate(fd, static_cast<off_t>(len)) != 0) {
@@ -555,14 +628,14 @@ bool make_shareable(uint64_t addr, uint64_t len, int prot) {
     return false;
   }
   void* at = reinterpret_cast<void*>(addr);
-  std::lock_guard<std::mutex> hold(g_share_lock);
   g_held_lo = addr;
   g_held_hi = addr + len;
   g_holding = 1;
   // Read-only while its bytes move, so they are the same in the file as in the memory it
   // replaces.
   mprotect(at, len, PROT_READ);
-  if (!copy_populated_pages(fd, addr, len) &&
+  const bool sparse_ok = (kind == ShareSource::kPrivateAnon) && copy_populated_pages(fd, addr, len);
+  if (!sparse_ok &&
       !pwrite_all(fd, static_cast<const uint8_t*>(at), static_cast<size_t>(len), 0)) {
     // Some of it cannot be read: page by page, and such a page stays zero.
     for (uint64_t o = 0; o < len; o += kPage)
