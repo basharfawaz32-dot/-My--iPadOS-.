@@ -693,7 +693,7 @@ public final class MainActivity extends Activity {
             if (result == Kernel.State.RUNNING && Kernel.started()) watchBoot(app);
         });
         if (!isInPictureInPictureMode()) openCameraLink();
-        haptics = HapticLink.open(this);
+        haptics = HapticLink.open(this, startSound::outputLatencyMs);
         volume = new VolumeLink(new java.io.File(Kernel.home(this), "volume.sock").getPath(),
                 this::onGuestVolume, mac ? this::syncMacVolume : null);
         volume.start();
