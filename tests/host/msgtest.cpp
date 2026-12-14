@@ -247,6 +247,11 @@ int main() {
     bool same = true;
     for (int i = 0; i < 100000; ++i) same &= ipc::io_object_port(7) == d;
     check(same, "100000 lookups without a release: still the one name");
+    constexpr uint64_t reconnect = (1ULL << 32) | 7;
+    uint32_t next = ipc::io_object_port(reconnect);
+    check(next && next != d && ipc::io_object_port(reconnect) == next, "reconnected service reuses its own port");
+    check(ipc::kobject_of(d, &node) == mig::Kobj::kIoObject && node == 7, "old right retains its generation");
+    check(ipc::kobject_of(next, &node) == mig::Kobj::kIoObject && node == reconnect, "new right carries generation");
   }
 
   // A watcher wins the race with failed-spawn cleanup. The parent then

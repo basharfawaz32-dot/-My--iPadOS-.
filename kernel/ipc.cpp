@@ -1924,12 +1924,14 @@ uint32_t kobject_port(mig::Kobj kind, uint64_t data) {
 // Apps look the same services up over and over and forget IOObjectRelease; with a new port for
 // each lookup one such app used up the port table, which is the whole system's.
 static uint32_t io_object_id(uint64_t node) {
-  uint32_t id = node < kMaxIoObjects ? port_for_key(g->io_object[node]) : 0;
+  uint32_t index = static_cast<uint32_t>(node);
+  uint32_t id = index < kMaxIoObjects ? port_for_key(g->io_object[index]) : 0;
+  if (id && g->ports[id].kobj_data != node) id = 0;
   if (!id) {  // the first holder, or the last one before gave it up and the port went
     id = alloc_port(Kind::kKobj);
     g->ports[id].kobj = mig::Kobj::kIoObject;
     g->ports[id].kobj_data = node;
-    if (node < kMaxIoObjects) g->io_object[node] = port_key(id);
+    if (index < kMaxIoObjects) g->io_object[index] = port_key(id);
   }
   g->ports[id].srights++;  // the caller's
   return id;
