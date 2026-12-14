@@ -681,12 +681,18 @@ func jobCmd(args []string) error {
 		if err := preferMacLoginJPEG(*root); err != nil {
 			return err
 		}
-		return refreshMacLoginHint(*root)
+		if err := refreshMacLoginHint(*root); err != nil {
+			return err
+		}
+		return refreshMacDefaultWallpaper(*root)
 	}
 	// A root prepared by an older fwprep gets this one's daemon lists without a firmware
 	// install. The disabled overrides first, then the cache, which is made again from .orig
 	// with iDroid's jobs in it and stamped only once written (pruneLaunchdCache does nothing
 	// where the stamp is this version): a step that fails leaves the next run to finish it.
+	if err := stageSystemApps(*root); err != nil {
+		return err
+	}
 	if err := disableDaemons(filepath.Join(*root, "private/var/db/com.apple.xpc.launchd"), isWatch(*root)); err != nil {
 		return err
 	}

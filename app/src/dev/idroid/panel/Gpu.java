@@ -12,15 +12,11 @@ import android.view.Display;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.RandomAccessFile;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.Enumeration;
 import java.util.List;
-import java.util.zip.ZipEntry;
-import java.util.zip.ZipFile;
 
 /**
  * Hardware rendering (gpu/README.md): the GPU's host, a process of this app beside iOS's.
@@ -399,21 +395,59 @@ final class Gpu {
         // PanelView caps only its own window and layer requests at 60 Hz while saver
         // is on, and lets them back to the guest's rate when saver goes off. While
         // saver is on the guest may pace above the 60 Hz panel until saver turns off.
-        // Settings' 60 Hz limit lowers that rate, for this boot, the same way: the guest then
-        // paces its frames at 60 Hz and PanelView asks the panel for its reported rate.
+        // Settings' refresh rate lowers that rate, for this boot, the same way: the guest then
+        // paces its frames at the limit and PanelView asks the panel for its reported rate.
         float allowed = allowedRate(c, false);
-        if (capped60(c) && allowed > CAP_HZ) allowed = CAP_HZ;
+        int limit = RefreshMode.current(c).hz;
+        if (limit > 0 && allowed > limit) allowed = limit;
         if (allowed >= 10) Collections.addAll(o, "--refresh", String.valueOf(Math.round(allowed)));
         return o;
     }
 
-    /** The preference (in "panel") that limits the guest to {@link #CAP_HZ} from the next boot. */
-    static final String CAP_60 = "cap-60hz";
-    static final float CAP_HZ = 60;
+    /**
+     * The refresh rate Settings gives iOS from the next boot: as fast as the screen allows, or
+     * lowered to 60 or 30 Hz (steadier motion and less battery; the least work for a slow
+     * processor). The one source of the guest's --refresh, with allowedRate.
+     */
+    enum RefreshMode {
+        AUTO(R.string.settings_refresh_auto, R.string.settings_refresh_auto_detail, 0),
+        HZ60(R.string.settings_refresh_60, R.string.settings_refresh_60_detail, 60),
+        HZ30(R.string.settings_refresh_30, R.string.settings_refresh_30_detail, 30);
 
-    /** Whether Settings limits the guest's refresh rate to {@link #CAP_HZ}. */
-    static boolean capped60(Context c) {
-        return c.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(CAP_60, false);
+        private static final String PREF = "refresh_mode";
+        /** The earlier "Limit to 60 Hz" switch: still read, so that a person who set it keeps it. */
+        private static final String LEGACY_CAP_60 = "cap-60hz";
+        final int label;
+        final int detail;
+        /** The limit in Hz; 0 for none. */
+        final int hz;
+
+        RefreshMode(int label, int detail, int hz) {
+            this.label = label;
+            this.detail = detail;
+            this.hz = hz;
+        }
+
+        static RefreshMode current(Context c) {
+            android.content.SharedPreferences prefs = c.getSharedPreferences("panel", Context.MODE_PRIVATE);
+            String saved = prefs.getString(PREF, null);
+            if (saved == null) return prefs.getBoolean(LEGACY_CAP_60, false) ? HZ60 : AUTO;
+            try { return valueOf(saved); }
+            catch (IllegalArgumentException e) { return AUTO; }
+        }
+
+        void save(Context c) {
+            c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit().putString(PREF, name()).apply();
+        }
+    }
+
+    /**
+     * ikernel's --refresh for a boot that draws on the CPU, where options() is not used: the
+     * limit where it is under what the screen allows, otherwise 0, nothing to pass.
+     */
+    static int limitedRate(Context c) {
+        int limit = RefreshMode.current(c).hz;
+        return limit > 0 && allowedRate(c, false) > limit ? limit : 0;
     }
 
     /**
@@ -443,41 +477,8 @@ final class Gpu {
 
     /** The bundle's files (those under `from` in the package) into `to`, where they differ; false where the package has none. */
     private static boolean installBundle(Context c, String from, File to) throws IOException {
-        boolean any = false;
-        try (ZipFile apk = new ZipFile(c.getApplicationInfo().sourceDir)) {
-            for (Enumeration<? extends ZipEntry> all = apk.entries(); all.hasMoreElements(); ) {
-                ZipEntry e = all.nextElement();
-                if (e.isDirectory() || !e.getName().startsWith(from)) continue;
-                any = true;
-                File f = new File(to, e.getName().substring(from.length()));
-                if (!f.getCanonicalPath().startsWith(to.getCanonicalPath() + File.separator)) continue;
-                f.getParentFile().mkdirs();
-                try (InputStream in = apk.getInputStream(e)) {
-                    byte[] bytes = readAll(in);
-                    if (f.exists() && f.length() == bytes.length && java.util.Arrays.equals(bytes, readAll(f))) continue;
-                    // A new file, not the old one written over: a process that has it mapped keeps its own.
-                    File fresh = new File(f.getPath() + ".new");
-                    try (OutputStream out = new FileOutputStream(fresh)) {
-                        out.write(bytes);
-                    }
-                    if (!fresh.renameTo(f)) throw new IOException("cannot put " + f + " in place");
-                }
-            }
-        }
-        return any;
-    }
-
-    private static byte[] readAll(InputStream in) throws IOException {
-        java.io.ByteArrayOutputStream all = new java.io.ByteArrayOutputStream();
-        byte[] buf = new byte[65536];
-        for (int n; (n = in.read(buf)) > 0; ) all.write(buf, 0, n);
-        return all.toByteArray();
-    }
-
-    private static byte[] readAll(File f) throws IOException {
-        try (InputStream in = new java.io.FileInputStream(f)) {
-            return readAll(in);
-        }
+        return BundleAssets.install(
+                new File(c.getApplicationInfo().sourceDir), from, to, false, GuestFiles::chmod) > 0;
     }
 
     /** Whether `log`, from byte `from` on (its first 64 KiB of that), says `what`. */
