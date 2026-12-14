@@ -16,11 +16,13 @@
 #include "../../kernel/ipc.h"
 #include "../../kernel/path.h"
 #include "../../kernel/shm.h"
+#include "../../kernel/signals.h"
 #include "../../kernel/vm.h"
 
 namespace idroid {
 char g_exe_path[1024] = "iosurfacetest";
 uint32_t g_log_mask = 0;
+int create_host_thread(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*) { abort(); }
 void logf(const char* fmt, ...) {
   va_list ap;
   va_start(ap, fmt);
@@ -59,6 +61,9 @@ uint32_t surface_row_alignment() { return g_rows; }
 bool surface_ram(int*, uint64_t*) { return false; }
 bool surface_gone(uint32_t) { return true; }
 void surface_lock(uint32_t, bool) {}
+bool carplay_enabled() { return false; }
+bool carplay_materialize(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) { return false; }
+void carplay_forget(uint64_t) {}
 }  // namespace gpu
 }  // namespace idroid
 
