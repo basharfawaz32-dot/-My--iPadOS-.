@@ -13,6 +13,7 @@ final class MacDesktop {
     static final int MIN_WIDTH = 640, MAX_WIDTH = 3840;
     static final int MIN_HEIGHT = 480, MAX_HEIGHT = 2560;
     static final int DEFAULT_WIDTH = 1920, DEFAULT_HEIGHT = 1080, DEFAULT_DPI = 160;
+    static final String VIDEO_BIT_RATE = "24M";
     static final String PACKAGE_ID = "dev.idroid.panel";
     static final String SCRCPY_RELEASES_URL = "https://github.com/Genymobile/scrcpy/releases";
 
@@ -237,6 +238,7 @@ final class MacDesktop {
             sb.append(" --fullscreen");
             if (cfg.turnScreenOff) sb.append(" --turn-screen-off");
         }
+        sb.append(" --video-bit-rate=").append(VIDEO_BIT_RATE);
         sb.append(" --shortcut-mod=").append(os.shortcutMod());
         sb.append(" --stay-awake");
         if (!cfg.forwardAudio && Mode.supportsAudioForward(sdkInt)) sb.append(" --no-audio");

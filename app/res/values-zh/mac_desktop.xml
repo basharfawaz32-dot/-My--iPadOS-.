@@ -32,8 +32,8 @@
 
     <string name="mac_desktop_launch_heading">启动与命令</string>
     <string name="mac_desktop_launch_cmd_label">启动命令</string>
-    <string name="mac_desktop_launch_tip_macos">使用右 Option 键作为 scrcpy 快捷键修饰键，确保 Cmd、Ctrl 和左 Option 键直接传给 macOS。</string>
-    <string name="mac_desktop_launch_tip_pc">使用右 Ctrl 键作为 scrcpy 快捷键修饰键，确保 Ctrl、Alt 和 Super/Win 键直接传给 macOS。</string>
+    <string name="mac_desktop_launch_tip_macos">使用右 Option 键作为 scrcpy 快捷键修饰键，确保 Cmd、Ctrl 和左 Option 键直接传给 macOS。若 scrcpy 提示多个 ADB 设备（如同时开启 USB 与无线调试），请添加 -d（USB）或 -e（无线）。</string>
+    <string name="mac_desktop_launch_tip_pc">使用右 Ctrl 键作为 scrcpy 快捷键修饰键，确保 Ctrl、Alt 和 Super/Win 键直接传给 macOS。若 scrcpy 提示多个 ADB 设备（如同时开启 USB 与无线调试），请添加 -d（USB）或 -e（无线）。</string>
     <string name="mac_desktop_launch_external_note">连接 USB-C HDMI/DP 显示器或开启 DeX / 桌面模式后，点击「启动」。macOS 将自动输出到外接屏，手机屏幕会变成触控板。</string>
     <string name="mac_desktop_copy">复制</string>
     <string name="mac_desktop_copied">已复制</string>

@@ -32,8 +32,8 @@
 
     <string name="mac_desktop_launch_heading">Launch &amp; command</string>
     <string name="mac_desktop_launch_cmd_label">Launch command</string>
-    <string name="mac_desktop_launch_tip_macos">Uses Right Option as scrcpy\'s own shortcut key so Cmd, Ctrl, and Left Option go to macOS.</string>
-    <string name="mac_desktop_launch_tip_pc">Uses Right Ctrl as scrcpy\'s own shortcut key so Ctrl, Alt, and Super/Win go to macOS.</string>
+    <string name="mac_desktop_launch_tip_macos">Uses Right Option as scrcpy\'s own shortcut key so Cmd, Ctrl, and Left Option go to macOS. If scrcpy reports multiple ADB devices (e.g. USB + wireless), add -d (USB) or -e (wireless).</string>
+    <string name="mac_desktop_launch_tip_pc">Uses Right Ctrl as scrcpy\'s own shortcut key so Ctrl, Alt, and Super/Win go to macOS. If scrcpy reports multiple ADB devices (e.g. USB + wireless), add -d (USB) or -e (wireless).</string>
     <string name="mac_desktop_launch_external_note">Connect your USB-C HDMI/DP monitor or enable DeX / desktop mode, then tap Start. macOS switches automatically to the external display and turns this phone screen into a trackpad.</string>
     <string name="mac_desktop_copy">Copy</string>
     <string name="mac_desktop_copied">Copied</string>

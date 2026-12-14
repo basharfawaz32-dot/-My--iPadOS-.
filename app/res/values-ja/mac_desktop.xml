@@ -32,8 +32,8 @@
 
     <string name="mac_desktop_launch_heading">起動 &amp; コマンド</string>
     <string name="mac_desktop_launch_cmd_label">起動コマンド</string>
-    <string name="mac_desktop_launch_tip_macos">Cmd・Ctrl・左 Option をそのまま macOS に渡すため、scrcpy 自身のショートカットキーには右 Option を使います。</string>
-    <string name="mac_desktop_launch_tip_pc">Ctrl・Alt・Super/Win をそのまま macOS に渡すため、scrcpy 自身のショートカットキーには右 Ctrl を使います。</string>
+    <string name="mac_desktop_launch_tip_macos">Cmd・Ctrl・左 Option をそのまま macOS に渡すため、scrcpy 自身のショートカットキーには右 Option を使います。複数 ADB デバイスでエラーが出る場合（USB とワイヤレス併用時など）は -d（USB）または -e（ワイヤレス）を追加してください。</string>
+    <string name="mac_desktop_launch_tip_pc">Ctrl・Alt・Super/Win をそのまま macOS に渡すため、scrcpy 自身のショートカットキーには右 Ctrl を使います。複数 ADB デバイスでエラーが出る場合（USB とワイヤレス併用時など）は -d（USB）または -e（ワイヤレス）を追加してください。</string>
     <string name="mac_desktop_launch_external_note">USB-C HDMI/DP モニターを接続するか DeX / デスクトップモードを有効にしてから「起動」をタップしてください。macOS は自動で外部ディスプレイに切り替わり、端末画面がトラックパッドになります。</string>
     <string name="mac_desktop_copy">コピー</string>
     <string name="mac_desktop_copied">コピー済み</string>
