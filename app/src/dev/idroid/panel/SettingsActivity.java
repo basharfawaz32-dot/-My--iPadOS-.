@@ -54,8 +54,10 @@ public final class SettingsActivity extends Activity {
     private Page page = Page.MAIN;
     private String textAsset;  // the TEXT page's: an asset of the APK (the licenses)
     private String hint;       // a choice just made, said under the card it belongs to
+    private static final int REQ_ANDROID_STORAGE = 4101;
     private boolean showDesktopSetup;
     private boolean resumedOnce;
+    private boolean awaitingStoragePermission;
     private boolean restartingMac;
     private String lastMacDisplayDesc = "";
     private TextView back, title;
@@ -96,11 +98,24 @@ public final class SettingsActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
-        if (resumedOnce && Device.current(this) == Device.MAC) {
-            if (page == Page.MAIN && desktopDetail != null) desktopDetail.setText(desktopSummary());
-            else if (page == Page.MAC_DESKTOP && !isFinishing() && !isDestroyed()) render();
+        if (resumedOnce) {
+            if (awaitingStoragePermission) {
+                awaitingStoragePermission = false;
+                if (page == Page.MAIN && !isFinishing() && !isDestroyed()) render();
+            } else if (Device.current(this) == Device.MAC) {
+                if (page == Page.MAIN && desktopDetail != null) desktopDetail.setText(desktopSummary());
+                else if (page == Page.MAC_DESKTOP && !isFinishing() && !isDestroyed()) render();
+            }
         }
         resumedOnce = true;
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_ANDROID_STORAGE && page == Page.MAIN && !isFinishing() && !isDestroyed()) {
+            render();
+        }
     }
 
     @Override protected void onStop() {
@@ -321,6 +336,23 @@ public final class SettingsActivity extends Activity {
             }));
             ui.footer(input, getString(R.string.settings_mac_touch_external));
         }
+        if (AndroidStorage.supported(current)) {
+            AndroidMount.Mode storageMode = AndroidStorage.mode(this);
+            boolean storagePerm = storageMode == AndroidMount.Mode.OFF || AndroidStorage.hasPermission(this, storageMode);
+            LinearLayout storage = group(null);
+            row(storage, getString(R.string.android_storage_title),
+                    androidStorageSummary(storageMode, storagePerm),
+                    v -> chooseAndroidStorage(storageMode));
+            if (storageMode != AndroidMount.Mode.OFF && !storagePerm) {
+                row(storage, getString(R.string.android_storage_grant),
+                        getString(R.string.android_storage_grant_detail),
+                        v -> {
+                            awaitingStoragePermission = true;
+                            AndroidStorage.requestPermission(this, storageMode, REQ_ANDROID_STORAGE);
+                        });
+            }
+            ui.footer(storage, androidStorageFooter(current, storageMode, storagePerm));
+        }
         Gpu.RefreshMode refresh = Gpu.RefreshMode.current(this);
         LinearLayout rate = group(null);
         row(rate, getString(R.string.settings_refresh), getString(refresh.detail), v -> chooseRefreshMode(refresh));
@@ -362,6 +394,52 @@ public final class SettingsActivity extends Activity {
         g = group(null);
         row(g, getString(R.string.settings_about), null, v -> go(Page.ABOUT));
         row(g, getString(R.string.settings_licenses), null, v -> go(Page.LICENSES));
+    }
+
+    private String androidStorageSummary(AndroidMount.Mode mode, boolean hasPerm) {
+        String base;
+        switch (mode) {
+            case READ_ONLY: base = getString(R.string.android_storage_summary_ro); break;
+            case READ_WRITE: base = getString(R.string.android_storage_summary_rw); break;
+            default: return getString(R.string.android_storage_summary_off);
+        }
+        return hasPerm ? base : getString(R.string.android_storage_need_perm, base);
+    }
+
+    private String androidStorageFooter(Device current, AndroidMount.Mode mode, boolean hasPerm) {
+        String deviceKind = current == Device.PAD ? "iPad" : "iPhone";
+        if (mode == AndroidMount.Mode.OFF) {
+            return current == Device.MAC
+                    ? getString(R.string.android_storage_footer_off_mac)
+                    : getString(R.string.android_storage_footer_off, deviceKind);
+        }
+        if (!hasPerm) {
+            return getString(R.string.android_storage_footer_perm, current.system);
+        }
+        if (current == Device.MAC) {
+            return getString(R.string.android_storage_footer_mac_ready);
+        }
+        return AndroidStorage.isFilesAppReady(this, current)
+                ? getString(R.string.android_storage_footer_ready, deviceKind)
+                : getString(R.string.android_storage_footer_fallback, current.system, deviceKind);
+    }
+
+    private void chooseAndroidStorage(AndroidMount.Mode current) {
+        AndroidMount.Mode[] modes = AndroidMount.Mode.values();
+        String[] labels = {
+                getString(R.string.android_storage_off),
+                getString(R.string.android_storage_ro),
+                getString(R.string.android_storage_rw)
+        };
+        ui.choose(getString(R.string.android_storage_title), labels, current.ordinal(), which -> {
+            AndroidMount.Mode chosen = modes[which];
+            AndroidStorage.setMode(this, chosen);
+            if (chosen != AndroidMount.Mode.OFF && !AndroidStorage.hasPermission(this, chosen)) {
+                awaitingStoragePermission = true;
+                AndroidStorage.requestPermission(this, chosen, REQ_ANDROID_STORAGE);
+            }
+            render();
+        });
     }
 
     private void chooseRefreshMode(Gpu.RefreshMode current) {

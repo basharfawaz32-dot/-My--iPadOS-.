@@ -12,6 +12,7 @@ struct stat;
 namespace idroid::path {
 
 inline constexpr size_t kMax = 4096;
+inline constexpr int kMaxMounts = 8;
 
 // True when a guest path carries Darwin's "/.nofollow/" prefix (XNU CN_NOFOLLOW_ANY).
 inline bool has_nofollow_prefix(const char* guest) {
@@ -21,6 +22,21 @@ inline bool has_nofollow_prefix(const char* guest) {
 void set_root(const char* host_root);
 const char* root();
 size_t root_len();
+// Bind-mounts a host directory at a canonical absolute guest path (longest prefix wins).
+// Returns false if either path is invalid or kMaxMounts is exceeded.
+bool add_mount(const char* guest, const char* host, bool read_only);
+void clear_mounts();
+bool has_mounts();
+// Maps a resolved guest path to its host path, honoring bind mounts before root.
+bool to_host(const char* guest, char* host_out);
+// Maps a host path back to a guest path, honoring bind mounts before root.
+bool from_host(const char* host, char* guest_out, size_t cap);
+// Predicates for bind-mounted trees and mount points.
+bool is_mounted_host(const char* host);
+bool is_readonly_host(const char* host);
+bool is_readonly_guest(const char* guest);
+bool is_mount_point_guest(const char* guest);
+bool is_mount_point_host(const char* host);
 // The host directory of this boot's shared memory files (POSIX shared memory and
 // semaphores, IOSurfaces, memory entries): .ikernel-shm beside the root, where the guest
 // cannot list or clean it. A boot empties it. set_shm_parent puts it in another directory

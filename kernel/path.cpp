@@ -31,6 +31,84 @@ char g_cwd[kMax] = "/";
 // process's. Relative paths the thread names are taken from it while it has one.
 thread_local std::string t_cwd;
 
+struct MountEntry {
+  char guest[kMax];
+  size_t guest_len;
+  char host[kMax];
+  size_t host_len;
+  bool read_only;
+};
+MountEntry g_mounts[kMaxMounts];
+int g_mount_count = 0;
+
+bool has_prefix(const char* s, size_t len, const char* p, size_t plen) {
+  return len >= plen && memcmp(s, p, plen) == 0 && (len == plen || s[plen] == '/');
+}
+
+const MountEntry* find_guest_mount(const char* guest, size_t glen) {
+  if (g_mount_count == 0 || !guest) return nullptr;
+  const MountEntry* best = nullptr;
+  for (int i = 0; i < g_mount_count; ++i) {
+    const MountEntry& m = g_mounts[i];
+    if (has_prefix(guest, glen, m.guest, m.guest_len) &&
+        (!best || m.guest_len > best->guest_len)) {
+      best = &m;
+    }
+  }
+  return best;
+}
+
+const MountEntry* find_host_mount(const char* host, size_t hlen) {
+  if (g_mount_count == 0 || !host) return nullptr;
+  const MountEntry* best = nullptr;
+  for (int i = 0; i < g_mount_count; ++i) {
+    const MountEntry& m = g_mounts[i];
+    if (has_prefix(host, hlen, m.host, m.host_len) &&
+        (!best || m.host_len > best->host_len)) {
+      best = &m;
+    }
+  }
+  return best;
+}
+
+bool is_mount_related(const char* guest, size_t glen) {
+  for (int i = 0; i < g_mount_count; ++i) {
+    const MountEntry& m = g_mounts[i];
+    if (has_prefix(guest, glen, m.guest, m.guest_len) ||
+        has_prefix(m.guest, m.guest_len, guest, glen)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Normalizes an absolute mount path: collapses repeated slashes, strips trailing slashes,
+// rejects "/", ".", and ".." components.
+bool normalize_mount_path(const char* in, char* out, size_t* out_len) {
+  if (!in || in[0] != '/') return false;
+  size_t len = 0;
+  size_t i = 0;
+  while (in[i]) {
+    while (in[i] == '/') ++i;
+    if (!in[i]) break;
+    size_t start = i;
+    while (in[i] && in[i] != '/') ++i;
+    size_t seg = i - start;
+    if ((seg == 1 && in[start] == '.') ||
+        (seg == 2 && in[start] == '.' && in[start + 1] == '.')) {
+      return false;
+    }
+    if (len + 1 + seg + 1 > kMax) return false;
+    out[len++] = '/';
+    memcpy(out + len, in + start, seg);
+    len += seg;
+  }
+  if (len == 0) return false;
+  out[len] = 0;
+  *out_len = len;
+  return true;
+}
+
 // Appends component c (length n) to the guest path buffer p (length *len).
 bool append(char* p, size_t* len, const char* c, size_t n) {
   if (*len + 1 + n + 1 > kMax) return false;
@@ -45,14 +123,6 @@ void pop(char* p, size_t* len) {
   while (*len > 1 && p[*len - 1] != '/') --*len;
   if (*len > 1) --*len;
   p[*len] = 0;
-}
-
-bool to_host(const char* guest, char* host) {
-  size_t n = strlen(guest);
-  if (g_root_len + n + 1 > kMax) return false;
-  memcpy(host, g_root, g_root_len);
-  memcpy(host + g_root_len, guest, n + 1);
-  return true;
 }
 
 constexpr size_t kSysCacheSlots = 1024;
@@ -75,10 +145,6 @@ uint64_t fnv1a(const char* s, size_t n) {
     h *= 1099511628211ull;
   }
   return h;
-}
-
-bool has_prefix(const char* s, size_t len, const char* p, size_t plen) {
-  return len >= plen && memcmp(s, p, plen) == 0 && (len == plen || s[plen] == '/');
 }
 
 bool is_cacheable_system_prefix(const char* guest, size_t len) {
@@ -151,6 +217,122 @@ void set_root(const char* r_in) {
 
 const char* root() { return g_root; }
 size_t root_len() { return g_root_len; }
+
+bool add_mount(const char* guest_in, const char* host_in, bool read_only) {
+  char guest_norm[kMax];
+  size_t glen = 0;
+  if (!normalize_mount_path(guest_in, guest_norm, &glen)) return false;
+
+  char abs_host[kMax];
+  const char* hsrc = (host_in && realpath(host_in, abs_host)) ? abs_host : host_in;
+  char host_norm[kMax];
+  size_t hlen = 0;
+  if (!normalize_mount_path(hsrc, host_norm, &hlen)) return false;
+
+  int slot = -1;
+  for (int i = 0; i < g_mount_count; ++i) {
+    if (g_mounts[i].guest_len == glen && memcmp(g_mounts[i].guest, guest_norm, glen) == 0) {
+      slot = i;
+      break;
+    }
+  }
+  if (slot < 0) {
+    if (g_mount_count >= kMaxMounts) return false;
+    slot = g_mount_count++;
+  }
+  MountEntry& m = g_mounts[slot];
+  memcpy(m.guest, guest_norm, glen + 1);
+  m.guest_len = glen;
+  memcpy(m.host, host_norm, hlen + 1);
+  m.host_len = hlen;
+  m.read_only = read_only;
+  for (SysCacheSlot& s : g_sys_cache) s.valid = false;
+  return true;
+}
+
+void clear_mounts() {
+  g_mount_count = 0;
+  for (SysCacheSlot& s : g_sys_cache) s.valid = false;
+}
+
+bool has_mounts() { return g_mount_count > 0; }
+
+bool to_host(const char* guest, char* host_out) {
+  if (!guest || !host_out) return false;
+  size_t n = strlen(guest);
+  if (const MountEntry* m = find_guest_mount(guest, n)) {
+    size_t rest = n - m->guest_len;
+    if (m->host_len + rest + 1 > kMax) return false;
+    memcpy(host_out, m->host, m->host_len);
+    memcpy(host_out + m->host_len, guest + m->guest_len, rest + 1);
+    return true;
+  }
+  if (g_root_len + n + 1 > kMax) return false;
+  memcpy(host_out, g_root, g_root_len);
+  memcpy(host_out + g_root_len, guest, n + 1);
+  return true;
+}
+
+bool from_host(const char* host, char* guest_out, size_t cap) {
+  if (!host || !guest_out || cap < 2) return false;
+  size_t hlen = strlen(host);
+  if (const MountEntry* m = find_host_mount(host, hlen)) {
+    size_t rest = hlen - m->host_len;
+    if (m->guest_len + rest + 1 > cap) return false;
+    memcpy(guest_out, m->guest, m->guest_len);
+    memcpy(guest_out + m->guest_len, host + m->host_len, rest + 1);
+    return true;
+  }
+  if (g_root_len && has_prefix(host, hlen, g_root, g_root_len)) {
+    const char* rel = host + g_root_len;
+    if (!rel[0]) {
+      guest_out[0] = '/';
+      guest_out[1] = 0;
+      return true;
+    }
+    size_t rlen = hlen - g_root_len;
+    if (rlen + 1 > cap) return false;
+    memcpy(guest_out, rel, rlen + 1);
+    return true;
+  }
+  return false;
+}
+
+bool is_mounted_host(const char* host) {
+  return g_mount_count > 0 && host && find_host_mount(host, strlen(host)) != nullptr;
+}
+
+bool is_readonly_host(const char* host) {
+  if (g_mount_count == 0 || !host) return false;
+  const MountEntry* m = find_host_mount(host, strlen(host));
+  return m && m->read_only;
+}
+
+bool is_readonly_guest(const char* guest) {
+  if (g_mount_count == 0 || !guest) return false;
+  const MountEntry* m = find_guest_mount(guest, strlen(guest));
+  return m && m->read_only;
+}
+
+bool is_mount_point_guest(const char* guest) {
+  if (g_mount_count == 0 || !guest) return false;
+  size_t glen = strlen(guest);
+  while (glen > 1 && guest[glen - 1] == '/') --glen;
+  for (int i = 0; i < g_mount_count; ++i) {
+    if (g_mounts[i].guest_len == glen && memcmp(g_mounts[i].guest, guest, glen) == 0) return true;
+  }
+  return false;
+}
+
+bool is_mount_point_host(const char* host) {
+  if (g_mount_count == 0 || !host) return false;
+  size_t hlen = strlen(host);
+  while (hlen > 1 && host[hlen - 1] == '/') --hlen;
+  for (int i = 0; i < g_mount_count; ++i) {
+    if (g_mounts[i].host_len == hlen && memcmp(g_mounts[i].host, host, hlen) == 0) return true;
+  }
+  return false;
+}
 
 void set_shm_parent(const char* dir) {
   char abs[kMax];
@@ -238,7 +420,7 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
     if (last && !follow_last) break;
     // A lookup that may pass through no link is left to the walk below, which answers it.
     const bool cacheable = !prefixed && !no_link_anywhere && darwin::is_macos_sealed_guest_path(out) &&
-                           is_cacheable_system_prefix(out, olen);
+                           is_cacheable_system_prefix(out, olen) && !is_mount_related(out, olen);
     uint64_t ch = 0;
     ssize_t ln = 0;
     if (cacheable) {
@@ -317,6 +499,7 @@ const char* webkit_cache_dir(const char* guest) {
 }
 
 bool network_cache_link(const char* src, const char* dst) {
+  if (!g_root_len || strncmp(src, g_root, g_root_len) != 0 || src[g_root_len] != '/') return false;
   const char* cache = webkit_cache_dir(src + g_root_len);
   const char* blobs = cache ? strstr(cache, "/Blobs/") : nullptr;
   if (!blobs || strncmp(src, dst, blobs - src)) return false;

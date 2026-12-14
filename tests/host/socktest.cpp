@@ -58,6 +58,11 @@ namespace path {
 const char* root() { return test_root.c_str(); }
 const char* shm_dir() { return "/unused"; }
 size_t root_len() { return 1; }
+bool has_mounts() { return false; }
+bool from_host(const char*, char*, size_t) { return false; }
+bool is_mounted_host(const char*) { return false; }
+bool is_readonly_host(const char*) { return false; }
+bool is_readonly_guest(const char*) { return false; }
 int resolve(const char* guest, bool, char* host_out, char*, const char*, bool) {
   snprintf(host_out, kMax, "%s", guest);
   return 0;

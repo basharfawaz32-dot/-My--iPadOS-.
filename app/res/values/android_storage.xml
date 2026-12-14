@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="android_storage_title">Android files</string>
+    <string name="android_storage_off">Off</string>
+    <string name="android_storage_ro">Read-only (recommended)</string>
+    <string name="android_storage_rw">Read &amp; write</string>
+    <string name="android_storage_summary_off">Off</string>
+    <string name="android_storage_summary_ro">Read-only</string>
+    <string name="android_storage_summary_rw">Read &amp; write</string>
+    <string name="android_storage_need_perm">%1$s · permission required</string>
+    <string name="android_storage_grant">Grant all files access</string>
+    <string name="android_storage_grant_detail">Allows iDroid to read EPUBs and other files from Android shared storage</string>
+    <string name="android_storage_footer_off">Expose Android shared storage inside Files (On My %1$s → Android) so Files and reading apps can directly open EPUBs and all other files without copying.</string>
+    <string name="android_storage_footer_off_mac">Expose Android shared storage at /Users/darwin/Android so macOS apps can directly open files from this device.</string>
+    <string name="android_storage_footer_perm">Grant all files access in Android settings, then restart %1$s to mount Android storage.</string>
+    <string name="android_storage_footer_ready">Mounted at On My %1$s → Android. Applies at the next boot.</string>
+    <string name="android_storage_footer_fallback">Mounted at /var/mobile/Android for now. Open the Files app once in %1$s and restart so it appears under On My %2$s → Android.</string>
+    <string name="android_storage_footer_mac_ready">Mounted at /Users/darwin/Android. Applies at the next macOS boot.</string>
+</resources>

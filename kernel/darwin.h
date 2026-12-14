@@ -97,5 +97,10 @@ extern bool g_macos_ssv;
 bool is_macos_sealed_guest_path(const char* guest_path);
 bool is_macos_sealed_host_path(const char* host_path);
 bool is_macos_sealed_fd(int fd);
+// True when a guest path, host path, or open fd cannot be written (either the sealed macOS
+// System volume or a read-only host bind mount).
+bool is_readonly_guest_path(const char* guest_path);
+bool is_readonly_host_path(const char* host_path);
+bool is_readonly_fd(int fd);
 
 }
