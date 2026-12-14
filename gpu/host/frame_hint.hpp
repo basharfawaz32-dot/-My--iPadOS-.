@@ -70,6 +70,22 @@ class FrameHint {
   // library's background workers.
   enum class ThreadKind { kWindow, kFrame, kHost, kLibrary };
 
+  // Classifies a thread by its Linux `/proc/self/task/<tid>/comm` name: `reims-vgpu.wind` draws
+  // the window; the graphics decoder/queue threads (`rvg-lane`, `rvg-queue`), the completion
+  // handler thread (`reims-vgpu.rt-h`), the translator's submit/completion threads, and this
+  // host's service/display threads carry the frame; the rest of the library's threads (such as
+  // the background shader compile pool, cut to `reims-vgpu.grap`) are background workers.
+  static ThreadKind classify_comm(const char* comm) {
+    if (strncmp(comm, "reims-vgpu.wind", 15) == 0) return ThreadKind::kWindow;
+    if (strncmp(comm, "m2v-submit", 10) == 0 || strncmp(comm, "m2v-complete", 12) == 0 ||
+        strncmp(comm, "gpu-service", 11) == 0 || strncmp(comm, "display-link", 12) == 0 ||
+        strncmp(comm, "rvg-lane", 8) == 0 || strncmp(comm, "rvg-queue", 9) == 0 ||
+        strncmp(comm, "reims-vgpu.rt-h", 15) == 0)
+      return ThreadKind::kFrame;
+    if (strncmp(comm, "reims-vgpu", 10) == 0) return ThreadKind::kLibrary;
+    return ThreadKind::kHost;
+  }
+
   // The hint service's functions, this process's threads and clock, and what each of those
   // threads is: the platform's below, a test's where it gives them.
   struct Seams {
@@ -150,19 +166,11 @@ class FrameHint {
     return n > 0;
   }
 
-  // What `tid` is, from one comm read: `reims-vgpu.wind` draws the window; the translator's
-  // submit and completion threads and this host's service and display threads carry the frame;
-  // the rest of the library's threads wait on the host's calls (its compile pool and queues,
-  // cut to the 15 bytes a thread's name keeps).
+  // What `tid` is, from one comm read.
   static ThreadKind thread_kind(int32_t tid) {
     char comm[64] = {};
     if (!thread_comm(tid, comm)) return ThreadKind::kHost;
-    if (strncmp(comm, "reims-vgpu.wind", 15) == 0) return ThreadKind::kWindow;
-    if (strncmp(comm, "m2v-submit", 10) == 0 || strncmp(comm, "m2v-complete", 12) == 0 ||
-        strncmp(comm, "gpu-service", 11) == 0 || strncmp(comm, "display-link", 12) == 0)
-      return ThreadKind::kFrame;
-    if (strncmp(comm, "reims-vgpu", 10) == 0) return ThreadKind::kLibrary;
-    return ThreadKind::kHost;
+    return classify_comm(comm);
   }
 
   // Whether the hint service's functions and manager are here: looked up once.

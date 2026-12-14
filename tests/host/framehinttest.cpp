@@ -273,6 +273,21 @@ void test_frame_threads_prioritized() {
         "the window thread is taken ahead of the other frame threads, host threads and workers");
 }
 
+void test_classify_comm() {
+  check(FrameHint::classify_comm("reims-vgpu.wind\n") == FrameHint::ThreadKind::kWindow,
+        "window thread classifies as kWindow");
+  check(FrameHint::classify_comm("rvg-lane\n") == FrameHint::ThreadKind::kFrame,
+        "graphics lane thread classifies as kFrame");
+  check(FrameHint::classify_comm("rvg-queue\n") == FrameHint::ThreadKind::kFrame,
+        "graphics queue thread classifies as kFrame");
+  check(FrameHint::classify_comm("reims-vgpu.rt-h\n") == FrameHint::ThreadKind::kFrame,
+        "completion handler thread classifies as kFrame");
+  check(FrameHint::classify_comm("reims-vgpu.grap\n") == FrameHint::ThreadKind::kLibrary,
+        "truncated compile pool threads stay kLibrary");
+  check(FrameHint::classify_comm("libgpuhost.so\n") == FrameHint::ThreadKind::kHost,
+        "generic host threads classify as kHost");
+}
+
 }  // namespace
 
 int main() {
@@ -285,6 +300,7 @@ int main() {
   test_growth_after_a_session();
   test_recreate_without_set_threads();
   test_frame_threads_prioritized();
+  test_classify_comm();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
     return 1;

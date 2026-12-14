@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cris <114834266+crisazas@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 05:54:22 -0600
+Subject: [PATCH] linux: give graphics-lane and graphics-queue threads distinct
+ short comm names
+
+reims-vgpu.graphics-lane-* and reims-vgpu.graphics-queue-* truncate at Linux's 15-byte TASK_COMM_LEN to reims-vgpu.grap, colliding with background reims-vgpu.graphics-compile-* shader compiler threads. Set distinct short kernel comm names (rvg-lane, rvg-queue) via prctl(PR_SET_NAME) while keeping Rust's full thread name intact so gpu-host can prioritize them and include them in its ADPF frame hint session.
+
+Upstream-Status: Pending
+Signed-off-by: Cris <114834266+crisazas@users.noreply.github.com>
+---
+ .../src/os/linux/thread_times.rs               | 18 +++++++++++++++++-
+ 1 file changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/os/linux/thread_times.rs b/crates/reims-vgpu-vulkan/src/os/linux/thread_times.rs
+index 8886e0c817516ce438843766e98f3595641787fd..88fd29d08a6931a2db83c7ee2698538437700b5d 100644
+--- a/crates/reims-vgpu-vulkan/src/os/linux/thread_times.rs
++++ b/crates/reims-vgpu-vulkan/src/os/linux/thread_times.rs
+@@ -69,10 +69,26 @@ fn gettid() -> i32 {
+     unsafe { libc::gettid() }
+ }
+ 
+-/// The calling thread keeps its whole name, where Linux cuts it, until it ends (the module doc).
++/// The calling thread keeps its whole name, where Linux cuts it, until it ends (the module doc),
++/// and sets a distinct short Linux `comm` for frame-critical queue/lane threads whose full names
++/// would otherwise collide with the background shader compile pool (`reims-vgpu.grap`).
+ pub(crate) fn keep_thread_name() {
+     if let Some(name) = std::thread::current().name() {
+         keep_name(name);
++        let short_comm: Option<&[u8]> = if name.starts_with("reims-vgpu.graphics-lane-") {
++            Some(b"rvg-lane\0")
++        } else if name.starts_with("reims-vgpu.graphics-queue-") {
++            Some(b"rvg-queue\0")
++        } else {
++            None
++        };
++        if let Some(comm) = short_comm {
++            // SAFETY: `comm` is a NUL-terminated static byte slice of at most 16 bytes;
++            // `PR_SET_NAME` sets only the calling thread's kernel `comm`.
++            unsafe {
++                libc::prctl(libc::PR_SET_NAME, comm.as_ptr(), 0, 0, 0);
++            }
++        }
+     }
+ }
+ 
