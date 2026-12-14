@@ -36,6 +36,7 @@ public final class MainActivity extends Activity {
     private volatile long guestAt;   // when iOS's last came
     private PanelView panel;
     private GuestQuickActions quickActions;
+    private PerformanceOverlay performance;
     private HomeReady homeReady;
     private Kernel.EndListener end;  // Kernel.onEnd while this activity is the one
     private boolean watch;
@@ -69,6 +70,7 @@ public final class MainActivity extends Activity {
                 },
                 event -> macControls != null && macControls.handleKeyEvent(event));
         macControls.setOnExternalToggle(macExternal::toggle);
+        macControls.setOnKeyboardChange(() -> syncPerformanceOverlay(isInPictureInPictureMode()));
         all.addView(macControls);
         return all;
     }
@@ -146,13 +148,23 @@ public final class MainActivity extends Activity {
         link = new PanelLink(panel, this);
         panel.setLink(link);
         if (device.ios()) homeReady = new HomeReady(this, panel);
-        if (watch) setContentView(withWatchCase(panel));
-        else if (mac) setContentView(withMacControls(panel));
-        else if (device == Device.PAD) setContentView(panel.withZoomButton());
-        else {
-            setContentView(Build.VERSION.SDK_INT >= 30 ? aboveNavigationBar(panel) : panel);
-            if (hasPip(this)) panel.onLayout(this::updatePip);
-        }
+        android.widget.FrameLayout root = new android.widget.FrameLayout(this);
+        android.view.View content;
+        if (watch) content = withWatchCase(panel);
+        else if (mac) content = withMacControls(panel);
+        else if (device == Device.PAD) content = panel.withZoomButton();
+        else content = Build.VERSION.SDK_INT >= 30 ? aboveNavigationBar(panel) : panel;
+        root.addView(content, new android.widget.FrameLayout.LayoutParams(
+                android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                android.widget.FrameLayout.LayoutParams.MATCH_PARENT));
+        performance = new PerformanceOverlay(this, panel);
+        android.widget.FrameLayout.LayoutParams overlayParams = new android.widget.FrameLayout.LayoutParams(
+                android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
+                android.widget.FrameLayout.LayoutParams.WRAP_CONTENT);
+        overlayParams.gravity = android.view.Gravity.TOP | android.view.Gravity.CENTER_HORIZONTAL;
+        root.addView(performance, overlayParams);
+        setContentView(root);
+        if (device == Device.PHONE && hasPip(this)) panel.onLayout(this::updatePip);
         if (Build.VERSION.SDK_INT >= 30) installImmersiveInsetsListener();
         applyImmersiveMode();
         if (Build.VERSION.SDK_INT >= 34) followBackGestures();
@@ -478,6 +490,13 @@ public final class MainActivity extends Activity {
         catch (java.io.IOException e) { android.util.Log.w("iDroidCamera", "Cannot serve camera", e); }
     }
 
+    private void syncPerformanceOverlay(boolean inPip) {
+        if (performance == null) return;
+        boolean hidden = !resumed || inPip
+                || (macControls != null && macControls.isKeyboardOpen());
+        performance.sync(hidden);
+    }
+
     @Override
     public void onPictureInPictureModeChanged(boolean small, android.content.res.Configuration config) {
         super.onPictureInPictureModeChanged(small, config);
@@ -485,6 +504,7 @@ public final class MainActivity extends Activity {
         if (quickActions != null) quickActions.setActive(resumed && !small);
         // The panel and audio stay connected until onStop. Release capture while minimized.
         if (small) {
+            syncPerformanceOverlay(true);
             panel.cancelTouches();
             if (camera != null) { camera.close(); camera = null; }
             getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -495,6 +515,7 @@ public final class MainActivity extends Activity {
                 openCameraLink();
                 applyImmersiveMode();
                 updatePip();
+                syncPerformanceOverlay(false);
             }
         }
     }
@@ -521,11 +542,13 @@ public final class MainActivity extends Activity {
         updatePip();
         WindowBrightness.apply(this);
         applyImmersiveMode();
+        syncPerformanceOverlay(isInPictureInPictureMode());
     }
 
     @Override
     protected void onPause() {
         resumed = false;
+        if (performance != null) performance.stop();
         View decor = getWindow().peekDecorView();
         if (decor != null) decor.removeCallbacks(reapplyImmersive);
         pendingQuickActions = false;
