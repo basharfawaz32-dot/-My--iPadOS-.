@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <climits>
 #include <cstring>
+#include <fcntl.h>
 #include <linux/futex.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -473,6 +474,74 @@ int64_t monotonic_ns() {
   return ts.tv_sec * 1000000000ll + ts.tv_nsec;
 }
 
+bool pwrite_all(int fd, const uint8_t* buf, size_t len, uint64_t off) {
+  size_t done = 0;
+  while (done < len) {
+    ssize_t n = pwrite(fd, buf + done, len - done, static_cast<off_t>(off + done));
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (n == 0) return false;
+    done += static_cast<size_t>(n);
+  }
+  return true;
+}
+
+// Copies only populated (present or swap-backed) host pages of private anonymous [addr, addr+len)
+// into `fd` via /proc/self/pagemap so untouched pages stay sparse in the memfd while zram-swapped
+// pages are still faulted in and preserved. Returns false if pagemap cannot be read.
+bool copy_populated_pages(int fd, uint64_t addr, uint64_t len) {
+  const long hpage_raw = sysconf(_SC_PAGESIZE);
+  const uint64_t hpage = hpage_raw > 0 ? static_cast<uint64_t>(hpage_raw) : 4096ull;
+  if (len < 4 * kPage || ((addr | len) & (hpage - 1)) != 0) return false;
+  int pm = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+  if (pm < 0) return false;
+
+  constexpr size_t kBatch = 2048;
+  constexpr uint64_t kPresentOrSwap = (1ull << 63) | (1ull << 62);
+  uint64_t entries[kBatch];
+  const uint64_t total_pages = len / hpage;
+
+  for (uint64_t base = 0; base < total_pages;) {
+    const size_t batch = static_cast<size_t>(total_pages - base < kBatch ? total_pages - base : kBatch);
+    const size_t want_bytes = batch * sizeof(uint64_t);
+    const uint64_t pm_off = ((addr / hpage) + base) * sizeof(uint64_t);
+    size_t got_bytes = 0;
+    while (got_bytes < want_bytes) {
+      ssize_t r = pread(pm, reinterpret_cast<uint8_t*>(entries) + got_bytes, want_bytes - got_bytes,
+                        static_cast<off_t>(pm_off + got_bytes));
+      if (r < 0 && errno == EINTR) continue;
+      if (r <= 0) {
+        close(pm);
+        return false;
+      }
+      got_bytes += static_cast<size_t>(r);
+    }
+
+    size_t i = 0;
+    while (i < batch) {
+      if ((entries[i] & kPresentOrSwap) == 0) {
+        ++i;
+        continue;
+      }
+      size_t j = i + 1;
+      while (j < batch && (entries[j] & kPresentOrSwap) != 0) ++j;
+      const uint64_t off = (base + i) * hpage;
+      const size_t chunk = (j - i) * static_cast<size_t>(hpage);
+      if (!pwrite_all(fd, reinterpret_cast<const uint8_t*>(addr + off), chunk, off)) {
+        for (uint64_t o = off; o < off + chunk; o += hpage)
+          (void)!pwrite(fd, reinterpret_cast<const void*>(addr + o), static_cast<size_t>(hpage),
+                        static_cast<off_t>(o));
+      }
+      i = j;
+    }
+    base += batch;
+  }
+  close(pm);
+  return true;
+}
+
 }  // namespace
 
 bool make_shareable(uint64_t addr, uint64_t len, int prot) {
@@ -493,7 +562,8 @@ bool make_shareable(uint64_t addr, uint64_t len, int prot) {
   // Read-only while its bytes move, so they are the same in the file as in the memory it
   // replaces.
   mprotect(at, len, PROT_READ);
-  if (pwrite(fd, at, len, 0) != static_cast<ssize_t>(len)) {
+  if (!copy_populated_pages(fd, addr, len) &&
+      !pwrite_all(fd, static_cast<const uint8_t*>(at), static_cast<size_t>(len), 0)) {
     // Some of it cannot be read: page by page, and such a page stays zero.
     for (uint64_t o = 0; o < len; o += kPage)
       (void)!pwrite(fd, reinterpret_cast<void*>(addr + o), kPage, static_cast<off_t>(o));
