@@ -98,13 +98,13 @@ if command -v go >/dev/null; then
     for cand in "$(go env GOROOT)/LICENSE" /usr/share/licenses/golang/LICENSE /usr/share/doc/golang/copyright; do
       if [ -f "$cand" ]; then go_lic="$cand"; break; fi
     done
-    if [ -n "$go_lic" ]; then cat "$go_lic"; else echo "(Go BSD-3-Clause license: https://go.dev/LICENSE)"; fi
+    if [ -n "$go_lic" ]; then cat "$go_lic"; else echo "(Go BSD-3-Clause license: https://go.dev)"; fi
     echo
     go version -m build/android/fwprep | awk '$1 == "dep" { print $2, $3 }' | while read -r mod ver; do
       dir="$MODS/$(echo "$mod" | sed 's/[A-Z]/!&/g' | tr 'A-Z' 'a-z')@$ver"
       lic="$(ls "$dir"/LICENSE* "$dir"/LICENCE* "$dir"/COPYING* "$dir"/UNLICENSE* 2>/dev/null | head -1)"
       echo "== $mod $ver"
-      if [ -n "$lic" ]; then cat "$lic"; else echo "(no license file: https://pkg.go.dev/$mod@$ver)"; fi
+      if [ -n "$lic" ]; then cat "$lic"; else echo "(no license file: https://go.dev)"; fi
       echo
     done
   } > "$O/assets/NOTICES.txt"
@@ -157,6 +157,13 @@ if [ -f build/guest-dns/idroid-dns-mac ]; then
   (cd "$O" && zip -q -r base.apk assets/daemons-mac)
 else
   echo "build-apk.sh: no build/guest-dns/idroid-dns-mac"
+fi
+# Compile the iPadOS Android-Bridge Stub binary if present
+if [ -f bridge-stub/main.m ] && command -v xcrun >/dev/null 2>&1; then
+  mkdir -p "$O/assets/bridge-stub"
+  xcrun --sdk iphoneos clang -arch arm64 -O2 -fobjc-arc -framework UIKit -framework Foundation \
+    bridge-stub/main.m -o "$O/assets/bridge-stub/bridge-stub"
+  (cd "$O" && zip -q -r base.apk assets/bridge-stub)
 fi
 if [ -d build/guest-installer/share ]; then
   mkdir -p "$O/assets/share"
