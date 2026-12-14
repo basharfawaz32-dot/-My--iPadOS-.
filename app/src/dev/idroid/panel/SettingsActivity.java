@@ -284,6 +284,9 @@ public final class SettingsActivity extends Activity {
             ui.switchRow(guest, getString(R.string.nav_button), getString(R.string.nav_button_detail),
                     prefs.getBoolean(QuickButton.ENABLED, false),
                     (button, checked) -> prefs.edit().putBoolean(QuickButton.ENABLED, checked).apply());
+            ui.switchRow(guest, getString(R.string.settings_camera), getString(R.string.settings_camera_detail),
+                    prefs.getBoolean(CameraLink.ENABLED, true),
+                    (button, checked) -> prefs.edit().putBoolean(CameraLink.ENABLED, checked).apply());
             row(guest, getString(R.string.clip_title), getString(R.string.clip_detail), v -> GuestClipboard.menu(this));
         }
         g = group(null);

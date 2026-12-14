@@ -102,7 +102,7 @@ final class Gpu {
      * two-plane blends it composites with). On a phone allow the wallpaper providers and,
      * with the Camera2 provider installed, the capture service. The display stays on the CPU.
      */
-    static List<String> start(Context c, File home, PhoneDisplay display) {
+    static List<String> start(Context c, File home, PhoneDisplay display, boolean enableCamera) {
         if (!supportsHost()) return Collections.emptyList();
         String libs = c.getApplicationInfo().nativeLibraryDir;
         File host = new File(libs, HOST);
@@ -166,9 +166,9 @@ final class Gpu {
                         } catch (IOException e) {
                             Log.w(TAG, "cannot refresh wallpaper thumbnails", e);
                         }
-                        return phoneServiceOptions(home);
+                        return serviceOptions(home, true, enableCamera);
                     }
-                    List<String> o = options(c, home, small);
+                    List<String> o = options(c, home, small, enableCamera);
                     if (small && watch) Collections.addAll(o, "--gpu-not", "backboardd");
                     return o;
                 }
@@ -188,12 +188,18 @@ final class Gpu {
         return new File(home, "root/System/Library/MediaCapture/ISP.mediacapture").isFile();
     }
 
-    static List<String> phoneServiceOptions(File home) {
+    static List<String> serviceOptions(File home, boolean restricted, boolean enableCamera) {
         List<String> options = new ArrayList<>();
-        Collections.addAll(options, "--gpu", SOCKET,
-                "--gpu-only", "MercuryPosterExtension", "--gpu-only", "CollectionsPoster");
-        // The ISP builds its preview graph in cameracaptured, even for a CPU-rendered Camera app.
-        if (hasCameraProvider(home)) Collections.addAll(options, "--gpu-only", "cameracaptured");
+        Collections.addAll(options, "--gpu", SOCKET);
+        // An earlier boot may have installed the ISP. Leave its files intact.
+        // IOKit omits the camera if cameracaptured cannot use the GPU.
+        boolean capture = enableCamera && hasCameraProvider(home);
+        if (restricted) {
+            Collections.addAll(options, "--gpu-only", "MercuryPosterExtension", "--gpu-only", "CollectionsPoster");
+            if (capture) Collections.addAll(options, "--gpu-only", "cameracaptured");
+        } else if (!capture) {
+            Collections.addAll(options, "--gpu-not", "cameracaptured");
+        }
         return options;
     }
 
@@ -446,16 +452,8 @@ final class Gpu {
     }
 
     /** What scripts/boot-gpu.sh gives ikernel, and why, is said there. */
-    private static List<String> options(Context c, File home, boolean small) {
-        List<String> o = new ArrayList<>();
-        Collections.addAll(o, "--gpu", SOCKET);
-        // cameracaptured is off the GPU only with no ISP provider: with one, its Metal
-        // device is what preview draws through, and excluding it crash-loops the daemon
-        // ('Output can't be nil'). The retry cost of its refused pipelines (hundreds of
-        // creations a second, each a full translation in the host) is handled host-side,
-        // where gpu-host caches refused pipeline creates instead of re-translating them.
-        if (!hasCameraProvider(home))
-            Collections.addAll(o, "--gpu-not", "cameracaptured");
+    private static List<String> options(Context c, File home, boolean small, boolean enableCamera) {
+        List<String> o = serviceOptions(home, false, enableCamera);
         if (Device.current(c) != Device.MAC) {
             Collections.addAll(o, "--system-env", "CA_DISABLE_PRECOMPILED_PIPELINES=1",
                     "--system-env", "CA_DISABLE_COMPRESSED_CG_IMAGES=1");

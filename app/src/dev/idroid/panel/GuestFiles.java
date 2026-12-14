@@ -29,7 +29,7 @@ final class GuestFiles {
 
     private GuestFiles() { }
 
-    static void install(Context c, File root) {
+    static void install(Context c, File root, boolean enableCamera) {
         Device device = Device.current(c);
         if (device == Device.MAC) {
             copy(c, "assets/audio-mac/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
@@ -52,7 +52,7 @@ final class GuestFiles {
         shallowFramebuffer(root);
         timeZone(root, device);
         registry(c, root);
-        camera(c, root);
+        if (enableCamera) camera(c, root);
     }
 
     private static void camera(Context c, File root) {

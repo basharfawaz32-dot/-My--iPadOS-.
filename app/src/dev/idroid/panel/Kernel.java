@@ -80,7 +80,10 @@ final class Kernel {
             cmd.add("--wifi-socket");
             cmd.add(WifiLink.socketPath(c).getPath());
         }
-        GuestFiles.install(c, new File(home, "root"));  // the speaker's driver, the app installer, an 8-bit framebuffer
+        // Read once so a change during startup takes effect on the next boot.
+        boolean camera = device != Device.PHONE || c.getSharedPreferences("panel", Context.MODE_PRIVATE)
+                .getBoolean(CameraLink.ENABLED, true);
+        GuestFiles.install(c, new File(home, "root"), camera);
         // Hardware rendering, where the GPU's host starts.
         PhoneDisplay display = null;
         if (device == Device.PHONE) {
@@ -114,7 +117,7 @@ final class Kernel {
             cmd.add("--touch-rotate");
             cmd.add("0");
         }
-        java.util.List<String> gpu = Gpu.start(c, home, display);
+        java.util.List<String> gpu = Gpu.start(c, home, display, camera);
         cmd.addAll(gpu);
         boolean cpuDisplay = gpu.isEmpty() || gpu.contains("--gpu-only");
         if (cpuDisplay) {
