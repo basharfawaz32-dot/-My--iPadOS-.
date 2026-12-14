@@ -15,6 +15,7 @@
 #include <signal.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
+#include <sys/sysinfo.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -447,6 +448,37 @@ void on_exit(int status) {
 // and non-core system daemons below 6%. Core daemons (including iDroid's own installer and
 // DNS daemons), active camera capture, and foreground apps are never shed.
 int32_t memorystatus_level() { return g ? g->mem_level.load() : 80; }
+
+bool host_mem_available_bytes(uint64_t* out) {
+  if (!out) return false;
+  long avail_kb = 0, free_kb = 0;
+  bool have_avail = false, have_free = false;
+  if (FILE* f = fopen("/proc/meminfo", "re")) {
+    char line[128];
+    while (fgets(line, sizeof line, f)) {
+      if (sscanf(line, "MemAvailable: %ld", &avail_kb) == 1) {
+        have_avail = true;
+        break;
+      }
+      if (sscanf(line, "MemFree: %ld", &free_kb) == 1) have_free = true;
+    }
+    fclose(f);
+  }
+  if (have_avail) {
+    *out = avail_kb > 0 ? static_cast<uint64_t>(avail_kb) * 1024ull : 0;
+    return true;
+  }
+  if (have_free) {
+    *out = free_kb > 0 ? static_cast<uint64_t>(free_kb) * 1024ull : 0;
+    return true;
+  }
+  struct sysinfo si{};
+  if (sysinfo(&si) == 0) {
+    *out = static_cast<uint64_t>(si.freeram) * si.mem_unit;
+    return true;
+  }
+  return false;
+}
 
 bool is_protected_daemon(const char* path) {
   if (!path || !*path) return false;
