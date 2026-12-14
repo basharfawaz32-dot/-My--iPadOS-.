@@ -3,6 +3,8 @@
 #include "kevent.h"
 
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <pthread.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
@@ -237,8 +239,8 @@ void wl_hash_insert(uint64_t id, int kq) {
 
 int g_epoll = -1;
 pthread_t g_epoll_thread;
-constexpr int kSockBits = 1024;
-uint64_t g_sock_connecting[kSockBits / 64];
+constexpr int kSockBits = 65536;
+std::atomic<uint64_t> g_sock_connecting[kSockBits / 64];
 // A sparse set of unconnected streams. A dup shares the socket's serial even
 // after the original descriptor is closed, including above kSockBits.
 struct WaitingSocket { int fd; uint64_t serial; };
@@ -358,8 +360,8 @@ void ports_ready(const uint64_t* cookies, int n) {
 void set_sock_connecting(int fd, bool v) {
   if (fd < 0 || fd >= kSockBits) return;
   uint64_t bit = 1ull << (fd & 63);
-  if (v) g_sock_connecting[fd >> 6] |= bit;
-  else g_sock_connecting[fd >> 6] &= ~bit;
+  if (v) g_sock_connecting[fd >> 6].fetch_or(bit, std::memory_order_release);
+  else g_sock_connecting[fd >> 6].fetch_and(~bit, std::memory_order_release);
 }
 
 uint64_t waiting_socket(int fd) {
@@ -379,7 +381,25 @@ void forget_socket(int fd) {
 
 bool is_sock_connecting(int fd) {
   if (fd < 0) return false;
-  if (fd < kSockBits) return (g_sock_connecting[fd >> 6] & (1ull << (fd & 63))) != 0;
+  if (fd < kSockBits &&
+      (g_sock_connecting[fd >> 6].load(std::memory_order_acquire) & (1ull << (fd & 63))) != 0)
+    return true;
+  // A TCP socket duplicated via dup/dup2/dup3/F_DUPFD (or inherited across fork, or above
+  // kSockBits) while in non-blocking connect() is in TCP_SYN_SENT, where getpeername() still
+  // returns ENOTCONN. Query TCP_INFO directly so EVFILT_SOCK arms on it too.
+  struct tcp_info ti{};
+  socklen_t tilen = sizeof ti;
+  if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &ti, &tilen) == 0 && tilen >= 1) {
+    if (ti.tcpi_state != TCP_CLOSE && ti.tcpi_state != TCP_LISTEN) {
+      set_sock_connecting(fd, true);
+      return true;
+    }
+    return false;
+  }
+  // Below kSockBits, non-TCP sockets (including emulated PF_SYSTEM AF_UNIX socketpairs,
+  // which are pre-connected on the host before the guest calls connect()) rely solely on
+  // the bitmap so unconnected control sockets stay quiet.
+  if (fd < kSockBits) return false;
   sockaddr_storage ss{};
   socklen_t len = sizeof ss;
   return getpeername(fd, reinterpret_cast<sockaddr*>(&ss), &len) == 0;
@@ -1506,14 +1526,30 @@ void socket_waiting(int fd) {
 }
 
 void socket_duplicated(int from, int to) {
-  if (from == to || g_nwaiting_atomic.load(std::memory_order_acquire) == 0) return;
+  if (from < 0 || to < 0 || from == to) return;
+  const bool connecting =
+      from < kSockBits &&
+      (g_sock_connecting[from >> 6].load(std::memory_order_acquire) & (1ull << (from & 63))) != 0;
+  const bool to_was_connecting =
+      to < kSockBits &&
+      (g_sock_connecting[to >> 6].load(std::memory_order_acquire) & (1ull << (to & 63))) != 0;
+  if (!connecting && !to_was_connecting && g_nwaiting_atomic.load(std::memory_order_acquire) == 0)
+    return;
   KevHold h;
-  forget_socket(to);
-  uint64_t serial = waiting_socket(from);
-  if (serial && g_nwaiting < kMaxKnotes) {
+  if (connecting) {
     mark_tracked_fd(to);
-    g_waiting[g_nwaiting++] = {to, serial};
-    sync_waiting_count();
+    set_sock_connecting(to, true);
+  } else if (to_was_connecting) {
+    set_sock_connecting(to, false);
+  }
+  if (g_nwaiting_atomic.load(std::memory_order_relaxed) != 0) {
+    forget_socket(to);
+    uint64_t serial = waiting_socket(from);
+    if (serial && g_nwaiting < kMaxKnotes) {
+      mark_tracked_fd(to);
+      g_waiting[g_nwaiting++] = {to, serial};
+      sync_waiting_count();
+    }
   }
 }
 
@@ -1549,6 +1585,7 @@ void socket_ready(int fd) {
 }
 
 void socket_gone(int fd) {
+  set_sock_connecting(fd, false);
   if (g_nwaiting_atomic.load(std::memory_order_acquire) == 0) return;
   KevHold h;
   forget_socket(fd);
@@ -1632,7 +1669,8 @@ void reset_after_fork() {
   new (&g_lock) Lock();
   g_kev_wakes = nullptr;
   g_busy_waiters = 0;
-  memset(g_sock_connecting, 0, sizeof g_sock_connecting);
+  for (auto& w : g_sock_connecting)
+    if (w.load(std::memory_order_relaxed)) w.store(0, std::memory_order_relaxed);
   // Spawn file actions can replace inherited descriptors without fd_closed.
   g_nwaiting = 0;
   g_nwaiting_atomic.store(0, std::memory_order_relaxed);

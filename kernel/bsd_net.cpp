@@ -85,7 +85,7 @@ Sys open_route_socket(int type) {
 // Tracks PF_SYSTEM control socketpairs: inert controls use non-blocking sends so their
 // unread peer buffer never stalls, while com.apple.network.statistics (id 2) answers
 // Darwin ntstat queries on the peer end.
-constexpr int kInertBits = 1024;
+constexpr int kInertBits = 65536;
 constexpr uint32_t kNstatCtlId = 2;
 std::atomic<uint64_t> g_inert_ctl[kInertBits / 64];
 
