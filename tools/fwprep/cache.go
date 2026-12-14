@@ -109,6 +109,15 @@ var codePatches = []codePatch{
 	// queue. Without a device that queue is nil and NSDictionary raises (#1343).
 	{addr: posterPC, cpuSubcache: ".36", sum: "b0231dcf2ed0a506533eed70b809c2644cbfa6f3719e1a3270c6dd7bf5f69915",
 		words: posterSnapshot()},
+	// _FBSSnapshot: request standard gamut (mov w2, #0 for
+	// kCASnapshotFormatWideGamut). The software window server fails to
+	// render the wide surface, leaving a transparent but cacheable image.
+	{addr: 0x1A88B49DC, cpuSubcache: ".11", sum: "1e30ca8f9b771c2ac76d416391fe1abe6face628dbea9e76339411707d7e1252",
+		words: []uint32{0x52800002}},
+	// +[PUIImageOnDiskFormat defaultFormat]: use the framework's png
+	// format. The software compositor cannot display ASTC snapshots.
+	{addr: 0x1B409055C, cpuSubcache: ".13", sum: "bcd421e838a0c4da10dfe6fbc5722e0402ce81a3eac35dee0ded37210d008096",
+		words: []uint32{branch(0x1B409055C, 0x1B40E8F5C)}},
 	// PRSCodableImage: use UTTypePNG instead of UTTypeHEIC for a new bitmap.
 	// HEVC encoding fails with -12782, leaving Settings with no image to decode.
 	// adrp/add x8, UTTypePNG (0x1E0BDCCE0), before the existing load.
@@ -701,7 +710,7 @@ func saveRestoreFiles(dir string) error {
 const phoneCacheUUID = "2031cc2ca338374fac86d04d7e4b2b5c"
 const cpuFile = "idroid-cpu"
 
-// Also runs on an existing install from fwprep job. Only read the two
+// Also runs on an existing install from fwprep job. Only read the
 // subcaches the overlay uses, and never rebase or modify them.
 func saveCPUOverlay(dir string) error {
 	const main = "dyld_shared_cache_arm64e"

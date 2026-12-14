@@ -91,7 +91,8 @@ final class Gpu {
      * metal2vulkan's floor, its host is tried once more under the small floor (floor.rs,
      * `small`: ARM's Mali-G78 is over that one), and then draws for the apps alone, the window
      * server compositing on the CPU (`--gpu-not backboardd`; the translator refuses the
-     * two-plane blends it composites with).
+     * two-plane blends it composites with). On a phone only the two built-in wallpaper
+     * providers can use this fallback. Other clients require unsupported blend formats.
      */
     static List<String> start(Context c, File home, PhoneDisplay display) {
         if (!supportsHost()) return Collections.emptyList();
@@ -113,7 +114,7 @@ final class Gpu {
             log.delete();
             boolean watch = device == Device.WATCH;
             boolean stuck = false;
-            for (int pass = 0; pass < (watch ? 2 : 1) && !stuck; pass++)
+            for (int pass = 0; pass < (watch || device == Device.PHONE ? 2 : 1) && !stuck; pass++)
             for (boolean turnip : order) {
                 boolean small = pass == 1;
                 // The frames go to this app's window through the relay the package carries for a
@@ -139,14 +140,27 @@ final class Gpu {
                     if (panel != null)
                         Collections.addAll(cmd, "--mode", panel[0] + "x" + panel[1]);
                 }
-                Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so", SOCKET);
+                boolean posters = small && device == Device.PHONE;
+                if (!posters) Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so");
+                cmd.add(SOCKET);
                 long from = log.length();
                 Process p = launch(cmd, dir, log, small);
                 // It listens once it has its device: a moment where there is one.
                 if (listens(p, log, from, SOCKET)) {
                     Log.i(TAG, "the GPU's host is up (" + (turnip ? "Turnip" : "the device's driver")
-                            + (small ? ", for the apps alone" : "") + ")");
+                            + (posters ? ", for wallpapers" : small ? ", for the apps alone" : "") + ")");
                     remember(c, home, turnip);
+                    if (posters) {
+                        try {
+                            PosterCache.refresh(new File(home, "root"));
+                        } catch (IOException e) {
+                            Log.w(TAG, "cannot refresh wallpaper thumbnails", e);
+                        }
+                        List<String> restricted = new ArrayList<>();
+                        Collections.addAll(restricted, "--gpu", SOCKET,
+                                "--gpu-only", "MercuryPosterExtension", "--gpu-only", "CollectionsPoster");
+                        return restricted;
+                    }
                     List<String> o = options(c, home);
                     if (small) Collections.addAll(o, "--gpu-not", "backboardd");
                     return o;
