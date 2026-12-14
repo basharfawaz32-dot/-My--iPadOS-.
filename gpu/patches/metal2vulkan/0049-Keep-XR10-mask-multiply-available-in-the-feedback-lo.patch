@@ -1,23 +1,25 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: OpenAI dot <dot@users.invalid>
+From: hector <14220132+hectorqin@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 21:35:57 +0800
 Subject: [PATCH] Keep XR10 mask multiply available in the feedback loop
 
-An ordered-capable GPU may choose the feedback loop variant with no input attachments. Accept the existing fixed-function multiply only for this variant, keep the ordered shader path and independent alpha plane, and bump cache semantics from 2435 to 2436. The existing range note covers UNORM clamping. Port the earlier local mask fix to the current 42-patch stack.
+Reuse the fixed-function XR10 mask multiply only when the fragment did not already read the attachment in place. Keep shader-computed coherent tile-image output out of the fixed-function path, and exercise ordered, feedback-loop, and tile-image variants.
 
 Upstream-Status: Pending
-Signed-off-by: OpenAI dot <dot@users.invalid>
+Assisted-by: OpenAI dot
 Signed-off-by: hector <14220132+hectorqin@users.noreply.github.com>
 ---
  crates/metal2vulkan/src/cache/mod.rs          |  2 +-
- .../lower/stage_io/extended_unorm_color.rs    |  6 ++-
- .../src/pipeline/extended_blend.rs            | 18 ++++---
- .../src/pipeline/extended_blend/tests.rs      | 14 +++++-
- .../tests/engine_extended_range/targets.rs    | 50 ++++++++++++-------
- 5 files changed, 62 insertions(+), 28 deletions(-)
+ .../lower/stage_io/extended_unorm_color.rs    |  6 +-
+ .../metal2vulkan/src/pipeline/color_writes.rs |  2 +-
+ .../src/pipeline/extended_blend.rs            | 20 ++---
+ .../src/pipeline/extended_blend/tests.rs      | 18 ++++-
+ .../src/pipeline/link/graphics.rs             |  3 +
+ .../tests/engine_extended_range/targets.rs    | 78 +++++++++++++++----
+ 7 files changed, 97 insertions(+), 32 deletions(-)
 
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 9a7914d7a72cb535c1def0239ad380a1b80d175c..5dc6062fb52282b3385d6a45d54ae0652eae86d7 100644
+index 9a7914d7a72cb535c1def0239ad380a1b80d175c..a504fe69d49e3200fcdc370b31aa57a17ce601b3 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -60,7 +60,7 @@ mod tests;
@@ -25,7 +27,7 @@ index 9a7914d7a72cb535c1def0239ad380a1b80d175c..5dc6062fb52282b3385d6a45d54ae065
  /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
  /// history.
 -pub const SEMANTICS_VERSION: u32 = 2435;
-+pub const SEMANTICS_VERSION: u32 = 2436;
++pub const SEMANTICS_VERSION: u32 = 2437;
  
  /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
  /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
@@ -46,8 +48,21 @@ index b6ed3e4ef276bb09a6a985dcc2e00f5c72fb8bef..a92cb2f32512d0399fbb576273a80eff
              cx.precision.extend(notes(e.pixel_format, &b));
          } else if shader_blend_supported(e.pixel_format, &b) {
              plan_shader_blend(cx, color, e, &b)?;
+diff --git a/crates/metal2vulkan/src/pipeline/color_writes.rs b/crates/metal2vulkan/src/pipeline/color_writes.rs
+index b05ec2bd41adbe9062f844bcf31192177bd63a73..4fc896862c721de8aa0729310dde73a82b08a1e6 100644
+--- a/crates/metal2vulkan/src/pipeline/color_writes.rs
++++ b/crates/metal2vulkan/src/pipeline/color_writes.rs
+@@ -708,7 +708,7 @@ pub(crate) fn rotated_factors(
+                 let first_alpha =
+                     crate::pipeline::extended_blend::bgr10_uses_first_alpha(i as u32, colors, p);
+                 let blend =
+-                    crate::pipeline::extended_blend::extended_blend_for(c, first_alpha, p)
++                    crate::pipeline::extended_blend::extended_blend_for(c, first_alpha, true, p)
+                         .ok()??;
+                 return blend.lanes.map(|lanes| (i as u32, lanes));
+             }
 diff --git a/crates/metal2vulkan/src/pipeline/extended_blend.rs b/crates/metal2vulkan/src/pipeline/extended_blend.rs
-index 3b13c0a4ddb0fc9e03ad18aeef47e8cd69a5fb8f..2e4461577e06e66d6d8282de53cefabf0e4679f2 100644
+index 3b13c0a4ddb0fc9e03ad18aeef47e8cd69a5fb8f..b5de298223b891c618c0ff70e1c7eae2fa6fd3c4 100644
 --- a/crates/metal2vulkan/src/pipeline/extended_blend.rs
 +++ b/crates/metal2vulkan/src/pipeline/extended_blend.rs
 @@ -317,21 +317,22 @@ pub(crate) fn plane_multiply(pf: PixelFormat, b: &ExtendedUnormBlend) -> bool {
@@ -80,18 +95,34 @@ index 3b13c0a4ddb0fc9e03ad18aeef47e8cd69a5fb8f..2e4461577e06e66d6d8282de53cefabf
  }
  
  /// Whether `f` is a blend factor shader-emulated extended-range blending evaluates in the
-@@ -524,7 +525,8 @@ pub(crate) fn extended_blend_for(
+@@ -496,7 +497,7 @@ pub(crate) fn extended_blend(
+     a: &ColorAttachmentDescriptor,
+     p: &DeviceProfile,
+ ) -> Result<Option<ExtendedBlend>, Error> {
+-    extended_blend_for(a, false, p)
++    extended_blend_for(a, false, true, p)
+ }
+ 
+ /// [`extended_blend`] where `first_alpha` lets `BGR10_XR` read source-alpha destination factors
+@@ -505,6 +506,7 @@ pub(crate) fn extended_blend(
+ pub(crate) fn extended_blend_for(
+     a: &ColorAttachmentDescriptor,
+     first_alpha: bool,
++    feedback_without_in_place_blend: bool,
+     p: &DeviceProfile,
+ ) -> Result<Option<ExtendedBlend>, Error> {
+     use vk::BlendFactor as V;
+@@ -524,7 +526,7 @@ pub(crate) fn extended_blend_for(
          return Err(refused());
      }
      let b = ExtendedUnormBlend::of(a);
 -    if fixed_plane_multiply(pf, &b, p) {
-+    // The linker's ordered shader branch already handled the input-attachment form.
-+    if fixed_plane_multiply(pf, &b, p, true) {
++    if fixed_plane_multiply(pf, &b, p, feedback_without_in_place_blend) {
          return Ok(Some(ExtendedBlend {
              state: BlendState {
                  src_color: V::SRC_ALPHA,
 diff --git a/crates/metal2vulkan/src/pipeline/extended_blend/tests.rs b/crates/metal2vulkan/src/pipeline/extended_blend/tests.rs
-index 564ebcf796019b3cd8fab4e64785077f910ddc50..b76090a736ac6922705255b6f9c0ce8dbf79e4b8 100644
+index 564ebcf796019b3cd8fab4e64785077f910ddc50..fd386bb3e10adf2719dc8cc87d72cdcebbb66cbd 100644
 --- a/crates/metal2vulkan/src/pipeline/extended_blend/tests.rs
 +++ b/crates/metal2vulkan/src/pipeline/extended_blend/tests.rs
 @@ -282,7 +282,6 @@ fn two_plane_blends_split_between_the_planes() {
@@ -122,8 +153,40 @@ index 564ebcf796019b3cd8fab4e64785077f910ddc50..b76090a736ac6922705255b6f9c0ce8d
      // The alpha plane.
      for (name, c, want) in [
          (
+@@ -397,7 +409,7 @@ fn bgr10_multi_attachment_uses_first_alpha_without_dual_source() {
+     ] {
+         let mut c = bgr;
+         c.destination_rgb_blend_factor = dst_f;
+-        let b = extended_blend_for(&c, true, &p)
++        let b = extended_blend_for(&c, true, true, &p)
+             .unwrap_or_else(|e| panic!("{name}: {e}"))
+             .unwrap_or_else(|| panic!("{name}: a blend"));
+         assert_eq!(
+@@ -423,7 +435,7 @@ fn bgr10_multi_attachment_uses_first_alpha_without_dual_source() {
+     .expect("profile");
+     assert!(!floor.fields().fragment.dual_src_blend);
+     assert!(bgr10_uses_first_alpha(0, &single, &floor));
+-    let b = extended_blend_for(&bgr, true, &floor)
++    let b = extended_blend_for(&bgr, true, true, &floor)
+         .expect("no dual_src_blend")
+         .expect("a blend");
+     assert_eq!(b.lanes, None);
+diff --git a/crates/metal2vulkan/src/pipeline/link/graphics.rs b/crates/metal2vulkan/src/pipeline/link/graphics.rs
+index 5df1940ceb3acff4770e5b7db92f45591c67d905..a448941ba08e7212d8dc8d4668966597bd82fee2 100644
+--- a/crates/metal2vulkan/src/pipeline/link/graphics.rs
++++ b/crates/metal2vulkan/src/pipeline/link/graphics.rs
+@@ -463,6 +463,9 @@ pub fn graphics_state(
+                             true => crate::pipeline::extended_blend::extended_blend_for(
+                                 a,
+                                 first_alpha,
++                                // Tile-image reads can already have multiplied the color
++                                // without an input-attachment descriptor. Never do it twice.
++                                fs.is_none_or(|f| !f.in_place_colors.contains(&color)),
+                                 p,
+                             )?,
+                             false => None,
 diff --git a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
-index 4c3d760566589816ec460ac0d5d5ab83e2d2fac9..8bf1a51fc29e2aded2e88445ba589f37b05865a4 100644
+index 4c3d760566589816ec460ac0d5d5ab83e2d2fac9..8427de0cb17c764c6655185e4e9a9ec35dcae60b 100644
 --- a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
 +++ b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
 @@ -888,8 +888,8 @@ fn two_plane_targets_render_their_alpha_planes_past_the_last_attachment() {
@@ -153,7 +216,7 @@ index 4c3d760566589816ec460ac0d5d5ab83e2d2fac9..8bf1a51fc29e2aded2e88445ba589f37
          "lavapipe enables RasterizationOrderColorAttachmentAccess"
      );
      let v_ordered = compile(&bc, "rt6_fill_vertex", &ordered).expect("vertex");
-@@ -1042,17 +1040,35 @@ fn uncovered_two_plane_and_bgr10_blends_require_ordered_input_attachments() {
+@@ -1042,17 +1040,63 @@ fn uncovered_two_plane_and_bgr10_blends_require_ordered_input_attachments() {
                  .unwrap_or_else(|e| panic!("ordered {name} L3: {e}"));
          }
  
@@ -187,6 +250,34 @@ index 4c3d760566589816ec460ac0d5d5ab83e2d2fac9..8bf1a51fc29e2aded2e88445ba589f37
 +            assert_eq!((alpha.src_color, alpha.dst_color), (V::DST_COLOR, V::ZERO));
 +            let w = relocate(&f, &l.table).expect("relocate");
 +            check_words_valid(&w, &f.requirements, &ordered).expect("feedback loop multiply L3");
++
++            // The same mask can be computed by a coherent tile-image read. That output
++            // must not be fed to the fixed-function multiply a second time.
++            use crate::device::{Device, VkExtension};
++            let mut desc = crate::pipeline::testing::description("lavapipe").expect("profile");
++            desc.extensions.insert(VkExtension::ExtShaderTileImage);
++            desc.features
++                .insert(VkFeature::ShaderTileImageColorReadAccess);
++            let tile_dev = Device::from_queries(desc).expect("tile-image device");
++            let tile = tile_dev.profile();
++            let mut tile_inputs = fragment_inputs(&r, tile);
++            tile_inputs.input_attachments =
++                crate::pipeline::color_writes::input_attachments(&r.color_attachments, false, tile);
++            tile_inputs.tile_image_attachments = true;
++            let fv = compile(&bc, "rt6_fill_vertex", tile).expect("tile-image vertex");
++            let ff = compile_with(&bc, "rt6_fill_rgba16float", tile, &tile_inputs)
++                .expect("tile-image fragment");
++            assert_eq!(ff.interface.in_place_colors, [0u32]);
++            assert!(
++                ff.requirements
++                    .features
++                    .contains(&VkFeature::ShaderTileImageColorReadAccess)
++            );
++            let e = link(&[&fv, &ff], &render(&r), tile).expect_err(
++                "an unsupported tile-image blend must not receive fixed-function multiply",
++            );
++            assert!(matches!(&e, Error::Unsupported(u)
++                if u.cause == Some(Cause::Format(FormatCause::TwoPlaneBlend))));
 +        } else {
 +            let e = compile_with(&bc, "rt6_fill_rgba16float", &ordered, &bare_inputs)
 +                .expect_err("without input_attachments must refuse other modes");
