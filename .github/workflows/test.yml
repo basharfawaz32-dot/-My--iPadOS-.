@@ -106,6 +106,9 @@ jobs:
             app/src/dev/idroid/panel/InstallJobs.java tests/host/InstallJobsTest.java
           java -cp build/host/java-classes dev.idroid.panel.InstallJobsTest
           javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
+            app/src/dev/idroid/panel/TransferNames.java tests/host/TransferNamesTest.java
+          java -cp build/host/java-classes dev.idroid.panel.TransferNamesTest
+          javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
             app/src/dev/idroid/panel/MotionAxes.java tests/host/MotionAxesTest.java
           java -cp build/host/java-classes dev.idroid.panel.MotionAxesTest
           javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
