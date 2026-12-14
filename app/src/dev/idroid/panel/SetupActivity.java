@@ -392,7 +392,7 @@ public final class SetupActivity extends Activity {
     /** Whether iOS will draw on the CPU; null while the GPU has not answered for this device. */
     private Boolean cpuRendering() {
         if (gpu == null || gpuFor != Device.current(this)) return null;
-        return gpu == Gpu.Probe.NO_HOST || gpu == Gpu.Probe.REFUSED;
+        return gpu.cpuRendering();
     }
 
     /** Asks the GPU for its answer, as the GPU step does, where it has not been asked for this device. */

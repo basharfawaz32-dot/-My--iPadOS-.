@@ -178,7 +178,14 @@ final class Gpu {
     }
 
     /** APPS: for the apps alone, the window server compositing on the CPU (the second pass of `start`). */
-    enum Probe { YES, APPS, POSTERS, NO_HOST, REFUSED }
+    enum Probe {
+        YES, APPS, POSTERS, NO_HOST, REFUSED;
+
+        // Wallpaper acceleration does not change scrolling or app rendering.
+        boolean cpuRendering() {
+            return this == POSTERS || this == NO_HOST || this == REFUSED;
+        }
+    }
 
     /**
      * Can this device's GPU draw for iOS? The host is started as a boot starts it (without
