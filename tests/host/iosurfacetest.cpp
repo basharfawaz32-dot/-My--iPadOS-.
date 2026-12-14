@@ -519,6 +519,19 @@ int main() {
   }
 
   {
+    // A '420v' video surface as videocodecd asks for one (#717): plane 0's declared size
+    // is its allocation rounded up, while plane 1 starts at the visible end of the luma rows.
+    iosurface::Props p{};
+    p.width = 2688;
+    p.height = 1242;
+    p.pixel_format = 0x34323076;  // '420v'
+    p.plane_count = 2;
+    p.planes[0] = {2688, 1242, 0, 2688, 0x330000, 1, 1, 1};
+    p.planes[1] = {1344, 621, 0x32f100, 2688, 0, 2, 1, 1};
+    p.alloc_size = 0x5dd970;
+    check(iosurface::layout(p), "420v plane 1 at plane 0's visible end accepted");
+    check(p.planes[0].bytes_per_row == 2688 && p.planes[1].offset == 0x32f100,
+          "420v keeps 64-byte rows and the second plane's offset");
     // Bulk attachments: only the fields of the mask change, and together they are all there is.
     uint8_t at[iosurface::kBulkAttachments], from[sizeof at];
     auto differ = [&](uint64_t have, uint64_t changed) {

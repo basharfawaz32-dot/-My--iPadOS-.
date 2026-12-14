@@ -717,6 +717,10 @@ bool layout_at(Props& p, uint64_t row_align) {
   if (p.plane_count) {
     p.offset = 0;  // top-level IOSurfaceOffset applies only to non-planar surfaces
     uint64_t at = 0;
+    // Each plane's bytes, as [offset, offset + extent): what the GPU copies of a plane
+    // are, which is where two planes would collide. A creator's size reserves more
+    // (or less) than the rows it copies, so it is not what overlap is judged on.
+    uint64_t used_at[4] = {}, used_len[4] = {};
     for (uint32_t i = 0; i < p.plane_count; ++i) {
       Plane& pl = p.planes[i];
       if (!pl.element_width) pl.element_width = 1;
@@ -736,6 +740,10 @@ bool layout_at(Props& p, uint64_t row_align) {
                        row_align, bytes_known, lead, pl.bytes_per_row, pl.size, extent)) return false;
       if (pl.base > (1ull << 31) || pl.size > (1ull << 31) - pl.base) return false;
       if (pl.offset > (1ull << 31) || extent > (1ull << 31) - pl.offset) return false;
+      for (uint32_t j = 0; j < i; ++j)
+        if (pl.offset < used_at[j] + used_len[j] && used_at[j] < pl.offset + extent) return false;
+      used_at[i] = pl.offset;
+      used_len[i] = extent;
       at = std::max(at, pl.base + pl.size);
       backed = std::max(backed, std::max(pl.base + pl.size, pl.offset + extent));
     }
@@ -769,17 +777,6 @@ bool layout_at(Props& p, uint64_t row_align) {
   return true;
 }
 
-// Whether two of the planes laid out share bytes.
-bool planes_overlap(const Props& p) {
-  for (uint32_t i = 0; i < p.plane_count; ++i)
-    for (uint32_t j = i + 1; j < p.plane_count; ++j) {
-      const Plane& a = p.planes[i];
-      const Plane& b = p.planes[j];
-      if (a.size && b.size && a.base < b.base + b.size && b.base < a.base + a.size) return true;
-    }
-  return false;
-}
-
 }  // namespace
 
 // Fills in what the creator left out, the way IOSurface derives it. Where the GPU's host takes
@@ -792,12 +789,12 @@ bool layout(Props& p) {
   const uint64_t host = gpu::surface_row_alignment();
   if (host > kRowAlign) {
     Props wide = p;
-    if (layout_at(wide, host) && !planes_overlap(wide)) {
+    if (layout_at(wide, host)) {
       p = wide;
       return true;
     }
   }
-  return layout_at(p, kRowAlign) && !planes_overlap(p);
+  return layout_at(p, kRowAlign);
 }
 
 void port_gone(uint32_t id) { drop_global(id); }
