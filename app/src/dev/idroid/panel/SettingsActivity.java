@@ -162,6 +162,12 @@ public final class SettingsActivity extends Activity {
     private void main() {
         title.setText(R.string.settings_title);
         LinearLayout g = group(null);
+        if (Device.current(this) == Device.PHONE) {
+            if (BluetoothLink.available(this))
+                row(g, "无线 CarPlay", CarPlayPhone.read(Kernel.home(this)) == null
+                        ? "设置本机蓝牙地址" : "已配置 · 修改或清除本机蓝牙地址",
+                        v -> CarPlayPhone.show(this, this::render));
+        }
         updateDetail = row(g, getString(R.string.settings_update), getString(R.string.settings_version, version()), v -> checkUpdate());
         if (checking) updateDetail.setText(R.string.update_checking);
         g = group(getString(R.string.settings_device));

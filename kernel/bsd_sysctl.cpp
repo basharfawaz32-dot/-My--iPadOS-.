@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "bluetooth.h"
 
 // sysctl: the values an iPhone 14 (iPhone14,7, D27AP, A15) on iOS 27.2.1 (24B156) reports,
 // with host counts for CPUs and memory, and the device and system of the root (identity.h).
@@ -87,10 +88,11 @@ const Entry kEntries[] = {
     {"kern.osproductversioncompat", {0}, [] { return str(identity::get().os_version); }},
     {"kern.osreleasetype", {0}, [] { return str("User"); }},
     {"kern.secure_kernel", {0}, [] { return i32(1); }},
-    // bluetoothd looks here whether to start its chip. There is none, and answered 0 it gives up
-    // ("chip boot failure"), exits, and launchd starts it again, for as long as the system runs, with
-    // securityd, runningboardd and its clients busy each time. In a virtual machine it stays, idle.
-    {"kern.hv_vmm_present", {0}, [] { return i32(identity::ios() && strcmp(g_exe_path, "/usr/sbin/bluetoothd") == 0); }},
+    // Without a controller, keep iOS bluetoothd idle instead of retrying chip
+    // boot. With a configured HCI transport it must initialize that controller.
+    {"kern.hv_vmm_present", {0}, [] {
+      return i32(identity::ios() && !strcmp(g_exe_path, "/usr/sbin/bluetoothd") && !bluetooth::enabled());
+    }},
     {"kern.willshutdown", {0}, [] { return i32(0); }},
     {"kern.development", {0}, [] { return i32(0); }},
     {"kern.num_tasks", {0}, [] { return i32(4096); }},

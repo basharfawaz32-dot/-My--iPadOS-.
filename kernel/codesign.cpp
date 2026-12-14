@@ -300,6 +300,21 @@ int copy_token(const void* start, uint32_t length, uint64_t usize, uint64_t uadd
 
 }  // namespace
 
+// HMAC-SHA256 for the local BLE bridge. The installation key is 64 ASCII
+// bytes (one SHA-256 block). Bind both random nonces and the sender role.
+void ble_mac(const char* key, uint8_t role, const uint8_t* client, const uint8_t* server, uint8_t* out) {
+  uint8_t inner[129], outer[96];
+  for (unsigned i = 0; i < 64; ++i) {
+    inner[i] = key[i] ^ 0x36;
+    outer[i] = key[i] ^ 0x5c;
+  }
+  inner[64] = role;
+  memcpy(inner + 65, client, 32);
+  memcpy(inner + 97, server, 32);
+  sha256(inner, sizeof inner, outer + 64);
+  sha256(outer, sizeof outer, out);
+}
+
 // The value of an entitlement in a program's signature, read from the XML form
 // (<key>NAME</key> followed by the value): "" when the entitlement is absent or false, the
 // text of its first string when it is a string or a list of strings, "true" otherwise.
