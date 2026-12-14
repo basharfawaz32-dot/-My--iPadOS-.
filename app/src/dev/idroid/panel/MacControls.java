@@ -51,6 +51,9 @@ final class MacControls extends FrameLayout {
     private static final int HID_LGUI = MacKeyMap.HID_LGUI;
     private static final int HID_RALT = MacKeyMap.HID_RALT;
     private static final int HID_RGUI = MacKeyMap.HID_RGUI;
+    private static final int ALT_GUI_MASK =
+            (1 << (HID_LALT - HID_LCTRL)) | (1 << (HID_LGUI - HID_LCTRL))
+            | (1 << (HID_RALT - HID_LCTRL)) | (1 << (HID_RGUI - HID_LCTRL));
     static final String PREFS = "mac-controls", PREF_SWAP_ALT_CMD = "swap-alt-cmd";
 
     private final Supplier<PanelLink> linkSupplier;
@@ -61,6 +64,7 @@ final class MacControls extends FrameLayout {
     private TextView ctrlBtn, altBtn, cmdBtn, swapAltCmdBtn;
     private boolean ctrlLatched, altLatched, cmdLatched, swapAltCmd;
     private boolean keyboardOpen;
+    private int pressedModifiers;
     private boolean hideOverlay, hardwareKeyboard;
     private Runnable onExternalToggle;
 
@@ -183,6 +187,16 @@ final class MacControls extends FrameLayout {
         }
     }
 
+    /** Releases all latched and physically held modifier keys (e.g. on focus loss). */
+    void releaseAllModifiers() {
+        releaseLatchedModifiers();
+        int mask = pressedModifiers;
+        pressedModifiers = 0;
+        for (int i = 0; i < 8; i++) {
+            if ((mask & (1 << i)) != 0) sendHid(HID_LCTRL + i, false);
+        }
+    }
+
     void reloadPrefs() {
         swapAltCmd = getContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .getBoolean(PREF_SWAP_ALT_CMD, false);
@@ -227,6 +241,11 @@ final class MacControls extends FrameLayout {
             if (swapAltCmd) usage = MacKeyMap.swapAltCmdUsage(usage);
             boolean mod = MacKeyMap.isModifier(usage);
             if (down && e.getRepeatCount() > 0 && mod) return true;
+            if (mod) {
+                int bit = 1 << (usage - HID_LCTRL);
+                if (down) pressedModifiers |= bit;
+                else pressedModifiers &= ~bit;
+            }
             sendHid(usage, down);
             if (!down && !mod) releaseLatchedModifiers();
             return true;
@@ -259,6 +278,7 @@ final class MacControls extends FrameLayout {
 
     private void toggleSwapAltCmd() {
         releaseLatchedModifiers();
+        pressedModifiers &= ~ALT_GUI_MASK;
         sendHid(HID_LALT, false);
         sendHid(HID_LGUI, false);
         sendHid(HID_RALT, false);

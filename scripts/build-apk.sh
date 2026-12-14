@@ -158,10 +158,10 @@ if [ -f build/guest-dns/idroid-dns-mac ]; then
 else
   echo "build-apk.sh: no build/guest-dns/idroid-dns-mac"
 fi
-if [ -d build/guest-installer/clip ]; then
-  mkdir -p "$O/assets/clip"
-  cp -R build/guest-installer/clip/Payload "$O/assets/clip/"
-  (cd "$O" && zip -q -r base.apk assets/clip)
+if [ -d build/guest-installer/share ]; then
+  mkdir -p "$O/assets/share"
+  cp -R build/guest-installer/share/Payload "$O/assets/share/"
+  (cd "$O" && zip -q -r base.apk assets/share)
 fi
 # The app's own license, for the settings' license page.
 mkdir -p "$O/assets" && cp LICENSE "$O/assets/LICENSE"

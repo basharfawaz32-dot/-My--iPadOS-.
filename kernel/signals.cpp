@@ -671,6 +671,7 @@ ThreadHost* thread_prepare() {
   th->altstack_size = 0;
   th->altstack_flags = kDarwinSsDisable;
   th->can_restart = 0;
+  th->thread_port_key = 0;
   g_tls_th = th;
   live_add(th);
   stack_t ss{};
@@ -1398,6 +1399,7 @@ void guest_signals_on_fork(ThreadHost* th) {
     th->pending_sigs = 0;
     th->has_sigsuspend_restore = 0;
     th->can_restart = 0;
+    th->thread_port_key = 0;
   }
 }
 
@@ -1429,6 +1431,7 @@ void guest_signals_on_exec(ThreadHost* th) {
     th->altstack_sp = 0;
     th->altstack_size = 0;
     th->altstack_flags = kDarwinSsDisable;
+    th->thread_port_key = 0;
   }
 }
 
