@@ -1,0 +1,35 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="quick_actions">クイックアクション</string>
+    <string name="guest_back">iOS で戻る</string>
+    <string name="guest_home">ホーム画面</string>
+    <string name="guest_switcher">アプリスイッチャー</string>
+    <string name="pick_ipa">IPA をインストール…</string>
+    <string name="panel_settings">iDroid の設定</string>
+    <string name="power_off">iOS をシャットダウン</string>
+    <string name="guest_off">iOS は停止しています</string>
+    <string name="power_on_hint">下のボタンをタップして iOS を起動します。</string>
+    <string name="power_on">起動</string>
+    <string name="retry_shutdown">シャットダウンを再試行</string>
+    <string name="power_off_question">iOS をシャットダウンしますか？</string>
+    <string name="power_off_detail">実行中の iOS アプリは終了します。作業中の内容を先に保存してください。インストール済みのアプリと保存済みのデータはこの端末に残ります。</string>
+    <string name="powering_off">iOS をシャットダウン中…</string>
+    <string name="power_off_failed">iOS の停止を確認できませんでした。再試行するか、Android の設定から iDroid を強制停止できます。</string>
+    <string name="render_mode">描画モード</string>
+    <string name="render_system">システム GPU</string>
+    <string name="render_turnip">同梱の Turnip</string>
+    <string name="render_cpu">CPU</string>
+    <string name="render_auto">自動</string>
+    <string name="render_next">次回の起動時：%1$s</string>
+    <string name="render_current">現在：%1$s</string>
+    <string name="render_unknown">停止中または不明</string>
+    <string name="render_cpu_fallback">CPU（GPU の起動に失敗）</string>
+    <string name="render_switch_hint">変更を反映するには、別のデバイスに切り替えてから元に戻してください。</string>
+    <string name="mode_hint">変更を反映するには、クイックアクションから「iOS をシャットダウン」を選び、その後「起動」をタップしてください。</string>
+    <string name="setting_failed">設定を保存できませんでした。</string>
+    <string name="panel_options">パネル操作</string>
+    <string name="panel_sound">iOS の音声を再生</string>
+    <string name="panel_keep_on">画面をオンのままにする</string>
+    <string name="panel_back_home">Android の左端からの戻る操作で iOS のホーム画面も開く</string>
+    <string name="panel_show_button">フローティングナビゲーションボタンを表示</string>
+</resources>

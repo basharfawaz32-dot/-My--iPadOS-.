@@ -29,7 +29,7 @@ public final class MainActivity extends Activity {
     private static final long IMMERSIVE_REHIDE_DELAY_MS = 2000;
 
     private PanelLink link;
-    private AudioLink sound;
+    private volatile AudioLink sound;   // published to the haptics thread
     private int panelAudioPort;  // set only after this activity's panel starts
     private CameraLink camera;
     private HapticLink haptics;         // iOS's haptics, for this device's motor
@@ -693,7 +693,10 @@ public final class MainActivity extends Activity {
             if (result == Kernel.State.RUNNING && Kernel.started()) watchBoot(app);
         });
         if (!isInPictureInPictureMode()) openCameraLink();
-        haptics = HapticLink.open(this, startSound::outputLatencyMs);
+        haptics = HapticLink.open(this, () -> {
+            AudioLink currentAudio = sound;
+            return currentAudio == null ? 0 : currentAudio.outputLatencyMs();
+        });
         volume = new VolumeLink(new java.io.File(Kernel.home(this), "volume.sock").getPath(),
                 this::onGuestVolume, mac ? this::syncMacVolume : null);
         volume.start();
@@ -850,11 +853,13 @@ public final class MainActivity extends Activity {
         boolean play = started && panelAudioPort > 0
                 && PanelSettings.prefs(this).getBoolean(PanelSettings.SOUND, true);
         if (play && sound == null) {
-            sound = new AudioLink();
-            sound.start(panelAudioPort);
+            AudioLink next = new AudioLink();
+            next.start(panelAudioPort);
+            sound = next;
         } else if (!play && sound != null) {
-            sound.stop();
+            AudioLink previous = sound;
             sound = null;
+            previous.stop();
         }
     }
 }
