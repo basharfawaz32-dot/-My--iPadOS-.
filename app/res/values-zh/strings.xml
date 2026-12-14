@@ -154,6 +154,9 @@
     <string name="settings_title">设置</string>
     <string name="settings_version">版本 %1$s</string>
     <string name="settings_update">检查更新</string>
+    <string name="settings_beta">接收测试版</string>
+    <string name="settings_beta_detail">同时提示由最新代码构建的测试版（每次代码更新都会构建）</string>
+    <string name="settings_beta_note">测试版发布前未经测试。关闭后，已安装的测试版会保留到下一个正式版：安卓不能用旧版本覆盖安装新版本。</string>
     <string name="settings_device">设备</string>
     <string name="settings_device_current">当前运行</string>
     <string name="settings_device_switch">切换到 %1$s？</string>
@@ -216,6 +219,7 @@
     <string name="licenses_missing">这个版本没有 %1$s。</string>
 
     <string name="update_title">iDroid %1$s 已发布（当前 %2$s）</string>
+    <string name="update_title_beta">测试版 %1$s 已发布（当前 %2$s）</string>
     <string name="update_no_notes">这个版本没有更新说明。</string>
     <string name="update_download">下载</string>
     <string name="update_later">稍后</string>

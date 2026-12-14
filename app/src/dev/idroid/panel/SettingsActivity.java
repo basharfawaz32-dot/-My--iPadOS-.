@@ -164,6 +164,12 @@ public final class SettingsActivity extends Activity {
         LinearLayout g = group(null);
         updateDetail = row(g, getString(R.string.settings_update), getString(R.string.settings_version, version()), v -> checkUpdate());
         if (checking) updateDetail.setText(R.string.update_checking);
+        ui.switchRow(g, getString(R.string.settings_beta), getString(R.string.settings_beta_detail), UpdateCheck.beta(this),
+                (button, checked) -> {
+                    UpdateCheck.setBeta(this, checked);
+                    if (checked) button.post(this::checkUpdate);  // what turning it on is for
+                });
+        ui.footer(g, getString(R.string.settings_beta_note));
         g = group(getString(R.string.settings_device));
         Device current = Device.current(this);
         for (Device d : Device.listed()) {

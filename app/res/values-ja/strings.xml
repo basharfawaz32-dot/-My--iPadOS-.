@@ -164,6 +164,9 @@
     <string name="settings_title">設定</string>
     <string name="settings_version">バージョン %1$s</string>
     <string name="settings_update">アップデートを確認</string>
+    <string name="settings_beta">ベータ版を受け取る</string>
+    <string name="settings_beta_detail">コードが更新されるたびにビルドされるベータ版も通知します</string>
+    <string name="settings_beta_note">ベータ版はテストされずに公開されます。オフにしても、インストール済みのベータ版は次の正式リリースまでそのまま残ります（Android では新しいバージョンの上に古いバージョンをインストールできません）。</string>
     <string name="settings_device">デバイス</string>
     <string name="settings_device_current">現在実行中</string>
     <string name="settings_device_switch">%1$s に切り替えますか？</string>
@@ -227,6 +230,7 @@
 
     <!-- New versions (UpdateCheck). -->
     <string name="update_title">iDroid %1$s が利用可能です（現在 %2$s）</string>
+    <string name="update_title_beta">ベータ版 %1$s が利用可能です（現在 %2$s）</string>
     <string name="update_no_notes">このリリースにはリリースノートがありません。</string>
     <string name="update_download">ダウンロード</string>
     <string name="update_later">後で</string>
