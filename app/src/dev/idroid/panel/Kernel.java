@@ -54,6 +54,7 @@ final class Kernel {
         if (process != null && process.isAlive()) return State.RUNNING;
         ExitReport.finish();
         NetworkLink.start(c, home(c));
+        AndroidFolder.start(c, Device.current(c));
         panelPort = savedPort(c);  // of a system an earlier app process booted
         if (panelAnswers()) {
             if (Device.current(c) == Device.MAC) activeMacPanelSpec = savedMacPanelSpec(c);
@@ -317,6 +318,7 @@ final class Kernel {
      * firmware; finishDeleting then frees the storage. Returns whether all of it moved.
      */
     static synchronized boolean deleteSystem(Context c, Device d) {
+        AndroidFolder.stop(d);
         if (d == Device.current(c)) switchTo(c, d);
         File home = d.home(c), trash = trash(c);
         trash.mkdirs();
