@@ -89,8 +89,10 @@ final class Kernel {
             // 只在启动时读取一次，保证内核与 GPU 使用同一个分辨率。
             PowerManager power = quality == PhoneDisplay.AUTO ? c.getSystemService(PowerManager.class) : null;
             try {
-                display = new PhoneDisplay(prefs.getInt(PhoneDisplay.WIDTH, 390), quality,
-                        power != null && power.isPowerSaveMode()).effective(extra);
+                PhoneDisplay chosen = prefs.getBoolean(PhoneDisplay.ISLAND, false) ? PhoneDisplay.island()
+                        : new PhoneDisplay(prefs.getInt(PhoneDisplay.WIDTH, 390), quality,
+                                power != null && power.isPowerSaveMode());
+                display = chosen.effective(extra);
             } catch (IllegalArgumentException e) {
                 return launchFailed(c, boot, "Invalid phone display option", e);
             }
@@ -104,8 +106,7 @@ final class Kernel {
                 else Log.w(TAG, "could not refresh MobileGestalt scale");
             }
             if (display != null && !extra.contains("--phone-display")) {
-                cmd.add("--phone-display");
-                cmd.add(display.spec());
+                java.util.Collections.addAll(cmd, display.kernelArgs());
             }
         } else if (device == Device.MAC) {
             int[] geom = Device.macPanelGeometry(c);
