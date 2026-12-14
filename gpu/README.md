@@ -118,9 +118,9 @@ compiler to run (`xcrun: unable to find utility "metal"`); `RVG_COMMITTED_METALL
 environment takes the metallibs committed in the working copy instead, the path a Linux host always
 takes, whose record is checked against these sources the same way. It is the opt-in and nothing else:
 a Mac whose Xcode has a compiler that runs takes the committed metallibs too when the variable is
-set, and the build says so, because those are the ones it then links. The APK workflow sets it:
-with it the build script watches nothing of Xcode's, so the target directory the workflow keeps
-between runs is not built again on each runner.
+set, and the build says so, because those are the ones it then links. The APK workflow builds the
+library on a Linux runner, which takes them anyway; only the guest's parts and the Metal bundles
+are built on a Mac there.
 
 ## The development boot
 
