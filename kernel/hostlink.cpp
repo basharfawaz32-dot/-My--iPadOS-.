@@ -50,6 +50,7 @@ constexpr uint32_t kPowerMagic = 0x57504449;  // 'IDPW'
 constexpr uint32_t kTouchMagic = 0x43544449;  // 'IDTC'
 constexpr uint32_t kTrackpadMagic = 0x50544449;  // 'IDTP'
 constexpr uint32_t kPointerMagic = 0x54504449;  // 'IDPT'
+constexpr uint32_t kMousePresentMagic = 0x534d4449;  // 'IDMS'
 constexpr uint32_t kKeyMagic = 0x594b4449;    // 'IDKY'
 constexpr uint32_t kWheelMagic = 0x52434449;  // 'IDCR'
 constexpr uint32_t kTimeMagic = 0x4d544449;   // 'IDTM'
@@ -72,7 +73,7 @@ struct PanelClient {
   bool gone = false;  // its connection ended (under g_lock)
   bool host_shown = true;  // it takes the pictures the GPU's host shows itself too (under g_lock)
 };
-std::atomic<InputSink> g_sink{nullptr};
+InputSink g_sink;  // installed before starting the listener, then immutable
 std::atomic<bool> g_started{false};
 
 bool write_all(int fd, const void* p, size_t n) {
@@ -132,6 +133,9 @@ void* touch_main(void* arg) {
       memcpy(&in.x, &w[2], 4);
       memcpy(&in.y, &w[3], 4);
       in.time_ns = at;
+    } else if (magic == kMousePresentMagic) {
+      in.kind = Input::kMousePresent;
+      in.a = w[0];
     } else if (magic == kTimeMagic) {
       memcpy(&at, &w[0], 8);
       continue;
@@ -157,6 +161,7 @@ void* touch_main(void* arg) {
       in.kind = Input::kWheel;
       memcpy(&in.y, &w[0], 4);
       memcpy(&in.x, &w[1], 4);
+      in.b = w[2];
     } else if (magic == kNoPicturesMagic) {
       pthread_mutex_lock(&g_lock);
       client->host_shown = w[0] == 0;
@@ -165,12 +170,12 @@ void* touch_main(void* arg) {
     } else {
       break;
     }
-    if (InputSink sink = g_sink.load()) sink(in);
+    g_sink(in);
   }
   Input ended{};
   ended.kind = Input::kDisconnected;
   ended.source = fd;
-  if (InputSink sink = g_sink.load()) sink(ended);
+  g_sink(ended);
   pthread_mutex_lock(&g_lock);
   client->gone = true;
   pthread_cond_broadcast(&g_cond);
@@ -289,6 +294,7 @@ void* serve_client(void* arg) {
       hdr[0] = kPowerMagic;
       hdr[1] = g_power;
       hdr[2] = static_cast<uint32_t>(g_refresh_hz);
+      hdr[3] = kCapMousePresent;
     } else if (sensor) {
       sent_sensor_us[sensor] = g_sensor_us[sensor];
       hdr[0] = kSensorRateMagic;
@@ -981,8 +987,9 @@ int volume_open(bool cloexec) {
   return pair[1];
 }
 
-void start() {
+void start(InputSink sink) {
   if (g_port <= 0 || g_started.exchange(true)) return;
+  g_sink = sink;
   pthread_t t;
   pthread_attr_t attr;
   pthread_attr_init(&attr);
@@ -1264,8 +1271,6 @@ void torch_after_fork(bool child) {
   g_torch_fds_lock.unlock();
 }
 
-void set_input_sink(InputSink sink) { g_sink.store(sink); }
-
 void power(bool on) {
   pthread_mutex_lock(&g_lock);
   g_power = on;
@@ -1285,9 +1290,9 @@ void set_scanout(bool (*lock)(Picture*), void (*unlock)()) {
   g_scanout_unlock.store(unlock);
 }
 
-void changed(bool shown_by_host) {
+void changed(InputSink sink, bool shown_by_host) {
   if (g_port <= 0) return;
-  start();
+  start(sink);
   pthread_mutex_lock(&g_lock);
   ++g_changes;
   if (shown_by_host) ++g_host_changes;

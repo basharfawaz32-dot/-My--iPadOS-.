@@ -392,6 +392,20 @@ func TestMacChosenSysCfgAndHousingColor(t *testing.T) {
 	if v, idx := chosen.props.get("syscfg-v2-data"); idx < 0 || !bytes.Equal([]byte(v.(vData)), wantSysCfg) {
 		t.Errorf("syscfg-v2-data = %v, want %x", v, wantSysCfg)
 	}
+	for name, builtIn := range map[string]vBool{"mouse": false, "pointer": true} {
+		n := find(reg, name)
+		if n == nil {
+			t.Errorf("macOS pointer service %q missing", name)
+			continue
+		}
+		if got, _ := n.props.get("Built-In"); got != builtIn {
+			t.Errorf("%s Built-In = %v, want %v", name, got, builtIn)
+		}
+		accel, _ := n.props.get("HIDPointerAccelerationType")
+		if (accel == vStr("HIDMouseAcceleration")) == bool(builtIn) {
+			t.Errorf("%s classified incorrectly by Mouse Settings: acceleration type %v", name, accel)
+		}
+	}
 	if got := stampFor(dt); got != macRegistryVersion {
 		t.Errorf("stampFor(Mac) = %q, want %q", got, macRegistryVersion)
 	}
@@ -479,6 +493,8 @@ func TestRefreshMacRegistryUpgrades(t *testing.T) {
 		{"mac-2", []byte("old-mac-2-registry")},
 		// A valid registry with the previous stamp still needs upgrading.
 		{"mac-3", serializeRegistry(nodeValue(&regNode{name: "old-mac-3"}))},
+		{"mac-4", serializeRegistry(nodeValue(&regNode{name: "old-mac-4"}))},
+		{"mac-6", serializeRegistry(nodeValue(&regNode{name: "old-mac-6"}))},
 	} {
 		t.Run(old.version, func(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(dir, registryStamp), []byte(old.version+"\n"), 0o644); err != nil {
@@ -497,7 +513,7 @@ func TestRefreshMacRegistryUpgrades(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, want := range []string{"housing-color", "syscfg-v2-data", "AppleSmartBattery", "IOPMPowerSource", "displayUUID"} {
+			for _, want := range []string{"housing-color", "syscfg-v2-data", "AppleSmartBattery", "IOPMPowerSource", "displayUUID", "mouse-device"} {
 				if !bytes.Contains(rebuilt, []byte(want)) {
 					t.Errorf("rebuilt macOS registry missing %q", want)
 				}

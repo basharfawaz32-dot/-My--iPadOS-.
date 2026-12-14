@@ -297,6 +297,29 @@ func buildMacRegistry(dt *dtNode) *regNode {
 		hidService(id, "touchscreen", "Touchscreen", 0x0D, 0x04,
 			vDict{{"DisplayIntegrated", vBool(true)}, {"displayUUID", vStr(displayUUID)}}),
 	)
+	// ikernel publishes these nodes while Android reports an external mouse. The event
+	// service reports input, and the HID device is what the Settings agent watches for removal.
+	// macOS accepts pointer movement and clicks from a hotplugged USB service. For a
+	// hotplugged Virtual service it only accepts scrolling and button releases.
+	mouseUsages := vArray{
+		vDict{{"DeviceUsagePage", vNum(1)}, {"DeviceUsage", vNum(2)}},
+		vDict{{"DeviceUsagePage", vNum(1)}, {"DeviceUsage", vNum(1)}},
+	}
+	mouse := hidService(id, "mouse", "iDroid Mouse", 0x01, 0x02, vDict{
+		{"Built-In", vBool(false)}, {"Transport", vStr("USB")},
+		{"Manufacturer", vStr("iDroid")}, {"VendorID", vNum(0)},
+		{"HIDPointerAccelerationType", vStr("HIDMouseAcceleration")},
+		{"HIDScrollAccelerationType", vStr("HIDMouseScrollAcceleration")},
+		{"HIDPointerButtonCount", vNum(3)}, {"HIDPointerResolution", vNum(400 << 16)},
+		{"HIDScrollResolution", vNum(9 << 16)},
+		{"DeviceUsagePairs", mouseUsages},
+	})
+	mouseDevice := service("mouse-device", "IOHIDDevice", base, vDict{
+		{"Built-In", vBool(false)}, {"Transport", vStr("USB")}, {"Product", vStr("iDroid Mouse")},
+		{"PrimaryUsagePage", vNum(1)}, {"PrimaryUsage", vNum(1)}, {"DeviceUsagePairs", mouseUsages},
+	}, id)
+	mouseDevice.children = []*regNode{mouse}
+	services = append(services, mouseDevice)
 
 	var find func(n *regNode, name string) *regNode
 	find = func(n *regNode, name string) *regNode {
@@ -666,6 +689,7 @@ var macCoreAgents = map[string]bool{
 	"com.apple.talagent":                                   true,
 	"com.apple.coreservices.uiagent":                       true,
 	"com.apple.coreservices.sharedfilelistd":               true,
+	"com.apple.systemsettingsagent":                        true, // Detects input devices for System Settings.
 	"com.apple.lsd":                                        true,
 	"com.apple.tccd":                                       true,
 	"com.apple.trustd.agent":                               true,
@@ -785,7 +809,7 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-4\n"
+const macLaunchdPruneVersion = "mac-5\n"
 
 // applyMacLaunchdPruning prunes System launchd jobs, removes legacy desktop backdrop
 // helper artifacts on upgrade, and writes the prune version stamp only once all writes succeed.

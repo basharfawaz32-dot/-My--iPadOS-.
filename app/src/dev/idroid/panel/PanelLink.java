@@ -9,7 +9,7 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.util.concurrent.LinkedBlockingQueue;
+import java.util.ArrayDeque;
 
 /**
  * The client end of ikernel's panel link (kernel/hostlink.h): frames, the panel's power
@@ -24,6 +24,7 @@ final class PanelLink {
     private static final int TOUCH = 0x43544449;  // 'IDTC'
     private static final int TRACKPAD = 0x50544449;  // 'IDTP'
     private static final int POINTER = 0x54504449;  // 'IDPT'
+    private static final int MOUSE_PRESENT = 0x534d4449;  // 'IDMS'
     private static final int KEY = 0x594B4449;    // 'IDKY'
     private static final int WHEEL = 0x52434449;  // 'IDCR'
     private static final int TIME = 0x4D544449;   // 'IDTM'
@@ -33,7 +34,8 @@ final class PanelLink {
     private static final int DEVICE_MOTION = 0x4D444449;  // 'IDDM'
 
     static final int DOWN = 0, MOVE = 1, UP = 2, CANCEL = 3;
-    static final int POINTER_ABSOLUTE = 1;
+    static final int POINTER_ABSOLUTE = 1, POINTER_MOUSE = 2;
+    private static final int CAP_MOUSE_PRESENT = 1;  // 'IDPW' capability bits
     /** HID usage pages. */
     static final int PAGE_KEYBOARD = 0x07, PAGE_CONSUMER = 0x0C;
     /** HID consumer page usages of the phone's buttons. */
@@ -56,14 +58,16 @@ final class PanelLink {
     private final Listener listener;
     private final android.content.Context context;
     private MotionSensors sensors;
-    private final LinkedBlockingQueue<byte[]> outgoing = new LinkedBlockingQueue<>();
-    private static final byte[] STOP = new byte[0];
+    private final ArrayDeque<byte[]> outgoing = new ArrayDeque<>();  // guarded by this
     private volatile boolean running = true;
     private boolean started;
     private int port = PORT;
-    private volatile Socket socket;
+    private Socket socket;  // guarded by this, together with its outgoing packets
     private long touchTime;  // the time the server has for the touches and samples that follow
     private boolean firstTouch;
+    private boolean mousePresenceSupported;
+    private Boolean mousePresent;  // null for panels that do not track external mice
+    private int legacyMouseButtons, legacyTrackpadButtons;
     private volatile boolean ringer = true;  // the ring/silent switch: at ring (ringer())
     private volatile boolean ringerSet;      // true once ringer() has recorded the phone's mode
     private Thread reader, writer;
@@ -94,9 +98,10 @@ final class PanelLink {
             r = reader;
             w = writer;
             ms = sensors;
+            notifyAll();
         }
-        if (s != null && w != null && w.isAlive() && w != Thread.currentThread()) {
-            outgoing.offer(STOP);
+        // Give queued releases a chance to reach the guest before closing the socket.
+        if (s != null && w != null && w != Thread.currentThread()) {
             try { w.join(100); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
         }
         if (s != null) {
@@ -122,8 +127,25 @@ final class PanelLink {
         send(packet(trackpad ? TRACKPAD : TOUCH).putInt(finger).putInt(phase).putFloat(x).putFloat(y));
     }
 
+    synchronized void mousePresent(boolean present) {
+        if (mousePresent != null && mousePresent == present) return;
+        mousePresent = present;
+        sendMousePresence();
+    }
+
+    private void sendMousePresence() {
+        if (mousePresenceSupported && mousePresent != null)
+            send(packet(MOUSE_PRESENT).putInt(mousePresent ? 1 : 0).putInt(0).putLong(0));
+    }
+
     /** Pointer movement (relative pixels, or normalized 0..1 with POINTER_ABSOLUTE) and button mask. */
     synchronized void pointer(long nanos, int buttons, int flags, float x, float y) {
+        if (!mousePresenceSupported) {
+            if ((flags & POINTER_MOUSE) != 0) legacyMouseButtons = buttons;
+            else legacyTrackpadButtons = buttons;
+            buttons = legacyMouseButtons | legacyTrackpadButtons;
+            flags &= ~POINTER_MOUSE;
+        }
         time(nanos);
         send(packet(POINTER).putInt(buttons).putInt(flags).putFloat(x).putFloat(y));
     }
@@ -176,19 +198,21 @@ final class PanelLink {
 
     /** A wheel's turn (a watch's Digital Crown), in a scroll event's units. */
     void wheel(float turn) {
-        wheel(turn, 0f);
+        wheel(turn, 0f, 0);
     }
 
-    void wheel(float dy, float dx) {
-        send(packet(WHEEL).putFloat(dy).putFloat(dx).putInt(0).putInt(0));
+    synchronized void wheel(float dy, float dx, int flags) {
+        send(packet(WHEEL).putFloat(dy).putFloat(dx).putInt(mousePresenceSupported ? flags : 0).putInt(0));
     }
 
     private static ByteBuffer packet(int magic) {
         return ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN).putInt(magic);
     }
 
-    private void send(ByteBuffer packet) {
-        if (socket != null) outgoing.offer(packet.array());
+    private synchronized void send(ByteBuffer packet) {
+        if (!running || socket == null) return;
+        outgoing.addLast(packet.array());
+        notifyAll();
     }
 
     private void readLoop() {
@@ -199,21 +223,30 @@ final class PanelLink {
             try (Socket s = new Socket()) {
                 s.connect(new InetSocketAddress("127.0.0.1", port), 1000);
                 s.setTcpNoDelay(true);
+                s.setSoTimeout(1000);
+                DataInputStream in = new DataInputStream(s.getInputStream());
+                in.readFully(header);  // 'IDPW' always comes first, including on older servers.
+                ByteBuffer initial = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN);
+                if (initial.getInt(0) != POWER) throw new IOException("missing initial panel power state");
+                s.setSoTimeout(0);
                 synchronized (this) {  // a new server has no time for the touches yet
                     if (!running) break;
                     outgoing.clear();
                     touchTime = 0;
+                    legacyMouseButtons = legacyTrackpadButtons = 0;
                     firstTouch = true;
+                    mousePresenceSupported = (initial.getInt(12) & CAP_MOUSE_PRESENT) != 0;
                     socket = s;
+                    sendMousePresence();
                 }
                 // The pictures the GPU's host shows come as its buffers (DisplayLink), not here.
                 if (DisplayLink.LOADED) send(packet(NO_PICTURES).putInt(1).putInt(0).putInt(0).putInt(0));
                 sendRinger();
                 listener.onConnection(this, true);
                 notified = true;
-                DataInputStream in = new DataInputStream(s.getInputStream());
-                while (running) {
-                    in.readFully(header);
+                // stop() closes this socket after the writer has drained or timed out.
+                for (boolean first = true;; first = false) {
+                    if (!first) in.readFully(header);
                     ByteBuffer h = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN);
                     int magic = h.getInt(), a = h.getInt(), b = h.getInt();
                     if (magic == POWER) {
@@ -237,6 +270,8 @@ final class PanelLink {
                 sensors.off();
                 synchronized (this) {
                     socket = null;
+                    outgoing.clear();
+                    mousePresenceSupported = false;
                 }
                 if (notified) listener.onConnection(this, false);
             }
@@ -251,12 +286,13 @@ final class PanelLink {
     private void writeLoop() {
         while (true) {
             try {
-                byte[] packet = outgoing.take();
-                if (packet == STOP) return;
-                Socket s = socket;
-                if (s == null) {
-                    if (!running) return;
-                    continue;
+                byte[] packet;
+                Socket s;
+                synchronized (this) {
+                    while (running && outgoing.isEmpty()) wait();
+                    if (outgoing.isEmpty()) return;
+                    packet = outgoing.removeFirst();
+                    s = socket;
                 }
                 OutputStream out = s.getOutputStream();
                 out.write(packet);

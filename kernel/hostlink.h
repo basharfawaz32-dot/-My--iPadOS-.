@@ -8,9 +8,10 @@
 // Server to client, 16-byte headers:
 //   a frame: u32 'IDFB', u32 width, u32 height, u32 sequence, then width * height * 4
 //     bytes of RGBA (sent when the picture is not the one sent last);
-//   the panel's power: u32 'IDPW', u32 on, u32 refresh rate, u32 0 (off: the screen is dark
+//   the panel's power: u32 'IDPW', u32 on, u32 refresh rate, u32 capabilities (off: the screen is dark
 //     whatever the last frame was; the rate, in Hz, is how often iOS draws at most, which
-//     is what the client's screen should refresh at: 0 from a server that does not say);
+//     is what the client's screen should refresh at: 0 from a server that does not say).
+//     Capability bit 0 accepts 'IDMS'; older servers send zero;
 //   a motion sensor's rate: u32 'IDSR', u32 sensor (1 accelerometer, 2 gyro, 3 magnetometer,
 //     4 device motion, 5 orientation), u32 microseconds between the samples iOS wants of it,
 //     0: none (sensor off), u32 0. Sent when it changes and, for the sensors that are on, to
@@ -26,9 +27,10 @@
 //     times. 0, and a client that never says: each happened when it arrived;
 //   a button change: u32 'IDKY', u32 HID usage page, u32 usage, u32 down, u32 0;
 //   a pointer event: u32 'IDPT', u32 buttons (1 left, 2 right, 4 middle), u32 flags (bit 0:
-//     absolute 0..1 across panel, 0: relative panel pixels), f32 x, f32 y;
-//   a wheel's turn: u32 'IDCR', f32 dy (positive scrolls up/down per device), f32 dx, then
-//     zeros;
+//     absolute 0..1 across panel, otherwise relative panel pixels; bit 1: mouse), f32 x, f32 y;
+//   a wheel's turn: u32 'IDCR', f32 dy (positive scrolls up/down per device), f32 dx,
+//     u32 flags (bit 1: mouse), u32 0;
+//   a mouse presence report: u32 'IDMS', u32 present (0 or 1), then three zero words;
 //   a motion sensor's sample: u32 'IDSN', u32 sensor (as 'IDSR'), f32 x, f32 y, f32 z, in
 //     iOS's terms: the device's axes (x to the right, y to the top of the screen, z out of
 //     it), and g (the phone lying face up reads z -1), radians a second (counterclockwise
@@ -85,10 +87,15 @@ extern int g_refresh_hz;  // --refresh: the panel's refresh rate
 enum Sensor : int { kAccelerometer = 1, kGyro = 2, kMagnetometer = 3, kDeviceMotion = 4, kOrientation = 5 };
 inline constexpr int kSensors = 5;
 
+inline constexpr uint32_t kPointerAbsolute = 1, kPointerMouse = 2;
+inline constexpr uint32_t kCapMousePresent = 1;
+
 struct Input {
-  enum Kind : uint32_t { kTouch, kTrackpad, kKey, kDisconnected, kWheel, kSensor, kDeviceMotion, kPointer } kind;
+  enum Kind : uint32_t {
+    kTouch, kTrackpad, kKey, kDisconnected, kWheel, kSensor, kDeviceMotion, kPointer, kMousePresent
+  } kind;
   int source;  // panel connection that owns the contact until lift or disconnect
-  uint32_t a, b;  // touch: finger, phase; key: usage page << 16 | usage, down; sensor: Sensor; pointer: buttons, flags
+  uint32_t a, b;  // touch: finger, phase; key: usage page << 16 | usage, down; sensor: Sensor; pointer/wheel: buttons, flags
   float x, y, z;  // touch: x, y; wheel: x, y; pointer: dx, dy; sensor: x, y, z
   float motion[10];  // device motion: attitude x, y, z, w, rotation rate, user acceleration
   uint64_t time_ns;  // touch, pointer, sensor, device motion: when, on the host's monotonic clock (0: now)
@@ -96,8 +103,7 @@ struct Input {
 using InputSink = void (*)(const Input&);
 
 // Starts serving (once per process). Input goes to the sink, on the link's thread.
-void start();
-void set_input_sink(InputSink sink);
+void start(InputSink sink);
 
 // Serves the battery link from the first process, which lives as long as the system: the
 // gauge has its first reading before the processes that read it start. Readings go to
@@ -161,7 +167,7 @@ inline constexpr int kMaxFps = 30;
 void set_scanout(bool (*lock)(Picture*), void (*unlock)());
 // The picture changed. `shown_by_host`: the GPU's host shows this one itself, so only a client
 // that takes those too reads it.
-void changed(bool shown_by_host = false);
+void changed(InputSink sink, bool shown_by_host = false);
 
 // Opens the speaker (kAudioDevice in devfs): the descriptor the guest writes to, with
 // O_CLOEXEC if asked. Writes never wait. -1 with errno on failure.

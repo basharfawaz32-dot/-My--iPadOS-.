@@ -911,6 +911,13 @@ func TestRefreshMacLaunchdPrunesOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	const settingsAgent = "/System/Library/LaunchAgents/com.apple.systemsettingsagent.plist"
+	settingsJob := map[string]any{
+		"Label": "com.apple.systemsettingsagent", "RunAtLoad": true,
+		"LaunchEvents": map[string]any{"com.apple.iokit.matching": map[string]any{
+			"pointing-device.connected": map[string]any{"IOProviderClass": "IOHIDEventService"},
+		}},
+	}
 	origCache := map[string]any{
 		"LaunchDaemons": map[string]any{
 			"/System/Library/LaunchDaemons/com.apple.WindowServer.plist": map[string]any{
@@ -929,6 +936,7 @@ func TestRefreshMacLaunchdPrunesOnce(t *testing.T) {
 			"/System/Library/LaunchAgents/com.apple.Finder.plist": map[string]any{
 				"Label": "com.apple.Finder", "RunAtLoad": true,
 			},
+			settingsAgent: settingsJob,
 			"/System/Library/LaunchAgents/com.apple.replayd.plist": map[string]any{
 				"Label": "com.apple.replayd", "MachServices": map[string]any{"com.apple.replayd": true},
 			},
@@ -946,6 +954,7 @@ func TestRefreshMacLaunchdPrunesOnce(t *testing.T) {
 	}
 	for name, job := range map[string]map[string]any{
 		"com.apple.Finder.plist":                  {"Label": "com.apple.Finder", "RunAtLoad": true},
+		filepath.Base(settingsAgent):              settingsJob,
 		"com.apple.replayd.plist":                 {"Label": "com.apple.replayd"},
 		"com.apple.accessibility.axassetsd.plist": {"Label": "com.apple.accessibility.axassetsd"},
 		"dev.idroid.macos.desktop.plist":          {"Label": "dev.idroid.macos.desktop", "KeepAlive": true},
@@ -1059,6 +1068,22 @@ func TestRefreshMacLaunchdPrunesOnce(t *testing.T) {
 	if lds["/System/Library/LaunchAgents/com.apple.Finder.plist"] == nil {
 		t.Error("Finder was unexpectedly removed")
 	}
+	checkSettingsJob := func(source string, job map[string]any) {
+		events, _ := job["LaunchEvents"].(map[string]any)
+		matching, _ := events["com.apple.iokit.matching"].(map[string]any)
+		if job["RunAtLoad"] != true || matching["pointing-device.connected"] == nil {
+			t.Errorf("%s: System Settings agent lost its login or pointing-device trigger", source)
+		}
+	}
+	cachedAgent, _ := lds[settingsAgent].(map[string]any)
+	checkSettingsJob("launchd cache", cachedAgent)
+	var agent map[string]any
+	if b, err := os.ReadFile(filepath.Join(root, settingsAgent)); err != nil {
+		t.Fatal(err)
+	} else if _, err := plist.Unmarshal(b, &agent); err != nil {
+		t.Fatal(err)
+	}
+	checkSettingsJob("LaunchAgents plist", agent)
 	for _, removed := range []string{
 		"System/Library/LaunchAgents/dev.idroid.macos.desktop.plist",
 		"Library/LaunchAgents/dev.idroid.macos.desktop.plist",

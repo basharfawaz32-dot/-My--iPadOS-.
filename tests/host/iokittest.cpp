@@ -41,9 +41,9 @@ int create_host_thread(pthread_t*, const pthread_attr_t*, void* (*)(void*), void
 
 namespace vm {
 int map_anon(uint64_t* addr, uint64_t size, uint64_t, uint32_t, int) {
-  static uint32_t queues[2][0x10000 / sizeof(uint32_t)];
+  static uint32_t queues[4][0x10000 / sizeof(uint32_t)];
   static unsigned used;
-  if (size != sizeof queues[0] || used == 2) return 1;
+  if (size != sizeof queues[0] || used == std::size(queues)) return 1;
   *addr = reinterpret_cast<uint64_t>(queues[used++]);
   return 0;
 }
@@ -90,12 +90,11 @@ bool present_surface(uint32_t, bool*, uint64_t, uint64_t) { return false; }
 namespace hostlink {
 int g_refresh_hz = 60;
 static InputSink deliver_input;
-void start() {}
-void set_input_sink(InputSink sink) { deliver_input = sink; }
+void start(InputSink sink) { deliver_input = sink; }
 void power(bool) {}
 void sensor_interval(Sensor, uint32_t) {}
 void set_scanout(bool (*)(Picture*), void (*)()) {}
-void changed(bool) {}
+void changed(InputSink sink, bool) { start(sink); }
 }  // namespace hostlink
 
 namespace battery {
@@ -117,16 +116,50 @@ uint64_t trap(uint32_t, const uint64_t*) { return 0; }
 }  // namespace iosurface
 
 namespace ipc {
+constexpr uint32_t kConnectionBase = 0x10000000;
+constexpr uint32_t kIteratorBase = 0x20000000;
+std::vector<uint64_t> mouse_objects;
 mig::Kobj kobject_of(uint32_t name, uint64_t* data) {
-  if (name >= 0x4000) {
+  if (name >= kIteratorBase) {
+    if (data) *data = name - kIteratorBase;
+    return mig::Kobj::kIoIterator;
+  }
+  if (name >= kConnectionBase) {
+    if (data) *data = name - kConnectionBase;
+    return mig::Kobj::kIoConnect;
+  }
+  if (name >= 0x8000 && name - 0x8000 < mouse_objects.size()) {
+    if (data) *data = mouse_objects[name - 0x8000];
+    return mig::Kobj::kIoObject;
+  }
+  if (name >= 0x4000 && name < 0x8000) {
     if (data) *data = name - 0x4000;
     return mig::Kobj::kIoObject;
   }
   return mig::Kobj::kNone;
 }
-uint32_t kobject_port(mig::Kobj, uint64_t data) { return 0x4000 + static_cast<uint32_t>(data); }
-uint32_t io_object_port(uint32_t node) { return 0x4000 + node; }
+uint32_t kobject_port(mig::Kobj kind, uint64_t data) {
+  const uint32_t base = kind == mig::Kobj::kIoIterator ? kIteratorBase : kConnectionBase;
+  return base + static_cast<uint32_t>(data);
+}
+uint32_t io_object_port(uint64_t object) {
+  if (!(object >> 32)) return 0x4000 + static_cast<uint32_t>(object);
+  for (size_t i = 0; i < mouse_objects.size(); ++i)
+    if (mouse_objects[i] == object) return 0x8000 + i;
+  mouse_objects.push_back(object);
+  return 0x8000 + mouse_objects.size() - 1;
+}
 uint64_t kernel_send(uint32_t, uint32_t, const uint8_t*, uint32_t, uint64_t) { return 0; }
+uint64_t io_matching_create(uint32_t, uint64_t iterator) { return iterator; }
+uint64_t io_interest_create(uint32_t, uint64_t node) { return node; }
+bool io_notifier_alive(uint64_t) { return true; }
+std::vector<std::pair<uint64_t, uint32_t>> notifications;
+bool io_interest_notify(uint64_t key, uint32_t id, const void* body, uint32_t size) {
+  uint32_t type = 0;
+  if (id == 53 && size >= 8) memcpy(&type, static_cast<const uint8_t*>(body) + 4, 4);
+  notifications.push_back({key, type});
+  return true;
+}
 }  // namespace ipc
 
 }  // namespace idroid
@@ -207,16 +240,22 @@ static void putCStr(std::string& o, const char* x) {
   while (o.size() & 3) o.push_back(0);
 }
 
-static int32_t ask(uint32_t id, uint32_t kobj_data, const std::string& data, std::string* payload = nullptr,
-                   mig::Kobj kind = mig::Kobj::kIoObject) {
+static int32_t ask(uint32_t id, uint64_t kobj_data, const std::string& data, std::string* payload = nullptr,
+                   mig::Kobj kind = mig::Kobj::kIoObject, uint32_t* port = nullptr, uint64_t* notifier = nullptr) {
   mig::Request rq{};
   rq.id = id;
   rq.kobj_data = kobj_data;
   rq.data = reinterpret_cast<const uint8_t*>(data.data());
   rq.data_size = static_cast<uint32_t>(data.size());
+  if (notifier) {
+    rq.nports = 1;
+    rq.ports[0] = 42;
+  }
   mig::ReplySpec out;
   if (!iokit::serve(kind, rq, out)) return 0x7fffffff;
   if (payload) payload->assign(out.payload.begin(), out.payload.end());
+  if (port) *port = out.ports.empty() ? UINT32_MAX : out.ports.front();
+  if (notifier) *notifier = out.reply_notifier;
   return out.ret;
 }
 
@@ -239,15 +278,22 @@ static void expect(const char* what, int32_t got, int32_t want) {
 
 static constexpr int32_t kIOReturnIPCError = static_cast<int32_t>(0xe00002bf);
 static constexpr int32_t kIOReturnNoResources = static_cast<int32_t>(0xe00002be);
+static constexpr int32_t kIOReturnNoDevice = static_cast<int32_t>(0xe00002c0);
 
-static Val hid_node(const char* name, int id, int page, int usage) {
+static Val usage_pair(int usage) {
+  return Val::dictOf({{"DeviceUsagePage", Val(1)}, {"DeviceUsage", Val(usage)}});
+}
+
+static Val hid_node(const char* name, int id, int page, int usage, bool mouse = false) {
+  auto props = Val::dictOf({{"PrimaryUsagePage", Val(page)}, {"PrimaryUsage", Val(usage)}});
+  if (mouse) props.dict.emplace_back("DeviceUsagePairs", Val::arrOf({usage_pair(2), usage_pair(1)}));
   return Val::dictOf({
       {"name", Val(name)},
       {"class", Val("IOHIDEventDriver")},
       {"chain", Val::arrOf({Val("IOHIDEventDriver"), Val("IOHIDEventService"), Val("IOService")})},
       {"id", Val(id)},
       {"planes", Val(1)},
-      {"props", Val::dictOf({{"PrimaryUsagePage", Val(page)}, {"PrimaryUsage", Val(usage)}})},
+      {"props", std::move(props)},
   });
 }
 
@@ -266,15 +312,49 @@ static mig::ReplySpec hid_request(uint32_t routine, mig::Kobj kind, uint64_t obj
   return out;
 }
 
-static uint32_t* open_hid_queue(uint64_t node, uint64_t& conn) {
-  auto opened = hid_request(2862, mig::Kobj::kIoObject, node, 0x65737563 /* esuc */);
-  if (opened.ret || opened.ports.size() != 1) return nullptr;
-  if (ipc::kobject_of(opened.ports[0], &conn) == mig::Kobj::kNone) return nullptr;
+static bool open_hid_service(uint64_t node, uint64_t& conn) {
+  const auto opened = hid_request(2862, mig::Kobj::kIoObject, node, 0x65737563 /* esuc */);
+  return !opened.ret && opened.ports.size() == 1 &&
+         ipc::kobject_of(opened.ports[0], &conn) == mig::Kobj::kIoConnect;
+}
+
+static uint32_t* map_hid_queue(uint64_t conn) {
   auto mapped = hid_request(2863, mig::Kobj::kIoConnect, conn);
   if (mapped.ret || mapped.payload.size() < 16) return nullptr;
   uint64_t addr;
   memcpy(&addr, mapped.payload.data(), sizeof addr);
   return reinterpret_cast<uint32_t*>(addr);
+}
+
+static uint32_t* open_hid_queue(uint64_t node, uint64_t& conn) {
+  return open_hid_service(node, conn) ? map_hid_queue(conn) : nullptr;
+}
+
+// Each queue record starts with a size word, a 28-byte event header and a 48-byte pointer report.
+static bool pointer_report(const uint32_t* queue, uint32_t& offset, uint32_t mask, uint64_t sender = 0) {
+  constexpr uint32_t kMinReportBytes = 28 + 48;
+  constexpr uint32_t kButtonMaskWord = (28 + 40) / sizeof(uint32_t);
+  const uint32_t end = queue[2];
+  if (end - offset < sizeof(uint32_t) + kMinReportBytes) return false;
+  const uint32_t* entry = queue + 3 + offset / sizeof(uint32_t);
+  const uint32_t size = entry[0];
+  if (size < kMinReportBytes || size % sizeof(uint32_t) || size > end - offset - sizeof(uint32_t)) return false;
+  uint64_t actual_sender;
+  memcpy(&actual_sender, entry + 3, sizeof actual_sender);
+  offset += sizeof(uint32_t) + size;
+  return entry[1 + kButtonMaskWord] == mask && (!sender || actual_sender == sender);
+}
+
+static bool scroll_report(const uint32_t* queue, uint32_t& offset, int32_t dx, int32_t dy, uint64_t sender) {
+  constexpr uint32_t kScrollBytes = 28 + 28;
+  if (queue[2] - offset < sizeof(uint32_t) + kScrollBytes) return false;
+  const uint32_t* entry = queue + 3 + offset / sizeof(uint32_t);
+  if (entry[0] != kScrollBytes || entry[9] != 6) return false;
+  uint64_t actual_sender;
+  memcpy(&actual_sender, entry + 3, sizeof actual_sender);
+  offset += sizeof(uint32_t) + kScrollBytes;
+  return actual_sender == sender && static_cast<int32_t>(entry[12]) == dx * 65536 &&
+         static_cast<int32_t>(entry[13]) == dy * 65536;
 }
 
 static void test_touch_startup() {
@@ -296,21 +376,7 @@ static void test_touch_startup() {
     send(Input::kTrackpad, 2, 0, 2, down_ns + 50'000'000);
     if (!quiet_on_down) return false;
 
-    // A queue entry has a size word, a 28-byte event header and a 48-byte pointer report.
-    // Use the entry size to skip the button child when advancing to the next report.
-    constexpr uint32_t kMinReportBytes = 28 + 48;
-    constexpr uint32_t kButtonMaskWord = (28 + 40) / sizeof(uint32_t);
-    const uint32_t end = pointer[2];
-    for (uint32_t mask : {1u, 0u}) {
-      if (end - offset < sizeof(uint32_t) + kMinReportBytes) return false;
-      const uint32_t* entry = pointer + 3 + offset / sizeof(uint32_t);
-      const uint32_t size = entry[0];
-      if (size < kMinReportBytes || size % sizeof(uint32_t) || size > end - offset - sizeof(uint32_t))
-        return false;
-      if (entry[1 + kButtonMaskWord] != mask) return false;
-      offset += sizeof(uint32_t) + size;
-    }
-    return offset == end;
+    return pointer_report(pointer, offset, 1) && pointer_report(pointer, offset, 0) && offset == pointer[2];
   };
 
   // Keep the taps a second apart so the second cannot start a tap-and-drag.
@@ -354,8 +420,9 @@ static uint64_t ask_port(uint32_t id, mig::Kobj kind, uint64_t kobj_data, const 
   rq.data = reinterpret_cast<const uint8_t*>(data.data());
   rq.data_size = static_cast<uint32_t>(data.size());
   mig::ReplySpec out;
-  if (!iokit::serve(kind, rq, out) || out.ret || out.ports.size() != 1 || out.ports[0] < 0x4000) return ~0ull;
-  return out.ports[0] - 0x4000;
+  if (!iokit::serve(kind, rq, out) || out.ret || out.ports.size() != 1) return ~0ull;
+  uint64_t result;
+  return ipc::kobject_of(out.ports[0], &result) == mig::Kobj::kNone ? ~0ull : result;
 }
 
 // Threads that look services up and open them all at once, from the process's first call on, which
@@ -378,6 +445,205 @@ static void* use_services(void* arg) {
   return nullptr;
 }
 
+static void test_mouse_hotplug() {
+  using mig::Kobj;
+  using Input = hostlink::Input;
+  auto send = [](Input::Kind kind, int source, uint32_t a = 0, uint32_t b = 0) {
+    hostlink::deliver_input({.kind = kind, .source = source, .a = a, .b = b});
+  };
+  auto query = [](const char* name) {
+    std::string req;
+    putCStr(req, (std::string("<dict><key>IONameMatch</key><string>") + name + "</string></dict>").c_str());
+    uint32_t port;
+    int ret = ask(2873, 0, req, nullptr, Kobj::kIoMain, &port);
+    return ret ? 0u : port;
+  };
+  auto subscribe = [](const char* type, const char* match) {
+    std::string req;
+    putCStr(req, type);
+    putCStr(req, match);
+    put32(req, 0);
+    uint64_t key;
+    return ask(2868, 0, req, nullptr, Kobj::kIoMain, nullptr, &key) ? 0 : key;
+  };
+  auto next = [](uint64_t iterator) {
+    uint32_t port;
+    return ask(2802, iterator, {}, nullptr, Kobj::kIoIterator, &port) ? UINT32_MAX : port;
+  };
+  auto registry_id = [](uint32_t port) {
+    uint64_t obj, id = 0;
+    std::string reply;
+    if (ipc::kobject_of(port, &obj) == Kobj::kIoObject && !ask(2871, obj, {}, &reply) && reply.size() == sizeof id)
+      memcpy(&id, reply.data(), sizeof id);
+    return id;
+  };
+  expect("no mouse shows up at boot", query("mouse"), 0);
+  const uint32_t trackpad = query("pointer");
+  const uint64_t trackpad_id = registry_id(trackpad);
+  const uint64_t publish = subscribe("IOServicePublish",
+      "<dict><key>IOPathMatch</key><string>IOService:/mouse-device/mouse</string></dict>");
+  const uint64_t terminate = subscribe("IOServiceTerminate",
+      "<dict><key>IOProviderClass</key><string>IOHIDDevice</string>"
+      "<key>DeviceUsagePairs</key><array><dict><key>DeviceUsagePage</key><integer>1</integer>"
+      "<key>DeviceUsage</key><integer>1</integer></dict></array></dict>");
+  if (!trackpad_id || !publish || !terminate || !hostlink::deliver_input) {
+    expect("register notifications before any mouse is present", 0, 1);
+    return;
+  }
+  expect("publication iterator starts empty", next(publish), 0);
+  expect("termination iterator starts empty", next(terminate), 0);
+  using Notification = std::pair<uint64_t, uint32_t>;
+  constexpr uint32_t mouse = hostlink::kPointerMouse;
+  send(Input::kMousePresent, 42, 1);
+  send(Input::kPointer, 42, 4, mouse);
+  hostlink::deliver_input({.kind = Input::kWheel, .source = 42, .b = mouse, .x = -2.f, .y = 3.f});
+  send(Input::kPointer, 42, 0, mouse);
+  hostlink::deliver_input({.kind = Input::kPointer, .source = 42, .a = 5,
+                           .b = mouse | hostlink::kPointerAbsolute, .x = .25f, .y = .75f});
+  const uint32_t first = query("mouse"), first_provider = query("mouse-device");
+  const uint64_t first_id = registry_id(first), first_provider_id = registry_id(first_provider);
+  expect("plugging in wakes the path subscriber", ipc::notifications == std::vector<Notification>{{publish, 100}}, 1);
+  expect("published event service is the mouse", first && next(publish) == first, 1);
+  expect("draining the publication rearms it", next(publish), 0);
+  const std::string parent_match = "<dict><key>IOParentMatch</key><dict><key>IORegistryEntryID</key><integer>" +
+      std::to_string(first_provider_id) + "</integer></dict></dict>";
+  const uint64_t parent_publish = subscribe("IOServicePublish", parent_match.c_str());
+  expect("parent ID subscription sees the current mouse", parent_publish && next(parent_publish) == first, 1);
+  expect("draining the parent ID subscription rearms it", next(parent_publish), 0);
+
+  uint64_t first_object, first_conn;
+  if (ipc::kobject_of(first, &first_object) != Kobj::kIoObject) {
+    expect("published mouse has an IOKit object", 0, 1);
+    return;
+  }
+  const uint32_t* first_queue = open_hid_queue(first_object, first_conn);
+  if (!first_queue) {
+    expect("map mouse queue", 0, 1);
+    return;
+  }
+  if (hid_request(2818, Kobj::kIoConnect, first_conn).ret) {
+    expect("arm mouse queue", 0, 1);
+    return;
+  }
+  uint32_t offset = 0;
+  expect("arming replays a click and the intervening scroll in order",
+         pointer_report(first_queue, offset, 4, first_id) && scroll_report(first_queue, offset, -2, 3, first_id) &&
+         pointer_report(first_queue, offset, 0, first_id), 1);
+  const uint32_t held_offset = offset;
+  const bool got_held_report = pointer_report(first_queue, offset, 5, first_id);
+  double position[2]{};
+  if (got_held_report) memcpy(position, first_queue + (held_offset + 16 + 28 + 16) / 4, sizeof position);
+  expect("arming delivers current buttons and position without a fresh Android event",
+         got_held_report && offset == first_queue[2] && (first_queue[held_offset / 4 + 8] & 1) &&
+         position[0] == .25 && position[1] == .75, 1);
+  std::string interest;
+  putCStr(interest, "IOGeneralInterest");
+  put32(interest, 0);
+  uint64_t notifier = 0;
+  expect("register interest for this mouse publication",
+         !ask(2869, first_object, interest, nullptr, Kobj::kIoObject, nullptr, &notifier) && notifier, 1);
+
+  ipc::notifications.clear();
+  send(Input::kMousePresent, 42, 1);
+  send(Input::kMousePresent, 43, 1);
+  expect("another report of presence keeps the live service", query("mouse"), first);
+  expect("another report of presence sends no notification", ipc::notifications.empty(), 1);
+  send(Input::kPointer, 43, 0, mouse);
+  send(Input::kPointer, 43, 2, mouse);
+  send(Input::kMousePresent, 42);
+  expect("removing one reporting link keeps the mouse published", query("mouse"), first);
+  send(Input::kDisconnected, 43);
+  expect("each source keeps its buttons through another source's motion or removal",
+         pointer_report(first_queue, offset, 5, first_id) &&
+         pointer_report(first_queue, offset, 7, first_id) && pointer_report(first_queue, offset, 2, first_id) &&
+         pointer_report(first_queue, offset, 0, first_id), 1);
+  expect("last removal sends termination and hides the mouse", query("mouse") == 0 &&
+         ipc::notifications == std::vector<Notification>{{notifier, 160}, {terminate, 102}}, 1);
+
+  ipc::notifications.clear();
+  send(Input::kMousePresent, 44, 1);
+  const uint32_t second = query("mouse");
+  const uint64_t second_id = registry_id(second);
+  expect("replugging gives the mouse a distinct port and registry ID",
+         second && second != first && second_id && second_id != first_id, 1);
+  expect("retained mouse handle keeps its old registry ID", registry_id(first) == first_id && first_id, 1);
+  expect("delayed termination reports the retired provider",
+         next(terminate) == first_provider && registry_id(first_provider) == first_provider_id && first_provider_id, 1);
+  expect("old service handle cannot open the replacement",
+         hid_request(2862, Kobj::kIoObject, first_object, 0x65737563 /* esuc */).ret, kIOReturnNoDevice);
+  expect("replug notification identifies the replacement", next(publish), second);
+  expect("publication iterator drains after replug", next(publish), 0);
+  expect("old parent ID subscription stays empty after replug", next(parent_publish), 0);
+  expect("termination iterator drains after replug", next(terminate), 0);
+
+  uint64_t second_object, second_conn;
+  if (ipc::kobject_of(second, &second_object) != Kobj::kIoObject) {
+    expect("replacement mouse has an IOKit object", 0, 1);
+    return;
+  }
+  if (!open_hid_service(second_object, second_conn) || hid_request(2818, Kobj::kIoConnect, second_conn).ret) {
+    expect("arm replacement mouse before mapping", 0, 1);
+    return;
+  }
+  send(Input::kMousePresent, 45, 1);
+  send(Input::kPointer, 45, 4, mouse);
+  hostlink::deliver_input({.kind = Input::kWheel, .source = 45, .b = mouse, .y = 9.f});
+  send(Input::kPointer, 44, 2, mouse);
+  send(Input::kPointer, 44, 0, mouse);
+  send(Input::kDisconnected, 45);
+  for (int i = 0; i < 64; ++i)
+    hostlink::deliver_input({.kind = Input::kWheel, .source = 44, .b = mouse, .x = 1.f, .y = -4.f});
+  send(Input::kPointer, 44, 1, mouse);
+  const auto* second_queue = map_hid_queue(second_conn);
+  if (!second_queue) {
+    expect("map replacement mouse queue", 0, 1);
+    return;
+  }
+  offset = 0;
+  expect("a full scroll buffer preserves both edges of an earlier click",
+         pointer_report(second_queue, offset, 2, second_id) && pointer_report(second_queue, offset, 0, second_id), 1);
+  bool scroll_ok = true;
+  for (int i = 0; i < 61 && scroll_ok; ++i)
+    scroll_ok = scroll_report(second_queue, offset, 1, -4, second_id);
+  expect("mapping replays retained scroll only from the connected source, then the held button",
+         scroll_ok && pointer_report(second_queue, offset, 1, second_id) && offset == second_queue[2], 1);
+  hid_request(2816, Kobj::kIoConnect, first_conn);
+  send(Input::kDisconnected, 44);
+  expect("closing the retired connection leaves the replacement queue live", first_queue != second_queue &&
+         pointer_report(second_queue, offset, 0, second_id), 1);
+  expect("retired interest does not receive the replacement's termination",
+         ipc::notifications == std::vector<Notification>{{publish, 100}, {terminate, 102}}, 1);
+  expect("hotplug leaves the independent trackpad present", query("pointer") == trackpad &&
+         registry_id(trackpad) == trackpad_id, 1);
+
+  expect("termination iterator reports the second mouse", next(terminate) != 0, 1);
+  expect("termination iterator is ready for the next removal", next(terminate), 0);
+  // A panel process that dies leaves the registry in the arena but loses its connections.
+  pid_t panel = fork();
+  if (panel == 0) {
+    iokit::reset_after_fork();
+    send(Input::kMousePresent, 46, 1);
+    _exit(0);
+  }
+  int status = 0;
+  if (panel < 0 || waitpid(panel, &status, 0) != panel || status != 0) {
+    expect("old panel process published a mouse and exited", 0, 1);
+    return;
+  }
+  const uint32_t stale = query("mouse"), stale_provider = query("mouse-device");
+  expect("mouse publication outlives the old panel process", stale && stale_provider, 1);
+  ipc::notifications.clear();
+  send(Input::kDisconnected, 46);
+  expect("unrelated disconnect leaves the shared mouse published", query("mouse") == stale &&
+         ipc::notifications.empty(), 1);
+  send(Input::kMousePresent, 47, 0);
+  send(Input::kMousePresent, 47, 0);
+  expect("first absence report after restart hides the mouse and sends one termination",
+         query("mouse") == 0 && ipc::notifications == std::vector<Notification>{{terminate, 102}}, 1);
+  expect("restart termination identifies the stale provider", next(terminate), stale_provider);
+  expect("restart termination iterator drains", next(terminate), 0);
+}
+
 int main() {
   const char* tmp = getenv("TMPDIR");
   if (!tmp || !*tmp) tmp = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
@@ -396,7 +662,7 @@ int main() {
   }
   snprintf(file, sizeof file, "%s/registry.bin", dir);
 
-  // A property fixture, the two desktop HID services and the Camera2 bridge, in registry iterator order.
+  // A property fixture, the desktop HID services and the Camera2 bridge, in registry iterator order.
   Val service = Val::dictOf({
       {"name", Val("chosen")},
       {"class", Val("TestService")},
@@ -412,8 +678,16 @@ int main() {
       })},
       {"children", Val::arrOf({})},
   });
+  Val mouseDevice = Val::dictOf({
+      {"name", Val("mouse-device")},
+      {"class", Val("IOHIDDevice")},
+      {"id", Val(5)},
+      {"planes", Val(1)},
+      {"props", Val::dictOf({{"DeviceUsagePairs", Val::arrOf({usage_pair(2), usage_pair(1)})}})},
+      {"children", Val::arrOf({hid_node("mouse", 6, 1, 2, true)})},
+  });
   Val camera = Val::dictOf({
-      {"name", Val("iDroidCamera")}, {"class", Val("AppleCamera")}, {"id", Val(5)},
+      {"name", Val("iDroidCamera")}, {"class", Val("AppleCamera")}, {"id", Val(7)},
       {"chain", Val::arrOf({Val("AppleCamera"), Val("IOService")})},
   });
   Val rootVal = Val::dictOf({
@@ -423,7 +697,8 @@ int main() {
       {"id", Val(1)},
       {"planes", Val(3)},
       {"props", Val::dictOf({})},
-      {"children", Val::arrOf({service, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), camera})},
+      {"children", Val::arrOf({service, hid_node("pointer", 3, 1, 2),
+                               hid_node("touchscreen", 4, 0xD, 4), mouseDevice, camera})},
   });
   std::string registry = std::string("\xd3\x00\x00\x00", 4);
   encode(rootVal, true, registry);
@@ -496,6 +771,34 @@ int main() {
   expect("get_property_bytes short buffer", ask(2812, 1, text), kIOReturnIPCError);
 
   test_touch_startup();
+
+  auto matchMouse = [&](std::vector<Val> pairs) {
+    std::string matching("\xd3\0\0\0", 4);
+    encode(Val::dictOf({{"IOProviderClass", Val("IOHIDEventService")},
+                        {"DeviceUsagePairs", Val::arrOf(std::move(pairs))}}), true, matching);
+    std::string inband;
+    put32(inband, matching.size());
+    inband += matching;
+    int ret = ask(2882, 5, inband, &payload);
+    return ret ? ret : static_cast<int>(u32At(payload, 0));
+  };
+  expect("mouse matches its secondary Mouse usage", matchMouse({usage_pair(1)}), 1);
+  expect("mouse does not match Keyboard", matchMouse({usage_pair(6)}), 0);
+  expect("mouse matches one of the requested usages", matchMouse({usage_pair(6), usage_pair(2)}), 1);
+
+  std::string missingClass;
+  const char* missingXml = "<dict><key>IOProviderClass</key><string>BNBMouseDevice</string></dict>";
+  putCStr(missingClass, missingXml);
+  uint32_t port;
+  expect("get_matching_services accepts an absent class", ask(2804, 0, missingClass, nullptr, mig::Kobj::kIoMain, &port), 0);
+  expect("get_matching_services returns a null iterator for an absent class", port, 0);
+  std::string notify;
+  putCStr(notify, "IOServiceFirstMatch");
+  notify += missingClass;
+  expect("notification accepts an absent class", ask(2849, 0, notify, nullptr, mig::Kobj::kIoMain, &port), 0);
+  expect("notification keeps its iterator even without current matches", port != 0 && port != UINT32_MAX, 1);
+
+  test_mouse_hotplug();
 
   std::string rm = std::string("rm -rf ") + root;
   system(rm.c_str());

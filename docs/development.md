@@ -163,6 +163,13 @@ host scripts. To add a new patch to the shared cache:
    On a device, point `-patch-only` at
    `root/private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld`.
 
+## macOS pointer input
+
+Android mouse movement, buttons, and wheel input go through a separate virtual mouse.
+Finger gestures still use the trackpad. macOS publishes the mouse when Android reports
+an external mouse. Removing the last one releases any held buttons and removes the
+virtual device, so the Mouse pane follows the connection.
+
 ## Profiling helpers
 
 - `scripts/guest-ps.sh` — runs on device; lists live guest processes with host PID, name,

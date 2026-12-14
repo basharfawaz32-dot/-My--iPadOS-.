@@ -247,6 +247,12 @@ int main() {
     bool same = true;
     for (int i = 0; i < 100000; ++i) same &= ipc::io_object_port(7) == d;
     check(same, "100000 lookups without a release: still the one name");
+    const uint64_t first = (1ull << 32) | 9, replacement = (3ull << 32) | 9;
+    uint32_t old = ipc::io_object_port(first);
+    uint32_t fresh = ipc::io_object_port(replacement);
+    check(old && fresh && old != fresh, "two publications of one registry node have distinct ports");
+    check(ipc::io_object_port(first) == old && ipc::io_object_port(replacement) == fresh,
+          "retired and live publications each keep their own canonical port");
   }
 
   // A watcher wins the race with failed-spawn cleanup. The parent then

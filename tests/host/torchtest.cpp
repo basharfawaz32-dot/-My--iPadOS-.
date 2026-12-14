@@ -7,6 +7,7 @@
 // 3. Inherited writable /dev/idroid-torch descriptors across fork() and dup().
 // 4. O_WRONLY packet-mode (O_DIRECT) framing preserved with O_NONBLOCK.
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -448,6 +449,59 @@ static void test_wronly_packet_mode() {
   check(wait_desired(torch::kRequestRelease, 0, 0.0f), "O_WRONLY close released ON");
 }
 
+// A framebuffer can start the panel before any HID service is opened.
+static int panel_reports;
+static void capture_panel_report(const hostlink::Input& input) {
+  if (input.kind == hostlink::Input::kMousePresent) {
+    const uint8_t present = input.a != 0;
+    if (write(panel_reports, &present, sizeof present) != sizeof present) abort();
+  }
+}
+
+static void test_framebuffer_first_panel_input() {
+  sockaddr_in addr{.sin_family = AF_INET, .sin_addr = {htonl(INADDR_LOOPBACK)}};
+  socklen_t len = sizeof addr;
+  int reservation = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (reservation < 0 || bind(reservation, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0 ||
+      getsockname(reservation, reinterpret_cast<sockaddr*>(&addr), &len) != 0)
+    fatal("torchtest: reserving a panel test port failed");
+  hostlink::g_port = ntohs(addr.sin_port);
+  close(reservation);
+  int reports[2];
+  if (pipe(reports) != 0) fatal("torchtest: cannot capture panel reports");
+  panel_reports = reports[1];
+  unsetenv("IDROID_PANEL_BIND");
+  hostlink::changed(capture_panel_report);
+
+  int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) fatal("torchtest: cannot open panel test client");
+  bool connected = false;
+  for (int attempt = 0; attempt < 100; ++attempt) {
+    if (connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) == 0) {
+      connected = true;
+      break;
+    }
+    usleep(5000);
+  }
+  timeval timeout{1, 0};
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
+  uint32_t hello[4];
+  if (connected && recv(fd, hello, sizeof hello, MSG_WAITALL) == sizeof hello &&
+      hello[0] == 0x57504449 /* IDPW */ && (hello[3] & hostlink::kCapMousePresent)) {
+    const uint32_t presence[5] = {0x534d4449 /* IDMS */, 1, 0, 0, 0};
+    pollfd pfd{reports[0], POLLIN, 0};
+    uint8_t present;
+    check(send(fd, presence, sizeof presence, MSG_NOSIGNAL) == sizeof presence &&
+              poll(&pfd, 1, 1000) > 0 && read(reports[0], &present, sizeof present) == sizeof present && present,
+          "first mouse presence reaches the sink without opening a HID client");
+  } else {
+    check(false, "framebuffer-first panel advertises mouse capability");
+  }
+  close(fd);
+  close(reports[0]);
+  close(reports[1]);
+}
+
 int main() {
   shm::init();
   torch::init();
@@ -456,6 +510,7 @@ int main() {
   test_owner_watch_without_pidfd();
   test_inherited_descriptor_writes();
   test_wronly_packet_mode();
+  test_framebuffer_first_panel_input();
   if (failures != 0) {
     fprintf(stderr, "%d torchtest failure(s)\n", failures);
     return 1;

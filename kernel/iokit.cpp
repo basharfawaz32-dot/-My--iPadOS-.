@@ -471,6 +471,7 @@ struct Node {
   std::vector<std::string> chain;
   uint64_t id = 0;
   int planes = 0;  // 1 IOService, 2 IODeviceTree
+  unsigned mouse = 0;  // bit of the hotplug mouse device or event service
   Value props;
   int parent = -1;
   std::vector<int> children;
@@ -481,6 +482,54 @@ int g_dt_root = -1;
 int g_battery = -1;  // the power source (kernel/battery.h)
 std::atomic<bool> g_loaded{false};
 Lock g_load_lock;
+
+// The node indices come from the same registry file in every process. Each presence
+// transition advances the shared state. Odd states identify a published mouse.
+constexpr unsigned kMouseNodes = 2;
+int g_mouse_nodes[kMouseNodes] = {-1, -1};
+constexpr uint64_t kMouseIterator = 1ull << 63;
+// IOKit/OSMessageNotification.h and IOKit/IOMessage.h: matching wakeups carry the
+// iterator as the reply port, interest messages also carry their provider.
+enum : uint32_t { kIOPublish = 100, kIOMatched = 101, kIOTerminated = 102, kIOInterest = 160 };
+struct MouseMatch {
+  MouseMatch* next;
+  uint32_t publication;
+  unsigned nodes;
+};
+struct MouseNotice {
+  MouseNotice* next;
+  uint64_t key, iterator;
+  uint64_t refs[8];
+  uint32_t type, publication;
+  unsigned nodes;
+  bool armed;
+  MouseMatch* first;
+  MouseMatch* last;
+  int* initial;
+  size_t remaining;
+};
+struct MouseRegistry {
+  shm::Lock lock;
+  std::atomic<uint32_t> state{0};
+  MouseNotice* notices = nullptr;
+  uint64_t next_iterator = kMouseIterator;
+};
+MouseRegistry* g_mouse;
+
+uint32_t mouse_state() { return g_mouse->state.load(std::memory_order_acquire); }
+
+uint64_t node_id(const Node& n, uint32_t publication) {
+  if (!n.mouse) return n.id;
+  return 0x1'8000'0000ull + publication + n.mouse;
+}
+
+// Snapshot the publication along with the node. Retired objects can still report their
+// own registry ID and properties, but cannot open the next publication's event service.
+constexpr uint64_t kNoRegistryObject = UINT64_MAX;
+uint64_t registry_object(int node, uint32_t publication = 0) {
+  if (node < 0) return kNoRegistryObject;
+  return (g_nodes[node].mouse ? uint64_t{publication} << 32 : 0) | static_cast<uint32_t>(node);
+}
 
 int add_node(const Value& v, int parent) {
   int idx = static_cast<int>(g_nodes.size());
@@ -493,6 +542,13 @@ int add_node(const Value& v, int parent) {
   if (const Value* x = v.get("id")) n.id = x->num;
   if (const Value* x = v.get("planes")) n.planes = static_cast<int>(x->num);
   if (const Value* x = v.get("props")) n.props = *x;
+  if (n.name == "mouse-device" && n.cls == "IOHIDDevice") {
+    g_mouse_nodes[0] = idx;
+    n.mouse = 1;
+  } else if (n.name == "mouse" && n.cls == "IOHIDEventDriver") {
+    g_mouse_nodes[1] = idx;
+    n.mouse = 2;
+  }
   n.parent = parent;
   g_nodes[idx] = std::move(n);
   if (const Value* x = v.get("children"))
@@ -1042,10 +1098,10 @@ bool conforms(const Node& n, const std::string& cls) {
 
 int plane_bit(const std::string& plane) { return plane == "IODeviceTree" ? 2 : 1; }
 
-std::vector<int> children_in(int i, int bit) {
+std::vector<int> children_in(int i, int bit, uint32_t publication) {
   std::vector<int> r;
   for (int c : g_nodes[i].children)
-    if (g_nodes[c].planes & bit) r.push_back(c);
+    if ((g_nodes[c].planes & bit) && (!g_nodes[c].mouse || (publication & 1))) r.push_back(c);
   return r;
 }
 
@@ -1072,7 +1128,7 @@ bool name_matches(const Node& n, const std::string& want) {
 }
 
 // "IODeviceTree:/chosen", "IOService:/D27AP/AppleMobileFileIntegrity", "IODeviceTree:chosen"
-int from_path(const std::string& path) {
+int from_path(const std::string& path, uint32_t publication) {
   std::string plane = "IOService", rest = path;
   size_t colon = path.find(':');
   if (colon != std::string::npos) {
@@ -1084,7 +1140,8 @@ int from_path(const std::string& path) {
     // published here: resolve the last component among the services.
     std::string last = rest.substr(rest.rfind('/') + 1);
     for (size_t k = 0; k < g_nodes.size(); ++k)
-      if ((g_nodes[k].planes & 1) && (g_nodes[k].name == last || g_nodes[k].cls == last))
+      if ((g_nodes[k].planes & 1) && (!g_nodes[k].mouse || (publication & 1)) &&
+          (g_nodes[k].name == last || g_nodes[k].cls == last))
         return static_cast<int>(k);
     return -1;
   }
@@ -1103,7 +1160,7 @@ int from_path(const std::string& path) {
     std::string comp = rest.substr(p, e == std::string::npos ? std::string::npos : e - p);
     p = e == std::string::npos ? rest.size() : e;
     int found = -1;
-    for (int c : children_in(cur, bit))
+    for (int c : children_in(cur, bit, publication))
       if (name_matches(g_nodes[c], comp) || g_nodes[c].cls == comp) { found = c; break; }
     if (found < 0) return -1;
     cur = found;
@@ -1122,7 +1179,7 @@ std::string path_of(int i, const std::string& plane) {
   return r;
 }
 
-bool matches(int i, const Value& m);
+bool matches(int i, const Value& m, uint32_t publication, uint32_t* matched_publication = nullptr);
 
 bool prop_match(const Value& props, const Value& want) {
   for (const auto& kv : want.dict) {
@@ -1132,7 +1189,19 @@ bool prop_match(const Value& props, const Value& want) {
   return true;
 }
 
-bool matches(int i, const Value& m) {
+// IOHIDFamily matches DeviceUsagePairs as alternatives, not as an exact array.
+// A standard mouse advertises both Mouse and Pointer; Settings subscribes to Pointer.
+bool hid_usage_pairs_match(const Value& have, const Value& want) {
+  if (want.t != Value::kArray || have.t != Value::kArray) return false;
+  for (const auto& requested : want.arr) {
+    if (requested.t != Value::kDict) continue;
+    for (const auto& advertised : have.arr)
+      if (advertised.t == Value::kDict && prop_match(advertised, requested)) return true;
+  }
+  return false;
+}
+
+bool matches(int i, const Value& m, uint32_t publication, uint32_t* matched_publication) {
   const Node& n = g_nodes[i];
   // A program kept from the GPU finds no accelerator, and Metal gives it no device.
   if (n.cls == "RgfxAccelerator" && gpu::kept_from_here()) return false;
@@ -1160,11 +1229,13 @@ bool matches(int i, const Value& m) {
     if (v->t == Value::kString && !n.props.get(v->s.c_str())) return false;
   }
   if (const Value* v = m.get("IOPathMatch"))
-    if (from_path(v->s) != i) return false;
-  if (const Value* v = m.get("IORegistryEntryID"))
-    if (v->num != n.id) return false;
+    if (from_path(v->s, matched_publication ? publication | 1 : publication) != i) return false;
+  if (const Value* v = m.get("IORegistryEntryID")) {
+    if ((n.mouse && !(publication & 1)) || v->num != node_id(n, publication)) return false;
+    if (n.mouse && matched_publication) *matched_publication = publication;
+  }
   if (const Value* v = m.get("IOParentMatch"))
-    if (n.parent < 0 || !matches(n.parent, *v)) return false;
+    if (n.parent < 0 || !matches(n.parent, *v, publication, matched_publication)) return false;
   if (const Value* v = m.get("IOResourceMatch")) {
     int res = -1;
     for (size_t k = 0; k < g_nodes.size(); ++k)
@@ -1186,31 +1257,153 @@ bool matches(int i, const Value& m) {
     if (kv.first == "IOLocationMatch") return false;
     const char* key = kv.first == "IOBSDName" ? "BSD Name" : kv.first.c_str();
     const Value* have = props.get(key);
-    if (!have || !equal(*have, kv.second)) return false;
+    if (!have) return false;
+    if (kv.first == "DeviceUsagePairs" && (conforms(n, "IOHIDEventService") || conforms(n, "IOHIDDevice") ||
+                                         conforms(n, "IOHIDInterface"))) {
+      if (!hid_usage_pairs_match(*have, kv.second)) return false;
+    } else if (!equal(*have, kv.second)) {
+      return false;
+    }
   }
   return true;
 }
 
-std::vector<int> match_all(const Value& m) {
+std::vector<int> match_all(const Value& m, uint32_t publication) {
   std::vector<int> r;
   for (size_t i = 0; i < g_nodes.size(); ++i)
-    if (matches(static_cast<int>(i), m)) r.push_back(static_cast<int>(i));
+    if ((!g_nodes[i].mouse || (publication & 1)) && matches(static_cast<int>(i), m, publication))
+      r.push_back(static_cast<int>(i));
   return r;
+}
+
+void queue_mouse_match(MouseNotice& notice, uint32_t publication) {
+  auto* match = shm::make<MouseMatch>();
+  match->publication = publication;
+  match->nodes = notice.nodes;
+  if (notice.last) notice.last->next = match;
+  else notice.first = match;
+  notice.last = match;
+}
+
+void pop_mouse_match(MouseNotice& notice) {
+  MouseMatch* first = notice.first;
+  notice.first = first->next;
+  if (!notice.first) notice.last = nullptr;
+  shm::free(first);
+}
+
+void sweep_mouse_notices() {
+  for (MouseNotice** link = &g_mouse->notices; *link;) {
+    MouseNotice* n = *link;
+    if (ipc::io_notifier_alive(n->key)) {
+      link = &n->next;
+    } else {
+      *link = n->next;
+      while (n->first) pop_mouse_match(*n);
+      shm::free(n->initial);
+      shm::free(n);
+    }
+  }
+}
+
+void mouse_presence(bool present) {
+  shm::Hold hold(g_mouse->lock);
+  const uint32_t state = g_mouse->state.load(std::memory_order_relaxed);
+  if (bool(state & 1) == present) return;
+  const uint32_t publication = state | 1;
+  g_mouse->state.store(state + 1, std::memory_order_release);
+  sweep_mouse_notices();
+  for (MouseNotice* n = g_mouse->notices; n; n = n->next) {
+    if (present != (n->type == kIOPublish || n->type == kIOMatched)) continue;
+    if (n->publication && n->publication != publication) continue;
+    struct {
+      uint32_t size, type;
+      uint64_t refs[8];
+      uint32_t message;
+      uint64_t argument;
+    } __attribute__((packed)) body{};
+    body.type = n->type;
+    memcpy(body.refs, n->refs, sizeof n->refs);
+    if (n->type == kIOInterest) {
+      body.size = sizeof body.message + sizeof body.argument;
+      body.message = 0xe0000010;  // kIOMessageServiceIsTerminated
+      ipc::io_interest_notify(n->key, 53, &body, sizeof body);
+    } else {
+      queue_mouse_match(*n, publication);
+      if (n->armed) {
+        n->armed = false;
+        ipc::io_interest_notify(n->key, 53, &body, offsetof(decltype(body), message));
+      }
+    }
+  }
+}
+
+uint64_t next_mouse_match(uint64_t iterator) {
+  shm::Hold hold(g_mouse->lock);
+  for (MouseNotice* n = g_mouse->notices; n; n = n->next) {
+    if (n->iterator != iterator) continue;
+    if (n->remaining) {
+      const int node = n->initial[--n->remaining];
+      if (!n->remaining) {
+        shm::free(n->initial);
+        n->initial = nullptr;
+      }
+      return registry_object(node);
+    }
+    if (MouseMatch* match = n->first) {
+      for (unsigned i = 0; i < kMouseNodes; ++i) {
+        const unsigned bit = 1u << i;
+        if (!(match->nodes & bit)) continue;
+        const uint64_t object = registry_object(g_mouse_nodes[i], match->publication);
+        match->nodes &= ~bit;
+        if (!match->nodes) pop_mouse_match(*n);
+        return object;
+      }
+    }
+    n->armed = true;  // XNU rearms matching callbacks after the iterator is drained.
+    break;
+  }
+  return kNoRegistryObject;
+}
+
+void add_mouse_notice(uint64_t key, uint64_t iterator, uint32_t type, const uint64_t (&refs)[8],
+                      unsigned nodes, uint32_t publication, const std::vector<int>& initial) {
+  MouseNotice* n = shm::make<MouseNotice>();
+  n->key = key;
+  n->iterator = iterator;
+  n->type = type;
+  memcpy(n->refs, refs, sizeof n->refs);
+  n->nodes = nodes;
+  n->publication = publication;
+  if (type == kIOPublish || type == kIOMatched) {
+    const uint32_t state = g_mouse->state.load(std::memory_order_relaxed);
+    if (state & 1) queue_mouse_match(*n, state);
+    if (!initial.empty()) {
+      n->remaining = initial.size();
+      n->initial = shm::make<int>(n->remaining);
+      memcpy(n->initial, initial.data(), initial.size() * sizeof(int));
+    }
+  }
+  n->next = g_mouse->notices;
+  g_mouse->notices = n;
 }
 
 // ---- per-process objects ----------------------------------------------------------------------
 
 struct Iterator {
   std::vector<int> items;
+  uint32_t publication;
   std::atomic<size_t> pos{0};
 };
 ObjectList<Iterator> g_iters;
 struct Connection {
   int node;
   uint32_t type;
+  uint32_t publication;
   bool home_button = false;
   uint64_t report_queue = 0;
   uint32_t* fast_path = nullptr;  // a FastPath client's mapping: u32 size, then the latest event
+  uint32_t* mouse_queue = nullptr;
 };
 ObjectList<Connection> g_conns;
 
@@ -1225,13 +1418,12 @@ void release_fast_path(Connection& c) {
   c.fast_path = nullptr;
 }
 
-uint32_t object_port(int node) {
-  if (node < 0) return 0;
-  return ipc::io_object_port(static_cast<uint32_t>(node));
+uint32_t object_port(uint64_t object) {
+  return object == kNoRegistryObject ? 0 : ipc::io_object_port(object);
 }
 
-uint32_t iterator_port(std::vector<int> items) {
-  return ipc::kobject_port(Kobj::kIoIterator, g_iters.add(std::move(items)));
+uint32_t iterator_port(std::vector<int> items, uint32_t publication = 0) {
+  return ipc::kobject_port(Kobj::kIoIterator, g_iters.add(std::move(items), publication));
 }
 
 // ---- request reading ----------------------------------------------------------------------
@@ -1272,6 +1464,11 @@ class Reader {
       return false;
     type.assign(reinterpret_cast<const char*>(p_), size - 1);
     p_ += padded;
+    return references(refs, wide);
+  }
+
+  bool references(uint64_t (&refs)[8], bool wide) {
+    if (end_ - p_ < 4) return false;
     const uint32_t count = u32();
     const uint32_t width = wide ? sizeof(uint64_t) : sizeof(uint32_t);
     if (count > std::size(refs) || end_ - p_ < count * width) return false;
@@ -1359,6 +1556,8 @@ void front_unlock() {
 // so the panel link has nothing to read of it.
 std::atomic<bool> g_front_on_host{false};
 
+void input_from_host(const hostlink::Input& in);
+
 // `*copied` (with by_host): the host's display holds the picture in a buffer of its own, and
 // reads the surface no more. `since_ns` (with by_host): when the compositor gave the swap, which
 // the host times its part of the frame from (kernel/gpu_link.h's kPresent).
@@ -1406,7 +1605,7 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* 
   const uint64_t period_ns = hostlink::g_refresh_hz > 0 ? 1000000000ull / hostlink::g_refresh_hz : 0;
   const bool on_host = by_host && gpu::present_surface(surface_id, copied, since_ns, period_ns);
   g_front_on_host.store(on_host);
-  if (!on_host) hostlink::changed();
+  if (!on_host) hostlink::changed(input_from_host);
 }
 
 // A swap names, for each layer, a shared event to wait on and one to signal: the GPU's work
@@ -1489,7 +1688,7 @@ void* show_swaps(void*) {
           // of the panel link that takes those: a tool's screenshot.)
           settle = false;
           hold.unlock();
-          hostlink::changed(g_front_on_host.load());
+          hostlink::changed(input_from_host, g_front_on_host.load());
           hold.lock();
         }
       }
@@ -1589,6 +1788,7 @@ void reset_after_fork() {
   if (!g_loaded.load(std::memory_order_relaxed)) {  // another thread of the parent's was at it, perhaps
     new (&g_nodes) std::vector<Node>();
     g_dt_root = g_battery = -1;
+    for (int& node : g_mouse_nodes) node = -1;
   }
   // Held, perhaps, by a thread that is not here; the swaps in it are the parent's to show.
   new (&g_swaps_lock) std::mutex();
@@ -1638,6 +1838,9 @@ struct HidService {
   uint32_t notify_port = 0;      // the client's receive right, by name
   uint64_t input_time = 0;       // the mach time of its latest event: its queue's times do not go back
   uint32_t pointer_buttons = 0;
+  bool mouse = false;
+  uint32_t publication = 0;
+  uint64_t notify_conn = UINT64_MAX;  // mouse user client that owns the notification port
 };
 std::mutex g_hid_lock;
 std::vector<HidService> g_hid;   // the services with a client
@@ -1653,7 +1856,18 @@ struct {
 constexpr uint32_t kPointerButtonCount = 3;  // IDPT: left, right, middle
 constexpr uint32_t kPointerButtonMask = (1u << kPointerButtonCount) - 1;
 struct PointerButtons { int source; uint32_t mask; };
-std::vector<PointerButtons> g_pointer_buttons;  // only connections holding physical buttons
+std::vector<PointerButtons> g_pointer_buttons[2];  // per service, only connections holding buttons
+std::vector<int> g_mouse_sources;  // links that currently report a mouse
+struct MouseReport {
+  int source;
+  uint32_t previous_buttons, buttons;
+  bool absolute, wheel;
+  float x, y;
+  uint64_t time_ns;
+};
+// Bound the reports retained while a HID client is still opening its queue.
+constexpr size_t kPendingMouseReports = 64;
+std::vector<MouseReport> g_pending_mouse_reports;
 
 // The service of a node (made on first use), or of a usage page. Lock held.
 HidService* hid_service(int node) {
@@ -1661,16 +1875,42 @@ HidService* hid_service(int node) {
     if (h.node == node) return &h;
   HidService h;
   h.node = node;
+  h.mouse = g_nodes[node].mouse != 0;
   if (const Value* v = g_nodes[node].props.get("PrimaryUsagePage")) h.usage_page = static_cast<uint32_t>(v->num);
   if (const Value* v = g_nodes[node].props.get("PrimaryUsage")) h.usage = static_cast<uint32_t>(v->num);
   g_hid.push_back(h);
   return &g_hid.back();
 }
 
-HidService* hid_service_for(uint32_t page, uint32_t usage) {
+HidService* hid_service_for(uint32_t page, uint32_t usage, bool mouse = false) {
   for (auto& h : g_hid)
-    if (h.usage_page == page && h.usage == usage) return &h;
+    if (h.usage_page == page && h.usage == usage && h.mouse == mouse) return &h;
   return nullptr;
+}
+
+void release_mouse_queue(Connection& c, uint64_t connection) {
+  if (!c.publication) return;
+  std::lock_guard<std::mutex> hold(g_hid_lock);
+  HidService* h = hid_service_for(kUsagePageGenericDesktop, kUsagePointer, true);
+  if (h && h->notify_conn == connection) {
+    h->queue = nullptr;
+    h->notify_port = 0;
+    h->notify_conn = UINT64_MAX;
+  }
+  if (c.mouse_queue) {
+    vm::deallocate(reinterpret_cast<uint64_t>(c.mouse_queue), kHidQueueBytes);
+    c.mouse_queue = nullptr;
+  }
+}
+
+HidService* host_pointer(uint32_t flags) {
+  if ((flags & hostlink::kPointerMouse) && g_mouse_nodes[1] >= 0) {
+    const uint32_t state = mouse_state();
+    if (!(state & 1)) return nullptr;
+    auto* d = hid_service_for(kUsagePageGenericDesktop, kUsagePointer, true);
+    return d && d->publication == state && d->queue && d->notify_port ? d : nullptr;
+  }
+  return hid_service_for(kUsagePageGenericDesktop, kUsagePointer);
 }
 
 uint64_t now_ns() {
@@ -1930,7 +2170,7 @@ void wheel_from_host(HidService& d, float dy, float dx = 0.f) {
     HidScrollEventData e;
   } __attribute__((packed)) q{};
   q.h.timestamp = mach_time_of(d.input_time, 0);
-  q.h.sender = g_nodes[d.node].id;
+  q.h.sender = node_id(g_nodes[d.node], d.publication);
   q.h.event_count = 1;
   q.e.size = sizeof q.e;
   q.e.type = 6;  // scroll
@@ -2125,21 +2365,23 @@ void motion_properties(int node, const Request& rq) {
 }
 
 // Lock held. Motion from another connection must not release buttons held by this one.
-bool set_pointer_buttons(int source, uint32_t mask) {
-  for (auto it = g_pointer_buttons.begin(); it != g_pointer_buttons.end(); ++it) {
+uint32_t set_pointer_buttons(bool mouse, int source, uint32_t mask) {
+  auto& buttons = g_pointer_buttons[mouse];
+  for (auto it = buttons.begin(); it != buttons.end(); ++it) {
     if (it->source != source) continue;
+    const uint32_t previous = it->mask;
     if (mask) it->mask = mask;
-    else g_pointer_buttons.erase(it);
-    return true;
+    else buttons.erase(it);
+    return previous;
   }
-  if (mask) g_pointer_buttons.push_back({source, mask});
-  return false;
+  if (mask) buttons.push_back({source, mask});
+  return 0;
 }
 
 void pointer_from_host(HidService& d, double dx, double dy, uint64_t time_ns, bool absolute = false,
                        uint32_t tap = 0) {
-  uint32_t button_mask = tap | (g_trackpad.dragging ? 1u : 0u);
-  for (const auto& p : g_pointer_buttons) button_mask |= p.mask;
+  uint32_t button_mask = tap | (!d.mouse && g_trackpad.dragging ? 1u : 0u);
+  for (const auto& p : g_pointer_buttons[d.mouse]) button_mask |= p.mask;
   struct Child {
     HidEventHeader h;
     HidButtonEventData e;
@@ -2150,7 +2392,7 @@ void pointer_from_host(HidService& d, double dx, double dy, uint64_t time_ns, bo
     Child children[kPointerButtonCount];
   } __attribute__((packed)) q{};
   q.h.timestamp = mach_time_of(d.input_time, time_ns);
-  q.h.sender = g_nodes[d.node].id;
+  q.h.sender = node_id(g_nodes[d.node], d.publication);
   q.h.options = absolute ? kHidOptAbsolute : 0;
   q.h.event_count = 1;
   q.e.size = sizeof q.e;
@@ -2187,9 +2429,78 @@ void pointer_from_host(HidService& d, double dx, double dy, uint64_t time_ns, bo
   hid_enqueue(d, &q, sizeof q.h + sizeof q.e + n * sizeof(Child));
 }
 
+void queue_mouse_report(const hostlink::Input& in, uint32_t previous = 0, uint32_t buttons = 0) {
+  const bool wheel = in.kind == hostlink::Input::kWheel;
+  const bool absolute = !wheel && (in.b & hostlink::kPointerAbsolute);
+  if (!wheel && !absolute && previous == buttons) return;
+  // Do not coalesce across wheel events or button transitions.
+  if (absolute && !g_pending_mouse_reports.empty()) {
+    const MouseReport& last = g_pending_mouse_reports.back();
+    if (last.absolute && last.previous_buttons == last.buttons) g_pending_mouse_reports.pop_back();
+  }
+  if (g_pending_mouse_reports.size() == kPendingMouseReports) {
+    auto discard = std::find_if(g_pending_mouse_reports.begin(), g_pending_mouse_reports.end(),
+                                [](const MouseReport& report) { return report.previous_buttons == report.buttons; });
+    if (discard == g_pending_mouse_reports.end()) {
+      if (previous == buttons) return;
+      discard = g_pending_mouse_reports.begin();
+    }
+    g_pending_mouse_reports.erase(discard);
+  }
+  g_pending_mouse_reports.push_back({in.source, previous, buttons, absolute, wheel, in.x, in.y, in.time_ns});
+}
+
+void sync_mouse_reports(HidService& mouse) {
+  // Rewind each source to the first retained report, then replay the reports in order.
+  // A source that disconnected while the queue was unavailable has already been removed.
+  for (auto it = g_pending_mouse_reports.rbegin(); it != g_pending_mouse_reports.rend(); ++it)
+    if (!it->wheel) set_pointer_buttons(true, it->source, it->previous_buttons);
+  if (!g_pointer_buttons[true].empty()) {
+    const uint64_t time = g_pending_mouse_reports.empty() ? 0 : g_pending_mouse_reports.front().time_ns;
+    pointer_from_host(mouse, 0.0, 0.0, time);
+  }
+  for (const MouseReport& report : g_pending_mouse_reports) {
+    if (report.wheel) {
+      wheel_from_host(mouse, report.y, report.x);
+    } else {
+      set_pointer_buttons(true, report.source, report.buttons);
+      pointer_from_host(mouse, report.x, report.y, report.time_ns, report.absolute);
+    }
+  }
+  g_pending_mouse_reports.clear();
+}
+
+void report_mouse_source(int source, bool present, uint64_t time_ns) {
+  auto it = std::find(g_mouse_sources.begin(), g_mouse_sources.end(), source);
+  if (present) {
+    if (it != g_mouse_sources.end()) return;
+    g_mouse_sources.push_back(source);
+    if (g_mouse_sources.size() == 1) mouse_presence(true);
+    return;
+  }
+  if (it == g_mouse_sources.end()) return;
+  g_mouse_sources.erase(it);
+  std::erase_if(g_pending_mouse_reports, [source](const MouseReport& report) { return report.source == source; });
+  if (set_pointer_buttons(true, source, 0)) {
+    if (HidService* mouse = host_pointer(hostlink::kPointerMouse)) pointer_from_host(*mouse, 0.0, 0.0, time_ns);
+  }
+  if (g_mouse_sources.empty()) mouse_presence(false);
+}
+
 void input_from_host(const hostlink::Input& in) {
   std::lock_guard<std::mutex> hold(g_hid_lock);
+  if (in.kind == hostlink::Input::kMousePresent) {
+    if (g_mouse_nodes[1] < 0) return;
+    if (!in.a && g_mouse_sources.empty()) {
+      // A restarted panel server can inherit a published mouse without its old connections.
+      mouse_presence(false);
+    } else {
+      report_mouse_source(in.source, in.a != 0, in.time_ns);
+    }
+    return;
+  }
   if (in.kind == hostlink::Input::kDisconnected) {
+    report_mouse_source(in.source, false, in.time_ns);
     if (HidService* d = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen)) {
       for (uint32_t i = 0; i < 5; ++i) {
         auto& f = g_fingers[i];
@@ -2201,7 +2512,7 @@ void input_from_host(const hostlink::Input& in) {
       release = g_trackpad.dragging;
       g_trackpad = {};
     }
-    if (set_pointer_buttons(in.source, 0) || release) {
+    if (set_pointer_buttons(false, in.source, 0) || release) {
       if (HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer))
         pointer_from_host(*p, 0.0, 0.0, 0);
     }
@@ -2332,14 +2643,28 @@ void input_from_host(const hostlink::Input& in) {
     if (!d) d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl);
     if (d) enqueue_key(*d, page, usage, in.b != 0);
   } else if (in.kind == hostlink::Input::kPointer) {
-    if (HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer)) {
-      set_pointer_buttons(in.source, in.a & kPointerButtonMask);
-      pointer_from_host(*p, in.x, in.y, in.time_ns, (in.b & 1) != 0);
+    const bool mouse = (in.b & hostlink::kPointerMouse) && g_mouse_nodes[1] >= 0;
+    const bool absolute = in.b & hostlink::kPointerAbsolute;
+    HidService* p = host_pointer(in.b);
+    if (mouse) {
+      if (std::find(g_mouse_sources.begin(), g_mouse_sources.end(), in.source) == g_mouse_sources.end()) return;
+      const uint32_t buttons = in.a & kPointerButtonMask;
+      const uint32_t previous = set_pointer_buttons(true, in.source, buttons);
+      if (!p) queue_mouse_report(in, previous, buttons);
+    } else if (p) {
+      set_pointer_buttons(false, in.source, in.a & kPointerButtonMask);
     }
+    if (p) pointer_from_host(*p, in.x, in.y, in.time_ns, absolute);
   } else if (in.kind == hostlink::Input::kWheel) {
-    HidService* d = hid_service_for(kUsagePageGenericDesktop, kUsagePointer);
-    if (!d) d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl);
+    const bool mouse = (in.b & hostlink::kPointerMouse) && g_mouse_nodes[1] >= 0;
+    if (mouse && std::find(g_mouse_sources.begin(), g_mouse_sources.end(), in.source) == g_mouse_sources.end()) return;
+    HidService* d = host_pointer(in.b);
     if (d) wheel_from_host(*d, in.y, in.x);
+    else if (mouse) queue_mouse_report(in);
+    else if (!(in.b & hostlink::kPointerMouse)) {
+      if (HidService* consumer = hid_service_for(kUsagePageConsumer, kUsageConsumerControl))
+        wheel_from_host(*consumer, in.y, in.x);
+    }
   } else if (in.kind == hostlink::Input::kSensor) {
     for (const auto& m : kMotionSensors) {
       if (m.sensor != static_cast<int>(in.a)) continue;
@@ -2517,8 +2842,9 @@ uint64_t user_client_trap(const uint64_t* a) {
 bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
   load();
   Reader rd(rq);
-  int node = kind == Kobj::kIoObject ? static_cast<int>(rq.kobj_data) : -1;
-  if (node >= static_cast<int>(g_nodes.size())) node = -1;
+  const uint32_t publication = kind == Kobj::kIoObject ? rq.kobj_data >> 32 : 0;
+  const uint32_t index = static_cast<uint32_t>(rq.kobj_data);
+  const int node = kind == Kobj::kIoObject && index < g_nodes.size() ? static_cast<int>(index) : -1;
   Connection* const conn = kind == Kobj::kIoConnect ? g_conns.at(rq.kobj_data) : nullptr;
   Iterator* const iter = kind == Kobj::kIoIterator ? g_iters.at(rq.kobj_data) : nullptr;
   auto need_node = [&]() {
@@ -2554,12 +2880,14 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       return true;
     }
     case 2802: {  // io_iterator_next
-      int item = -1;
-      if (iter) {
+      uint64_t object = kNoRegistryObject;
+      if (kind == Kobj::kIoIterator && (rq.kobj_data & kMouseIterator)) {
+        object = next_mouse_match(rq.kobj_data);
+      } else if (iter) {
         const size_t i = iter->pos.fetch_add(1, std::memory_order_relaxed);
-        if (i < iter->items.size()) item = iter->items[i];
+        if (i < iter->items.size()) object = registry_object(iter->items[i], iter->publication);
       }
-      out.ports.push_back(object_port(item));
+      out.ports.push_back(object_port(object));
       return true;
     }
     case 2803:  // io_iterator_reset
@@ -2573,7 +2901,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       std::string ms = rq.id == 2844 ? rd.cstr() : rd.inband();
       Value m;
       if (!parse_matching(ms, &m)) { out.ret = kIOReturnBadArgument; return true; }
-      out.u32(matches(node, m) ? 1 : 0);
+      out.u32(matches(node, m, publication) ? 1 : 0);
       return true;
     }
     case 2873: case 2804: case 2880: case 2881: {
@@ -2581,28 +2909,59 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       std::string ms = (rq.id == 2873 || rq.id == 2804) ? rd.cstr() : rd.inband();
       Value m;
       if (!parse_matching(ms, &m)) { out.ret = kIOReturnBadArgument; return true; }
-      std::vector<int> found = match_all(m);
+      const uint32_t state = mouse_state();
+      std::vector<int> found = match_all(m, state);
       ILOG(kMissing, "IOKit match %s -> %zu", describe(m).c_str(), found.size());
-      if (rq.id == 2873 || rq.id == 2880) out.ports.push_back(object_port(found.empty() ? -1 : found[0]));
-      else out.ports.push_back(iterator_port(found));
+      if (found.empty()) out.ports.push_back(0);
+      else if (rq.id == 2873 || rq.id == 2880) out.ports.push_back(object_port(registry_object(found[0], state)));
+      else out.ports.push_back(iterator_port(std::move(found), state));
       return true;
     }
-    case 2883: case 2884: case 2849: case 2868: {  // io_service_add_notification(_bin, _64): current matches
+    case 2883: case 2884: case 2849: case 2868: {  // io_service_add_notification(_bin, _64)
       std::string type = rd.cstr();
       std::string ms = (rq.id == 2849 || rq.id == 2868) ? rd.cstr() : rd.inband();
+      uint32_t notification = 0;
+      if (type == "IOServiceFirstPublish" || type == "IOServicePublish") notification = kIOPublish;
+      if (type == "IOServiceFirstMatch" || type == "IOServiceMatched") notification = kIOMatched;
+      if (type == "IOServiceTerminate") notification = kIOTerminated;
       Value m;
       std::vector<int> found;
-      if (parse_matching(ms, &m) && (type == "IOServiceFirstPublish" || type == "IOServicePublish" ||
-                                     type == "IOServiceFirstMatch" || type == "IOServiceMatched"))
-        found = match_all(m);
+      uint32_t state = 0;
+      if (parse_matching(ms, &m) && notification) {
+        unsigned mouse_nodes = 0;
+        uint64_t refs[8] = {};
+        if (g_mouse_nodes[1] >= 0 && rq.nports == 1 && rd.references(refs, rq.id == 2884 || rq.id == 2868)) {
+          shm::Hold hold(g_mouse->lock);
+          state = g_mouse->state.load(std::memory_order_relaxed);
+          uint32_t only_publication = 0;
+          // Paths can name a mouse before it appears, but an ID names a particular publication.
+          for (int candidate : g_mouse_nodes) {
+            uint32_t matched_publication = 0;
+            if (candidate < 0 || !matches(candidate, m, state, &matched_publication)) continue;
+            mouse_nodes |= g_nodes[candidate].mouse;
+            only_publication |= matched_publication;
+          }
+          if (mouse_nodes) {
+            sweep_mouse_notices();
+            const uint64_t iterator = g_mouse->next_iterator++;
+            if (uint64_t key = ipc::io_matching_create(rq.ports[0], iterator)) {
+              if (notification != kIOTerminated) found = match_all(m, 0);
+              add_mouse_notice(key, iterator, notification, refs, mouse_nodes, only_publication, found);
+              out.ports.push_back(0);  // IPC transfers the initial notifier right.
+              out.reply_notifier = key;
+              return true;
+            }
+          }
+        }
+        state = mouse_state();
+        if (notification != kIOTerminated) found = match_all(m, state);
+      }
       ILOG(kMissing, "IOKit notification %s %s -> %zu", type.c_str(), describe(m).c_str(), found.size());
-      out.ports.push_back(iterator_port(found));
+      out.ports.push_back(iterator_port(std::move(found), state));
       return true;
     }
     case 2850: case 2869: {  // io_service_add_interest_notification(_64)(type, wake_port, reference)
-      // The notification object. Of the services here only the battery changes: its
-      // clients hear of every new reading. A null object reads as a failure
-      // (IORegisterForSystemPower's callers give up).
+      // Battery clients hear of new readings, and mouse clients hear when their service terminates.
       std::string type;
       uint64_t refs[8] = {};
       if (rq.nports != 1 || !rd.interest(type, refs, rq.id == 2869)) {
@@ -2623,14 +2982,26 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           return true;
         }
       }
+      if (node >= 0 && g_nodes[node].mouse && type == "IOGeneralInterest") {
+        shm::Hold hold(g_mouse->lock);
+        if (!(publication & 1) || mouse_state() != publication) { out.ret = kIOReturnNoDevice; return true; }
+        sweep_mouse_notices();
+        if (uint64_t key = ipc::io_interest_create(rq.ports[0], rq.kobj_data)) {
+          add_mouse_notice(key, 0, kIOInterest, refs, 0, publication, {});
+          out.ports.push_back(0);
+          out.reply_notifier = key;
+          return true;
+        }
+      }
       out.ports.push_back(iterator_port({}));
       return true;
     }
     case 2809: {  // io_registry_entry_from_path
       std::string p = rd.cstr();
-      int i = from_path(p);
+      const uint32_t state = mouse_state();
+      int i = from_path(p, state);
       ILOG(kMissing, "IOKit path %s -> %d", p.c_str(), i);
-      out.ports.push_back(object_port(i));
+      out.ports.push_back(object_port(registry_object(i, state)));
       return true;
     }
     case 2827:  // io_registry_get_root_entry
@@ -2655,7 +3026,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       std::string plane = rd.cstr();
       int parent = g_nodes[node].parent;
       if (parent < 0) { out.ret = kIOReturnNotFound; return true; }
-      std::vector<int> sib = children_in(parent, plane_bit(plane));
+      std::vector<int> sib = children_in(parent, plane_bit(plane), publication ? publication : mouse_state());
       size_t k = 0;
       while (k < sib.size() && sib[k] != node) ++k;
       char loc[16];
@@ -2675,30 +3046,31 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       return true;
     }
     case 2871:  // io_registry_entry_get_registry_entry_id
-      out.u64(node >= 0 ? g_nodes[node].id : 0);
+      out.u64(node >= 0 ? node_id(g_nodes[node], publication) : 0);
       return true;
     case 2813: case 2814: case 2833: case 2806: {
       // child / parent iterator (plane), create_iterator(plane, options), registry_create_iterator
       std::string plane = rd.cstr();
       int bit = plane_bit(plane);
       std::vector<int> items;
-      if (rq.id == 2813 && node >= 0) items = children_in(node, bit);
+      const uint32_t state = publication ? publication : mouse_state();
+      if (rq.id == 2813 && node >= 0) items = children_in(node, bit, state);
       if (rq.id == 2814 && node >= 0 && g_nodes[node].parent >= 0) items.push_back(g_nodes[node].parent);
       if (rq.id == 2833 || rq.id == 2806) {
         uint32_t options = rd.u32();
         int start = rq.id == 2806 ? (bit == 2 ? g_dt_root : 0) : node;
         if (start >= 0) {
-          std::vector<int> stack = children_in(start, bit);
+          std::vector<int> stack = children_in(start, bit, state);
           while (!stack.empty()) {
             int c = stack.front();
             stack.erase(stack.begin());
             items.push_back(c);
             if (options & 1)
-              for (int k : children_in(c, bit)) stack.push_back(k);
+              for (int k : children_in(c, bit, state)) stack.push_back(k);
           }
         }
       }
-      out.ports.push_back(iterator_port(items));
+      out.ports.push_back(iterator_port(std::move(items), state));
       return true;
     }
     case 2812: {  // io_registry_entry_get_property_bytes(name, dataCnt)
@@ -2854,29 +3226,53 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         out.ret = kIOReturnUnsupported;
         return true;
       }
-      // The event queue.
+      // A reattached mouse gets a fresh queue, even if the previous client is still closing.
       std::lock_guard<std::mutex> hold(g_hid_lock);
+      if (c.publication && c.publication != mouse_state()) { out.ret = kIOReturnNoDevice; return true; }
       HidService* h = hid_service(c.node);
-      if (!h->queue) {
+      uint32_t*& queue = c.publication ? c.mouse_queue : h->queue;
+      if (!queue) {
         uint64_t addr = 0;
         if (vm::map_anon(&addr, kHidQueueBytes, 0, 1 /*ANYWHERE*/, PROT_READ | PROT_WRITE) != 0) {
           out.ret = kIOReturnNoMemory;
           return true;
         }
-        h->queue = reinterpret_cast<uint32_t*>(addr);
-        h->queue[0] = kHidQueueSize;
+        queue = reinterpret_cast<uint32_t*>(addr);
+        queue[0] = kHidQueueSize;
       }
-      out.u64(reinterpret_cast<uint64_t>(h->queue));
+      if (h->notify_conn == rq.kobj_data && h->queue != queue) {
+        h->queue = queue;
+        sync_mouse_reports(*h);
+      }
+      out.u64(reinterpret_cast<uint64_t>(queue));
       out.u64(kHidQueueBytes);
       return true;
     }
-    case 2864:  // io_connect_unmap_memory_from_task: the queue stays (one client, one mapping)
-      if (conn) release_fast_path(*conn);
+    case 2864:  // io_connect_unmap_memory_from_task
+      if (conn) {
+        release_mouse_queue(*conn, rq.kobj_data);
+        release_fast_path(*conn);
+      }
       return true;
     case 2818: case 2867:  // io_connect_set_notification_port(_64)(type, port, reference)
       if (conn && conforms(g_nodes[conn->node], "IOHIDEventService")) {
         std::lock_guard<std::mutex> hold(g_hid_lock);
-        hid_service(conn->node)->notify_port = rq.nports ? rq.ports[0] : 0;
+        const Connection& c = *conn;
+        HidService* h = hid_service(c.node);
+        const uint32_t port = rq.nports ? rq.ports[0] : 0;
+        if (c.publication) {
+          if (c.publication != mouse_state()) { out.ret = port ? kIOReturnNoDevice : 0; return true; }
+          if (!port && h->notify_conn != rq.kobj_data) return true;
+          const bool new_queue = port && (h->notify_conn != rq.kobj_data || h->publication != c.publication);
+          if (new_queue) h->pointer_buttons = 0;
+          h->publication = c.publication;
+          h->queue = c.mouse_queue;
+          h->notify_conn = port ? rq.kobj_data : UINT64_MAX;
+          h->notify_port = port;
+          if (new_queue && h->queue) sync_mouse_reports(*h);
+        } else {
+          h->notify_port = port;
+        }
       }
       return true;
     case 2828: case 2821: case 2816: case 2832: case 2890: case 2851:
@@ -2889,6 +3285,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       }
       if (rq.id == 2816 && conn) {
         if (conforms(g_nodes[conn->node], gpu::kServiceClass)) gpu::close(conn->type);
+        release_mouse_queue(*conn, rq.kobj_data);
         release_fast_path(*conn);
       }
       if (rq.id == 2828 || rq.id == 2821) {
@@ -2907,6 +3304,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       return true;
     case 2862: {  // io_service_open_extended(owningTask, connect_type, ndr, properties)
       if (!need_node()) return true;
+      if (g_nodes[node].mouse && (!(publication & 1) || publication != mouse_state())) {
+        out.ret = kIOReturnNoDevice;
+        return true;
+      }
       uint32_t type = rd.u32();
       ILOG(kMissing, "IOServiceOpen %s type %u", g_nodes[node].cls.c_str(), type);
       if (conforms(g_nodes[node], gpu::kServiceClass) && type == gpu::kEventClient) {
@@ -2925,7 +3326,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         out.ret = kIOReturnUnsupported;
         return true;
       }
-      const uint64_t opened = g_conns.add(node, type);
+      const uint64_t opened = g_conns.add(node, type, publication);
       if (conforms(g_nodes[node], "IOHIDEventService") && type == kHidFastPathClientType) {
         const MotionSensor* m = motion_sensor_of(node);
         if (!m || m->sensor != hostlink::kDeviceMotion) { out.ret = kIOReturnUnsupported; return true; }
@@ -2940,8 +3341,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             g_button_reader = getpid();
           }
         }
-        hostlink::set_input_sink(input_from_host);
-        hostlink::start();
+        hostlink::start(input_from_host);
       }
       out.ports.push_back(ipc::kobject_port(Kobj::kIoConnect, opened));
       out.u32(0);  // result
@@ -2959,7 +3359,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       return true;
     }
     case 2817: {  // io_connect_get_service
-      if (conn) out.ports.push_back(object_port(conn->node));
+      if (conn) out.ports.push_back(object_port(registry_object(conn->node, conn->publication)));
       else out.ret = kIOReturnBadArgument;
       return true;
     }
@@ -3007,7 +3407,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         out.u64(0);  // ool_output_size
         return true;
       }
-      const Connection cn = *conn;
+      const Connection& cn = *conn;
       const std::string& cls = g_nodes[cn.node].cls;
       // So are the display's calls of a swap and a method of IOSurface's that is not here,
       // which the compositor calls four times a frame: seven calls a frame, a hundred and
@@ -3299,6 +3699,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
   (void)kIOReturnNoDevice;
 }
 
-void init() { g_latest_motion = shm::make<LatestMotion>(); }
+void init() {
+  g_latest_motion = shm::make<LatestMotion>();
+  g_mouse = new (shm::alloc(sizeof(MouseRegistry))) MouseRegistry();
+}
 
 }  // namespace idroid::iokit
