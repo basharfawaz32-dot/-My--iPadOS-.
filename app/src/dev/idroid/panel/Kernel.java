@@ -107,13 +107,17 @@ final class Kernel {
         cmd.add(ikernel);
         cmd.add("--root");
         cmd.add(new File(home, "root").getPath());
+        Device device = Device.current(c);
         cmd.add("--battery-socket");
         cmd.add(BatteryLink.socketPath(c).getPath());
         cmd.add("--torch-socket");
         cmd.add(TorchLink.socketPath(c).getPath());
+        if (device.ios()) {
+            cmd.add("--wifi-socket");
+            cmd.add(WifiLink.socketPath(c).getPath());
+        }
         GuestFiles.install(c, new File(home, "root"));  // the speaker's driver, the app installer, an 8-bit framebuffer
         // Hardware rendering, where the GPU's host starts.
-        Device device = Device.current(c);
         PhoneDisplay display = null;
         if (device == Device.PHONE) {
             android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
@@ -165,9 +169,9 @@ final class Kernel {
             // depends on timing: a Pixel 6 whose shared cache traps on few PAC instructions
             // aborts every time, the same phone kept busy does not. Without Core Animation's
             // asynchronous layers the path is not taken. Like the GPU's options this is a
-            // --guest-env: one of ikernel's 16, not given to the programs --only leaves out,
-            // and replaced by a later one of the same name in ikernel.args.
-            cmd.add("--guest-env");
+            // --system-env: one of ikernel's 16, given to every program whatever --only
+            // names, and replaced by a later one of the same name in ikernel.args.
+            cmd.add("--system-env");
             cmd.add("CA_DISABLE_ASYNCHRONOUS=1");
         }
         if (override == null && port != PanelLink.PORT) {
@@ -313,6 +317,7 @@ final class Kernel {
     static synchronized boolean switchTo(Context c, Device d) {
         if (process == null) panelPort = savedPort(c);
         if (!shutdown()) return false;
+        if (!d.ios()) WifiLink.stop();
         Device.select(c, d);
         return true;
     }
