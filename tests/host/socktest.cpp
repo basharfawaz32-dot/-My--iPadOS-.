@@ -25,7 +25,6 @@
 #include <initializer_list>
 #include <string>
 
-#include "../../kernel/bsd_aio.h"
 #include "../../kernel/gen/trap_names.inc"
 #include "../../kernel/commpage.h"
 #include "../../kernel/identity.h"
@@ -67,11 +66,6 @@ int resolve(const char* guest, bool, char* host_out, char*, const char*, bool) {
 namespace memobj {
 bool prepare_write(uint64_t, uint64_t) { return false; }
 }  // namespace memobj
-namespace bsd_aio {
-// No AIO jobs run in this standalone socket test.
-FdMutation::FdMutation(int) : locked_(false) {}
-FdMutation::~FdMutation() { (void)locked_; }
-}  // namespace bsd_aio
 namespace kevent {
 bool watch_network(int fd) {
   route_source = fd;
