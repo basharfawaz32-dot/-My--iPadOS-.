@@ -3074,15 +3074,14 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           swap.id = ids[0];
           for (int l = 1; l <= 4 && !swap.surface; ++l) {
             if (!ids[l]) continue;
+            if (identity::mac() && l == 2) continue;
             if (l > 1) {
-              // Skip small overlay/cursor layers (e.g. 128x128 HW cursor on layer 2) on
-              // cursor-only swaps so they do not replace the primary scanout surface.
+              // Skip small overlay/cursor layers so they do not replace the primary scanout surface.
               iosurface::Props lay;
               void* base = nullptr;
               if (!iosurface::hold(ids[l], &lay, &base)) continue;
-              const bool full = lay.width >= g_panel_width / 2 && lay.height >= g_panel_height / 2;
-              if (!full && !(identity::mac() && l == 2) &&
-                  !said_before(0xC0500000ull | (static_cast<uint64_t>(l) << 16) | lay.width)) {
+              const bool full = lay.width >= kPanelWidth / 2 && lay.height >= kPanelHeight / 2;
+              if (!full && !said_before(0xC0500000ull | (static_cast<uint64_t>(l) << 16) | lay.width)) {
                 logf("iokit: SwapEnd skipped overlay layer %d surf=%u (%lux%lu bpr=%lu)",
                      l, ids[l], (unsigned long)lay.width, (unsigned long)lay.height,
                      (unsigned long)lay.bytes_per_row);

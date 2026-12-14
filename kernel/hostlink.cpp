@@ -54,6 +54,7 @@ constexpr uint32_t kKeyMagic = 0x594b4449;    // 'IDKY'
 constexpr uint32_t kWheelMagic = 0x52434449;  // 'IDCR'
 constexpr uint32_t kTimeMagic = 0x4d544449;   // 'IDTM'
 constexpr uint32_t kNoPicturesMagic = 0x504e4449;  // 'IDNP'
+constexpr uint32_t kCursorOptInMagic = 0x55434449;  // 'IDCU'
 constexpr uint32_t kSensorRateMagic = 0x52534449;  // 'IDSR'
 constexpr uint32_t kSensorMagic = 0x4e534449;      // 'IDSN'
 constexpr uint32_t kDeviceMotionMagic = 0x4d444449;  // 'IDDM'
@@ -76,6 +77,7 @@ struct PanelClient {
   int fd;
   bool gone = false;  // its connection ended (under g_lock)
   bool host_shown = true;  // it takes the pictures the GPU's host shows itself too (under g_lock)
+  bool wants_cursor = false;  // opted into 'IDCB'/'IDCP' via 'IDCU' (under g_lock)
 };
 std::atomic<InputSink> g_sink{nullptr};
 std::atomic<bool> g_started{false};
@@ -165,6 +167,12 @@ void* touch_main(void* arg) {
     } else if (magic == kNoPicturesMagic) {
       pthread_mutex_lock(&g_lock);
       client->host_shown = w[0] == 0;
+      pthread_mutex_unlock(&g_lock);
+      continue;
+    } else if (magic == kCursorOptInMagic) {
+      pthread_mutex_lock(&g_lock);
+      client->wants_cursor = w[0] != 0;
+      pthread_cond_broadcast(&g_cond);
       pthread_mutex_unlock(&g_lock);
       continue;
     } else {
@@ -286,18 +294,47 @@ void* serve_client(void* arg) {
   while (true) {
     uint32_t hdr[4] = {};
     std::vector<uint8_t> cursor_copy;
+    bool gone = false;
+    bool power_changed = false;
+    int sensor = 0;
+    bool cursor_img = false;
+    bool cursor_pos_changed = false;
+
     pthread_mutex_lock(&g_lock);
-    while (!client.gone && g_changes == seen && sent_power == g_power && !sensor_changed() &&
-           (g_cursor_img_seq == 0 || sent_cursor_img == g_cursor_img_seq) &&
-           sent_cursor_pos == g_cursor_pos_seq)
-      pthread_cond_wait(&g_cond, &g_lock);
-    bool gone = client.gone;
-    bool power_changed = !gone && sent_power != g_power;
-    const int sensor = gone || power_changed ? 0 : sensor_changed();
-    const bool cursor_img = !gone && !power_changed && !sensor &&
-                            g_cursor_img_seq != 0 && sent_cursor_img != g_cursor_img_seq;
-    const bool cursor_pos_changed = !gone && !power_changed && !sensor && !cursor_img &&
-                                    sent_cursor_pos != g_cursor_pos_seq;
+    while (true) {
+      gone = client.gone;
+      power_changed = !gone && sent_power != g_power;
+      sensor = (gone || power_changed) ? 0 : sensor_changed();
+      cursor_img = !gone && !power_changed && !sensor && client.wants_cursor &&
+                   g_cursor_img_seq != 0 && sent_cursor_img != g_cursor_img_seq;
+      cursor_pos_changed = !gone && !power_changed && !sensor && !cursor_img &&
+                           client.wants_cursor && sent_cursor_pos != g_cursor_pos_seq;
+      if (gone || power_changed || sensor || cursor_img || cursor_pos_changed) break;
+
+      if (g_changes == seen) {
+        pthread_cond_wait(&g_cond, &g_lock);
+        continue;
+      }
+      if (!client.host_shown && g_changes - seen == g_host_changes - seen_host) {
+        seen = g_changes;
+        seen_host = g_host_changes;
+        continue;
+      }
+      const uint64_t now = now_ms();
+      const uint64_t gap = 1000 / kMaxFps;
+      if (now - scanned_at < gap) {
+        struct timespec until;
+        clock_gettime(CLOCK_REALTIME, &until);
+        const uint64_t rem_ns = (gap - (now - scanned_at)) * 1000000ULL;
+        until.tv_sec += static_cast<time_t>((until.tv_nsec + rem_ns) / 1000000000ULL);
+        until.tv_nsec = static_cast<long>((until.tv_nsec + rem_ns) % 1000000000ULL);
+        pthread_cond_timedwait(&g_cond, &g_lock, &until);
+        continue;
+      }
+      seen = g_changes;
+      seen_host = g_host_changes;
+      break;
+    }
     if (power_changed) {
       sent_power = g_power;
       hdr[0] = kPowerMagic;
@@ -334,17 +371,6 @@ void* serve_client(void* arg) {
         break;
       continue;
     }
-    // The picture changed. Not more often than the client can use.
-    uint64_t now = now_ms(), gap = 1000 / kMaxFps;
-    if (now - scanned_at < gap) usleep(static_cast<useconds_t>((gap - (now - scanned_at)) * 1000));
-    pthread_mutex_lock(&g_lock);
-    // Nothing to read for a client that takes none of the host's pictures, where every change
-    // since was one of those.
-    const bool skip = !client.host_shown && g_changes - seen == g_host_changes - seen_host;
-    seen = g_changes;  // changes from here on are another picture
-    seen_host = g_host_changes;
-    pthread_mutex_unlock(&g_lock);
-    if (skip) continue;
     scanned_at = now_ms();
     uint32_t w = 0, h = 0;
     uint64_t hash = scan(&out, &w, &h);

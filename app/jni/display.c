@@ -79,8 +79,7 @@ static int g_started;
 static float g_rate;      // the pictures a second the layer gets at most (0: not said)
 static float g_rate_set;  // what the layer was last told
 static ASurfaceControl* g_cursor_control;
-static AHardwareBuffer* g_cursor_buffers[2];
-static int g_cursor_buf_idx;
+static AHardwareBuffer* g_cursor_buffer;
 static uint32_t g_cursor_img_w, g_cursor_img_h;
 static int g_cursor_has_buffer;
 static int32_t g_cursor_x, g_cursor_y, g_cursor_w, g_cursor_h;
@@ -845,9 +844,9 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
         g_layer->control = control;
         g_layer->holds = 1;
         g_cursor_control = ASurfaceControl_create(new_parent, "iDroid cursor");
-        if (g_cursor_control && g_cursor_has_buffer && g_cursor_buffers[g_cursor_buf_idx]) {
+        if (g_cursor_control && g_cursor_has_buffer && g_cursor_buffer) {
           ASurfaceTransaction* ct = ASurfaceTransaction_create();
-          ASurfaceTransaction_setBuffer(ct, g_cursor_control, g_cursor_buffers[g_cursor_buf_idx], -1);
+          ASurfaceTransaction_setBuffer(ct, g_cursor_control, g_cursor_buffer, -1);
           ASurfaceTransaction_setBufferTransparency(ct, g_cursor_control,
                                                     ASURFACE_TRANSACTION_TRANSPARENCY_TRANSLUCENT);
           set_cursor_state(ct);
@@ -986,31 +985,19 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setCursorImage(
   jbyte* bytes = (*env)->GetByteArrayElements(env, rgba, NULL);
   if (!bytes) return;
 
-  pthread_mutex_lock(&g_lock);
-  const int next = g_cursor_buf_idx ^ 1;
-  AHardwareBuffer* buf = g_cursor_buffers[next];
-  if (buf) {
-    AHardwareBuffer_Desc cur = {0};
-    AHardwareBuffer_describe(buf, &cur);
-    if (cur.width != (uint32_t)width || cur.height != (uint32_t)height) {
-      AHardwareBuffer_release(buf);
-      buf = g_cursor_buffers[next] = NULL;
-    }
-  }
-  if (!buf) {
-    AHardwareBuffer_Desc desc = {
-        .width = (uint32_t)width,
-        .height = (uint32_t)height,
-        .layers = 1,
-        .format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM,
-        .usage = AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
-                 AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY,
-    };
-    if (AHardwareBuffer_allocate(&desc, &buf) != 0) buf = NULL;
-    g_cursor_buffers[next] = buf;
-  }
+  // Allocate a fresh buffer for each bitmap change so rapid cursor changes never overwrite
+  // a buffer SurfaceFlinger has not yet finished presenting.
+  AHardwareBuffer* buf = NULL;
+  AHardwareBuffer_Desc desc = {
+      .width = (uint32_t)width,
+      .height = (uint32_t)height,
+      .layers = 1,
+      .format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM,
+      .usage = AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
+               AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY,
+  };
   int copied = 0;
-  if (buf) {
+  if (AHardwareBuffer_allocate(&desc, &buf) == 0 && buf) {
     AHardwareBuffer_Desc info = {0};
     AHardwareBuffer_describe(buf, &info);
     void* mapped = NULL;
@@ -1026,24 +1013,30 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setCursorImage(
       AHardwareBuffer_unlock(buf, NULL);
       copied = 1;
     }
-  }
-  if (copied) {
-    g_cursor_buf_idx = next;
-    g_cursor_img_w = (uint32_t)width;
-    g_cursor_img_h = (uint32_t)height;
-    g_cursor_has_buffer = 1;
-    if (g_cursor_control) {
-      ASurfaceTransaction* t = ASurfaceTransaction_create();
-      ASurfaceTransaction_setBuffer(t, g_cursor_control, buf, -1);
-      ASurfaceTransaction_setBufferTransparency(t, g_cursor_control,
-                                                ASURFACE_TRANSACTION_TRANSPARENCY_TRANSLUCENT);
-      set_cursor_state(t);
-      ASurfaceTransaction_apply(t);
-      ASurfaceTransaction_delete(t);
+    if (!copied) {
+      AHardwareBuffer_release(buf);
+      buf = NULL;
     }
   }
-  pthread_mutex_unlock(&g_lock);
   (*env)->ReleaseByteArrayElements(env, rgba, bytes, JNI_ABORT);
+  if (!copied) return;
+
+  pthread_mutex_lock(&g_lock);
+  if (g_cursor_buffer) AHardwareBuffer_release(g_cursor_buffer);
+  g_cursor_buffer = buf;
+  g_cursor_img_w = (uint32_t)width;
+  g_cursor_img_h = (uint32_t)height;
+  g_cursor_has_buffer = 1;
+  if (g_cursor_control) {
+    ASurfaceTransaction* t = ASurfaceTransaction_create();
+    ASurfaceTransaction_setBuffer(t, g_cursor_control, buf, -1);
+    ASurfaceTransaction_setBufferTransparency(t, g_cursor_control,
+                                              ASURFACE_TRANSACTION_TRANSPARENCY_TRANSLUCENT);
+    set_cursor_state(t);
+    ASurfaceTransaction_apply(t);
+    ASurfaceTransaction_delete(t);
+  }
+  pthread_mutex_unlock(&g_lock);
 }
 
 JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setCursorPos(
