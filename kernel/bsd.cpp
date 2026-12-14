@@ -232,6 +232,28 @@ Sys open_haptic(int flags) {
   return host(fd);
 }
 
+// 客体进程共享宿主 UID。两条管道放在客体根目录外，只让 iPhone 音频服务打开。
+Sys open_microphone(int dflags, bool demand) {
+  // 需求端保留读端，即使面板暂时失焦也能打开。录音数据始终只读。
+  const int mode = demand ? d::O_RDWR_ : d::O_RDONLY_;
+  if (!identity::phone() || strcmp(g_exe_path, "/usr/libexec/audiomxd") ||
+      dflags != (mode | d::O_NONBLOCK_ | d::O_CLOEXEC_))
+    return Sys::fail(d::EACCES_);
+  char fifo[path::kMax];
+  if (snprintf(fifo, sizeof fifo, "%s/../%s", path::root(), demand ? "mic-demand.fifo" : "mic-pcm.fifo") >=
+      static_cast<int>(sizeof fifo))
+    return Sys::fail(d::ENAMETOOLONG_);
+  int fd = open(fifo, (demand ? O_RDWR : O_RDONLY) | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0) return host(fd);
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISFIFO(st.st_mode) || st.st_uid != getuid() ||
+      (st.st_mode & 07777) != 0600 || st.st_nlink != 1) {
+    close(fd);
+    return Sys::fail(d::EACCES_);
+  }
+  return host(fd);
+}
+
 Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   const char* gpth = gstr(p);
   if (!gpth) return Sys::fail(d::EFAULT_);
@@ -298,6 +320,8 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   if (!strcmp(host_path, "/dev/idroid-camera-front-stream")) return open_camera(lflags, 7);
   if (!strcmp(host_path, "/dev/idroid-camera-ultrawide-stream")) return open_camera(lflags, 6);
   if (!strcmp(host_path, "/dev/idroid-haptic")) return open_haptic(lflags);
+  if (!strcmp(host_path, "/dev/idroid-mic-pcm")) return open_microphone(dflags, false);
+  if (!strcmp(host_path, "/dev/idroid-mic-demand")) return open_microphone(dflags, true);
   if (!strcmp(host_path, hostlink::kAudioDevice)) {
     // The speaker is the audio server's alone: the volume link's owner is whoever holds it,
     // so nothing else may hold it first. On macOS 15+, CoreAudio hosts third-party HAL plug-ins

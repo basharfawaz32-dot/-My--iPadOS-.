@@ -1,0 +1,8 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="mic_input">マイク</string>
+    <string name="mic_disabled">オフ · タップして iOS にマイクの使用を許可します</string>
+    <string name="mic_enabled">オン · iDroid にフォーカスがあるときのみ使用できます</string>
+    <string name="mic_off">マイクはオフです。iDroid の設定でオンにしてください。</string>
+    <string name="mic_revoked">オンですが、録音の権限がありません。タップしてオフにします。</string>
+</resources>
