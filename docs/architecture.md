@@ -198,6 +198,10 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   right edge is Android's for this, so an iOS app's own swipe from that edge (Safari's
   forward) does not reach it. The optional Back-to-Home setting also sends Android's
   left-edge Back to Home; the floating menu's explicit Back action remains an iOS back swipe.
+  macOS uses native touchscreen input by default, including app-supported multi-finger
+  gestures. **Settings → macOS touch input** can switch to **Trackpad** without rebooting.
+  When macOS is shown on an external display, the device running the app acts as a trackpad
+  regardless of this setting.
 - **Motion sensors (`MotionSensors.java`).** Android's accelerometer, gyroscope and
   magnetometer, each turned on while iOS wants it (CMMotionManager's updates, through the
   sensors' HID services in `backboardd`) at the rate it asks for; samples go over the panel

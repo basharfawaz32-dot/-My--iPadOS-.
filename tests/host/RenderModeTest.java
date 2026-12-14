@@ -23,12 +23,23 @@ public final class RenderModeTest {
         order(TURNIP, true, false, TURNIP);
         order(TURNIP, false, true);
         order(CPU, true, true);
+        expect(Arrays.asList(PANVK, SYSTEM, TURNIP), AUTO.driverOrder(true, true, PANVK));
+        expect(Arrays.asList(SYSTEM, TURNIP, PANVK), AUTO.driverOrder(true, true, SYSTEM));
+        expect(Arrays.asList(SYSTEM, PANVK), AUTO.driverOrder(false, true, TURNIP));
+        expect(Arrays.asList(TURNIP), TURNIP.driverOrder(true, true, PANVK));
+        expect(Arrays.asList(), TURNIP.driverOrder(false, true, PANVK));
+        expect(Arrays.asList(SYSTEM), SYSTEM.driverOrder(true, true, PANVK));
+        expect(Arrays.asList(PANVK), PANVK.driverOrder(true, true, TURNIP));
+        expect(Arrays.asList(), PANVK.driverOrder(true, false, TURNIP));
         expect(true, TURNIP.matchesLoader(true, false));
         expect(false, TURNIP.matchesLoader(false, true));
         expect(false, TURNIP.matchesLoader(false, false));
         expect(false, TURNIP.matchesLoader(true, true));
         expect(true, SYSTEM.matchesLoader(false, false));
         expect(false, SYSTEM.matchesLoader(true, false));
+        expect(true, PANVK.matchesLoader(true, false));
+        expect(false, PANVK.matchesLoader(false, false));
+        expect(false, PANVK.matchesLoader(true, true));
         System.out.println("RenderModeTest passed");
     }
 
