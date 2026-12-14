@@ -1,0 +1,13 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="nav_customize">ナビゲーションをカスタマイズ</string>
+    <string name="nav_customize_detail">フローティングボタンの大きさと不透明度、各メニューの項目を変更します。</string>
+    <string name="nav_editor_size">ボタンの大きさ · %1$d dp</string>
+    <string name="nav_editor_opacity">不透明度 · %1$d%%</string>
+    <string name="nav_editor_hint">タップして項目を変更できます。「その他」と「再起動」の位置は固定です。</string>
+    <string name="nav_editor_primary">メインメニュー</string>
+    <string name="nav_editor_tools">その他の操作</string>
+    <string name="nav_editor_choose">操作を選択</string>
+    <string name="nav_editor_reset">初期設定に戻す</string>
+    <string name="nav_editor_save">保存</string>
+</resources>

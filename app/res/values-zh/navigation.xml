@@ -15,10 +15,15 @@
     <string name="nav_enable_assist">开启 iOS 原生悬浮球</string>
     <string name="nav_control_hint">轻点打开控制中心，长按打开通知中心</string>
     <string name="nav_title">客体快捷操作</string>
-    <string name="nav_detail">辅助触控、Wi-Fi、定位及客体控制</string>
-    <string name="nav_button">快捷操作悬浮球</string>
+    <string name="nav_detail">打开一次相同的菜单，关闭悬浮按钮后也能使用。</string>
+    <string name="nav_button">悬浮导航按钮</string>
     <string name="nav_button_detail">轻点打开快捷操作，长按回到 iOS 主屏幕，拖动调整位置。</string>
     <string name="nav_confirm_restart">重新启动当前 iOS 客体？</string>
-    <string name="nav_back">返回</string>
+    <string name="nav_back">返回上一页</string>
+    <string name="nav_home">回到 iOS 主屏幕</string>
     <string name="nav_switcher">多任务</string>
+    <string name="nav_more">更多快捷设置</string>
+    <string name="nav_notifications">通知中心</string>
+    <string name="nav_location_on">iOS 定位服务已开启，轻点打开设置</string>
+    <string name="nav_location_off">iOS 定位服务已关闭，轻点打开设置</string>
 </resources>

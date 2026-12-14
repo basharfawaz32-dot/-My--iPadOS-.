@@ -1,0 +1,17 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="44dp" android:height="44dp" android:viewportWidth="44" android:viewportHeight="44">
+    <path android:strokeColor="#88FFFFFF" android:strokeWidth="0.9"
+        android:pathData="M22,2a20,20 0,1 1,0 40a20,20 0,1 1,0 -40z">
+        <aapt:attr name="android:fillColor">
+            <gradient android:type="linear" android:startX="8" android:startY="4"
+                android:endX="35" android:endY="41" android:startColor="#CF626B77"
+                android:centerColor="#CA424956" android:endColor="#DD20232B"/>
+        </aapt:attr>
+    </path>
+    <path android:strokeColor="#9AFFFFFF" android:strokeWidth="0.8" android:strokeLineCap="round"
+        android:pathData="M7,12 Q13,2 25,3" />
+    <path android:fillColor="#FFFFFFFF"
+        android:pathData="M18,15a2.5,2.5 0,1 1,0 5a2.5,2.5 0,1 1,0 -5z M26,15a2.5,2.5 0,1 1,0 5a2.5,2.5 0,1 1,0 -5z M18,24a2.5,2.5 0,1 1,0 5a2.5,2.5 0,1 1,0 -5z M26,24a2.5,2.5 0,1 1,0 5a2.5,2.5 0,1 1,0 -5z"/>
+</vector>

@@ -276,13 +276,15 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
       return Sys::fail(d::EACCES_);
     return host(open(fifo, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | (lflags & O_NONBLOCK)));
   }
-  // Android creates a fresh report for one confirmed check. Never open a guest-provided
+  // Android creates a fresh report for each request. Never open a guest-provided
   // path, create the file here, or allow later writes to follow a replacement.
-  if (!strcmp(host_path, "/dev/idroid-network-report")) {
+  bool location_report = !strcmp(host_path, "/dev/idroid-location-report");
+  if (location_report || !strcmp(host_path, "/dev/idroid-network-report")) {
     if (strcmp(g_exe_path, "/usr/libexec/idroid-installd") || (lflags & O_ACCMODE) != O_WRONLY)
       return Sys::fail(d::EACCES_);
     char file[path::kMax];
-    if (snprintf(file, sizeof file, "%s/../network-check.report", path::root()) >= static_cast<int>(sizeof file))
+    const char* report = location_report ? "location-status.report" : "network-check.report";
+    if (snprintf(file, sizeof file, "%s/../%s", path::root(), report) >= static_cast<int>(sizeof file))
       return Sys::fail(d::ENAMETOOLONG_);
     int fd = open(file, O_WRONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) return host(fd);

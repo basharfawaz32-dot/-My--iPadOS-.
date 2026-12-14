@@ -1,0 +1,13 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="category_navigation">ナビゲーション</string>
+    <string name="category_navigation_detail">フローティングボタンとクイックアクション</string>
+    <string name="category_apps">アプリ</string>
+    <string name="category_apps_detail">IPA のインストール、履歴、クリップボード</string>
+    <string name="category_apps_pad">IPA のインストールと履歴</string>
+    <string name="category_display">画面とグラフィックス</string>
+    <string name="category_display_detail">明るさ、リフレッシュレート、描画設定</string>
+    <string name="category_support">診断とサポート</string>
+    <string name="category_support_ios">ネットワーク、起動、ログ、問題の報告</string>
+    <string name="category_support_detail">起動、ログ、問題の報告</string>
+</resources>

@@ -3,7 +3,6 @@ package dev.idroid.panel;
 
 import android.content.Context;
 import android.content.SharedPreferences;
-import android.graphics.drawable.Drawable;
 import android.os.Build;
 import android.view.DisplayCutout;
 import android.view.MotionEvent;
@@ -18,6 +17,11 @@ import android.widget.ImageButton;
 final class QuickButton extends FrameLayout {
     static final String ENABLED = "quick-actions-button";
     private static final String RIGHT = "quick-actions-right", HEIGHT = "quick-actions-height";
+
+    static boolean enabled(SharedPreferences prefs) {
+        return prefs.getBoolean(ENABLED, true);
+    }
+
     private final SharedPreferences prefs;
     private final ImageButton button;
     private final int margin, slop;
@@ -25,7 +29,7 @@ final class QuickButton extends FrameLayout {
     private float height, downX, downY;
     private int startX, startY, x, y;
 
-    QuickButton(Context context, SharedPreferences prefs, Drawable background, Runnable show, Runnable home) {
+    QuickButton(Context context, SharedPreferences prefs, Runnable show, Runnable home) {
         super(context);
         this.prefs = prefs;
         right = prefs.getBoolean(RIGHT, true);
@@ -34,16 +38,32 @@ final class QuickButton extends FrameLayout {
         margin = Math.round(12 * density);
         slop = ViewConfiguration.get(context).getScaledTouchSlop();
         button = new ImageButton(context);
-        button.setBackground(background);
-        button.setImageResource(R.drawable.nav_assist);
-        button.setScaleType(ImageButton.ScaleType.CENTER);
+        button.setBackground(null);
+        button.setPadding(0, 0, 0, 0);
+        button.setImageResource(R.drawable.quick_button);
+        button.setScaleType(ImageButton.ScaleType.FIT_CENTER);
         button.setContentDescription(context.getString(R.string.nav_title));
         button.setOnClickListener(v -> show.run());
         button.setOnLongClickListener(v -> { home.run(); return true; });
         button.setOnTouchListener(this::touch);
-        int size = Math.round(48 * density);
-        addView(button, size, size);
+        addView(button);
     }
+
+    void apply(QuickLayout layout) {
+        // 缩小图案时仍保留至少 48dp 的点击范围，保持默认的 44dp 玻璃图案。
+        float density = getResources().getDisplayMetrics().density;
+        int size = Math.round(Math.max(48, layout.size) * density);
+        int pad = Math.round((Math.max(48, layout.size) - layout.size + 4) * density / 2);
+        button.setPadding(pad, pad, pad, pad);
+        button.setAlpha(layout.opacity / 100f);
+        LayoutParams lp = (LayoutParams)button.getLayoutParams();
+        if (lp.width != size || lp.height != size) {
+            lp.width = lp.height = size;
+            button.setLayoutParams(lp);
+        }
+    }
+
+    View anchor() { return button; }
 
     void attach(ViewGroup parent) {
         // 和 iPad 缩放按钮一样，第一指所在的视图接收整组手势，防止第二指抢走触摸。

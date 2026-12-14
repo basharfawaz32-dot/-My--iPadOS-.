@@ -38,6 +38,19 @@ final class Locales {
         // The region and format locale is the first of the user's languages: Locale.getDefault()
         // can be a later one, the first this app has resources for.
         LocaleList all = LocaleList.getDefault();
+        Context clock = c;
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            // 应用单独选语言只改变菜单，不能让 fwprep 覆盖 iOS 里选好的语言、地区和键盘。
+            android.app.LocaleManager manager = c.getSystemService(android.app.LocaleManager.class);
+            LocaleList system = manager != null ? manager.getSystemLocales() : LocaleList.getEmptyLocaleList();
+            if (!system.isEmpty()) {
+                all = system;
+                // 用户没指定 12/24 小时制时 Android 根据上下文语言推断。
+                Configuration config = new Configuration();
+                config.setLocales(system);
+                clock = c.createConfigurationContext(config);
+            }
+        }
         Locale l = all.isEmpty() ? Locale.getDefault() : all.get(0);
         cmd.add("-locale");
         cmd.add(iosLocale(l));
@@ -65,7 +78,7 @@ final class Locales {
             }
         }
         cmd.add("-hour24");
-        cmd.add(DateFormat.is24HourFormat(c) ? "yes" : "no");
+        cmd.add(DateFormat.is24HourFormat(clock) ? "yes" : "no");
         int night = c.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
         if (night != Configuration.UI_MODE_NIGHT_UNDEFINED) {
             cmd.add("-dark");

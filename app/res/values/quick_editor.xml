@@ -1,0 +1,13 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="nav_customize">Customize navigation</string>
+    <string name="nav_customize_detail">Adjust the floating button and choose shortcuts for both menus.</string>
+    <string name="nav_editor_size">Button size · %1$d dp</string>
+    <string name="nav_editor_opacity">Opacity · %1$d%%</string>
+    <string name="nav_editor_hint">Tap a shortcut to replace it. More and Restart stay in place.</string>
+    <string name="nav_editor_primary">Main menu</string>
+    <string name="nav_editor_tools">More actions</string>
+    <string name="nav_editor_choose">Choose a shortcut</string>
+    <string name="nav_editor_reset">Restore defaults</string>
+    <string name="nav_editor_save">Save</string>
+</resources>

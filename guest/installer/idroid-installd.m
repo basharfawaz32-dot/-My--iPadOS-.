@@ -25,6 +25,7 @@
 // Apple logo boot screen gone): it writes kHomeReady, which the app watches (HomeReady.java)
 // to end its boot animation. The app removes the file before it boots iOS.
 #import <CoreFoundation/CoreFoundation.h>
+#import <CoreLocation/CLLocationManager.h>
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -475,8 +476,43 @@ static void scan(void) {
   }
 }
 
+// 只查询全局定位开关，不创建定位会话。先固定本次的报告文件，迟到的结果不能写进下一次查询。
+static void reportLocationStatus(void) {
+  int fd = open("/dev/idroid-location-report", O_WRONLY | O_CLOEXEC);
+  if (fd < 0) return;
+  static dispatch_semaphore_t idle;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{ idle = dispatch_semaphore_create(1); });
+  if (dispatch_semaphore_wait(idle, DISPATCH_TIME_NOW)) {
+    write(fd, "?", 1);
+    close(fd);
+    return;
+  }
+  // A slow locationd must not stall the quick actions FIFO or queue more queries.
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    @autoreleasepool {
+      char status = '?';
+      @try {
+        static dispatch_once_t load;
+        dispatch_once(&load, ^{
+          dlopen("/System/Library/Frameworks/CoreLocation.framework/CoreLocation", RTLD_LAZY);
+        });
+        Class manager = NSClassFromString(@"CLLocationManager");
+        if ([manager respondsToSelector:@selector(locationServicesEnabled)])
+          status = [manager locationServicesEnabled] ? '1' : '0';
+      } @catch (NSException *ignored) {
+        // A missing or unavailable service is unknown.
+      }
+      write(fd, &status, 1);
+      close(fd);
+      dispatch_semaphore_signal(idle);
+    }
+  });
+}
+
 // Only fixed actions and Settings pages are accepted.
 static void runAction(char command) {
+  if (command == 'S') { reportLocationStatus(); return; }
   if (command == 'D') { checkNetwork(); return; }
   if (command == 'C' || command == 'N') {
     // SpringBoard presents these in the current interface orientation, without touching the app.

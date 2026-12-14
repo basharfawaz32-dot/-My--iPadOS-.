@@ -574,8 +574,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private void cancelContacts(long now) {
         endFling();
         if (link == null) return;
+        if (backHeld()) {
+            link.touch(now, backFinger, PanelLink.CANCEL, backX, backY, false);
+            pointerOfFinger[backFinger] = -1;
+            backFinger = -1;
+        }
         for (int f = 0; f < MAX_FINGERS; f++) {
-            if (pointerOfFinger[f] < 0) continue;  // free, or the back gesture's own
+            if (pointerOfFinger[f] < 0) continue;
             link.touch(now, f, PanelLink.CANCEL, fingerX[f], fingerY[f], relativeTouch);
             pointerOfFinger[f] = -1;
         }
@@ -1200,7 +1205,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (pointerOfFinger[f] == pointerId) return f;
         if (assign)
             for (int f = 0; f < MAX_FINGERS; ++f)
-                if (pointerOfFinger[f] < 0) {
+                if (pointerOfFinger[f] == -1) {  // SYNTHETIC 仍是正在滑动的手指。
                     pointerOfFinger[f] = pointerId;
                     return f;
                 }
@@ -1277,8 +1282,20 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private static final int BACK_END_STEPS = 4;
     private static final long BACK_END_STEP_MS = 12;
     private int backFinger = -1;       // main thread: the slot of the swipe under way
+    private int backSequence;
     private boolean backEnding;        // main thread: it is moving to its end
     private float backX, backY;        // where it is on the panel, 0..1
+
+    boolean quickBack() {
+        if (!showsIos() || backHeld()) return false;
+        for (int id : pointerOfFinger) if (id != -1) return false;
+        RectF bounds = new RectF();
+        screen(bounds);
+        if (bounds.isEmpty() || !backStart(bounds.left, bounds.centerY())) return false;
+        // 快捷操作没有系统手势的前半程，需要完整滑过屏幕，再单独抬指。
+        finishBack(true, 16, 16, 8);
+        return true;
+    }
 
     /**
      * A back gesture begins from the left or the right edge, the finger at (touchX, touchY)
@@ -1286,11 +1303,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      */
     boolean backStart(float touchX, float touchY) {
         if (!showsIos()) return false;
-        if (backFinger >= 0) return true;  // the last one is still ending
+        if (backHeld()) return true;  // the last one is still ending
         endFling();
         int f = fingerOf(SYNTHETIC, true);
         if (f < 0) return true;  // every finger down
         backFinger = f;
+        ++backSequence;
         backEnding = false;
         backX = 0f;
         backY = panelY(touchY);
@@ -1317,35 +1335,41 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      * goes back to the edge, and the page with it.
      */
     void backEnd(boolean commit) {
+        finishBack(commit, BACK_END_STEPS, BACK_END_STEP_MS, 0);
+    }
+
+    private void finishBack(boolean commit, int steps, long interval, long releaseDelay) {
         if (!backHeld() || backEnding) return;
         backEnding = true;
-        final int f = backFinger;
+        // 取消后同一触点可能被下一次返回复用，旧回调不能继续移动或释放它。
+        final int f = backFinger, sequence = backSequence;
         final float from = backX, to = commit ? Math.max(backX, BACK_COMMIT_X) : 0f;
-        for (int s = 1; s <= BACK_END_STEPS; ++s) {
+        for (int s = 1; s <= steps; ++s) {
             final int step = s;
             postDelayed(() -> {
-                if (backFinger != f || !backHeld()) return;
-                backX = from + (to - from) * step / BACK_END_STEPS;
+                if (sequence != backSequence || !backHeld()) return;
+                backX = from + (to - from) * step / steps;
                 link.touch(0, f, PanelLink.MOVE, backX, backY, false);
-                if (step == BACK_END_STEPS) {
-                    link.touch(0, f, PanelLink.UP, backX, backY, false);
-                    pointerOfFinger[f] = -1;
-                    backFinger = -1;
-                }
-            }, s * BACK_END_STEP_MS);
+            }, s * interval);
         }
+        postDelayed(() -> {
+            if (sequence != backSequence || !backHeld()) return;
+            link.touch(0, f, PanelLink.UP, backX, backY, false);
+            pointerOfFinger[f] = -1;
+            backFinger = -1;
+        }, steps * interval + releaseDelay);
     }
 
     // Use a pointer outside Android's ID range so cancelTouches() also releases this swipe.
     private int switcherPointer = 32;
 
-    void appSwitcher() {
-        if (!showsIos()) return;
-        for (int pointer : pointerOfFinger) if (pointer != -1) return;
+    boolean appSwitcher() {
+        if (!showsIos()) return false;
+        for (int pointer : pointerOfFinger) if (pointer != -1) return false;
         endFling();
         final int id = ++switcherPointer;
         final int f = fingerOf(id, true);
-        if (f < 0) return;
+        if (f < 0) return false;
         fingerX[f] = 0.5f;
         fingerY[f] = 1f;
         link.touch(System.nanoTime(), f, PanelLink.DOWN, fingerX[f], fingerY[f], false);
@@ -1363,12 +1387,14 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             link.touch(System.nanoTime(), f, PanelLink.UP, fingerX[f], fingerY[f], false);
             pointerOfFinger[f] = -1;
         }, 28 * 16L + 300);
+        return true;
     }
 
-    void home() {
-        if (!showsIos()) return;
+    boolean home() {
+        if (!showsIos()) return false;
         link.key(PanelLink.USAGE_HOME, true);
         link.key(PanelLink.USAGE_HOME, false);
+        return true;
     }
 
     /** iOS is on the panel, to take a back gesture. */

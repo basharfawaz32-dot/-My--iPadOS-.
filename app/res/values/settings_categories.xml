@@ -1,0 +1,13 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="category_navigation">Navigation</string>
+    <string name="category_navigation_detail">Floating button and guest quick actions</string>
+    <string name="category_apps">Apps</string>
+    <string name="category_apps_detail">Install IPAs, installation history and clipboard</string>
+    <string name="category_apps_pad">Install IPAs and view installation history</string>
+    <string name="category_display">Display and graphics</string>
+    <string name="category_display_detail">Brightness, refresh rate and rendering</string>
+    <string name="category_support">Diagnostics and support</string>
+    <string name="category_support_ios">Network, startup, logs and feedback</string>
+    <string name="category_support_detail">Startup, logs and feedback</string>
+</resources>

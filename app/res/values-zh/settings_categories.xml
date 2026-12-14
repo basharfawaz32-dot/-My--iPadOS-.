@@ -1,0 +1,13 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="category_navigation">导航与手势</string>
+    <string name="category_navigation_detail">悬浮球与客体快捷操作</string>
+    <string name="category_apps">应用</string>
+    <string name="category_apps_detail">安装 IPA、安装记录和剪贴板</string>
+    <string name="category_apps_pad">安装 IPA 和查看安装记录</string>
+    <string name="category_display">显示与图形</string>
+    <string name="category_display_detail">亮度、刷新率和渲染设置</string>
+    <string name="category_support">诊断与反馈</string>
+    <string name="category_support_ios">网络、启动、日志和问题反馈</string>
+    <string name="category_support_detail">启动、日志和问题反馈</string>
+</resources>
