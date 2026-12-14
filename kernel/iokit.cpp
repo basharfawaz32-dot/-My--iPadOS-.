@@ -1353,12 +1353,30 @@ void front_unlock() {
 // so the panel link has nothing to read of it.
 std::atomic<bool> g_front_on_host{false};
 
+// Debug-only counters reported by --log frames. They describe the display hand-off without
+// changing its ordering or buffer lifetime. This is intentionally instrumentation first: the
+// experimental branch must tell us whether cross-process composition is submitting redundant
+// surfaces before we try to coalesce or drop anything.
+struct PresentStats {
+  uint64_t calls = 0;
+  uint64_t same_surface = 0;
+  uint64_t surface_changes = 0;
+  uint64_t host_attempts = 0;
+  uint64_t host_shown = 0;
+  uint64_t host_copies = 0;
+};
+PresentStats g_present_stats;
+
 // `*copied` (with by_host): the host's display holds the picture in a buffer of its own, and
 // reads the surface no more. `since_ns` (with by_host): when the compositor gave the swap, which
 // the host times its part of the frame from (kernel/gpu_link.h's kPresent).
 void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* copied = nullptr,
              uint64_t since_ns = 0) {
   if (copied) *copied = false;
+  ++g_present_stats.calls;
+  if (surface_id == g_front.id) ++g_present_stats.same_surface;
+  else ++g_present_stats.surface_changes;
+  if (by_host) ++g_present_stats.host_attempts;
   if (surface_id != g_front.id) {
     iosurface::Props lay;
     void* base = nullptr;
@@ -1399,6 +1417,8 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* 
   // The GPU's picture, where the host shows those: the surface's pages are not read at all.
   const uint64_t period_ns = hostlink::g_refresh_hz > 0 ? 1000000000ull / hostlink::g_refresh_hz : 0;
   const bool on_host = by_host && gpu::present_surface(surface_id, copied, since_ns, period_ns);
+  if (on_host) ++g_present_stats.host_shown;
+  if (on_host && copied && *copied) ++g_present_stats.host_copies;
   g_front_on_host.store(on_host);
   if (!on_host) hostlink::changed();
 }
@@ -1460,10 +1480,15 @@ void frames_note(uint64_t taken_ms, uint64_t queued_ms) {
                          (unsigned long long)(now - queued_ms));
   last_queued = queued_ms, last_shown = now;
   if (now - since < 1000) return;
-  logf("frames: %llu swaps in %llu ms; behind others %llu ms, for the picture %llu ms each (longest %llu);%s",
+  logf("frames: %llu swaps in %llu ms; behind others %llu ms, for the picture %llu ms each (longest %llu);"
+       " presents=%llu same_surface=%llu surface_changes=%llu host_attempts=%llu host_shown=%llu host_copies=%llu;%s",
        (unsigned long long)shown, (unsigned long long)(now - since), (unsigned long long)(queued / shown),
-       (unsigned long long)(waited / shown), (unsigned long long)longest, each);
+       (unsigned long long)(waited / shown), (unsigned long long)longest,
+       (unsigned long long)g_present_stats.calls, (unsigned long long)g_present_stats.same_surface,
+       (unsigned long long)g_present_stats.surface_changes, (unsigned long long)g_present_stats.host_attempts,
+       (unsigned long long)g_present_stats.host_shown, (unsigned long long)g_present_stats.host_copies, each);
   each_len = 0, each[0] = 0;
+  g_present_stats = {};
   since = now, shown = queued = waited = longest = 0;
 }
 

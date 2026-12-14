@@ -830,6 +830,13 @@ bool present_surface(uint32_t surface, bool* copied, uint64_t since_ns, uint64_t
   uint64_t out = 0;
   const bool shown = display_call(gpulink::kPresent, {surface, since_ns, period_ns}, &out) == 0;
   if (copied) *copied = shown && out == 1;
+  if (log_on(Log::kFrames)) {
+    const char* base = strrchr(g_exe_path, '/');
+    logf("gpu: %s present surface %u -> %s, host_copy=%s, since=%llu, period=%llu",
+         base ? base + 1 : g_exe_path, surface, shown ? "shown" : "rejected",
+         shown && out == 1 ? "yes" : "no", (unsigned long long)since_ns,
+         (unsigned long long)period_ns);
+  }
   return shown;
 }
 

@@ -1,0 +1,78 @@
+# Builds the cross-process composition experiment APK.
+# This workflow is manual because the generated APK must be installed and tested on a phone.
+name: Cross-process composition experiment
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "macOS runner label with Xcode and Android NDK 29"
+        required: true
+        default: "macos-26"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 120
+    env:
+      RVG_COMMITTED_METALLIBS: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Toolchains
+        run: |
+          set -e
+          echo "ANDROID_NDK=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
+          test -d "$ANDROID_HOME/ndk/29.0.14206865"
+          test -f "$ANDROID_HOME/platforms/android-36/android.jar" || test -f "$(find "$ANDROID_HOME/platforms" -name android.jar | sort -V | tail -1)"
+          xcrun --sdk iphoneos --show-sdk-version
+          rustup --version
+          go version
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tools/fwprep/go.mod
+          cache-dependency-path: tools/fwprep/go.sum
+
+      - name: Build guest and kernel components
+        run: |
+          set -e
+          scripts/build.sh
+          scripts/build-camera.sh
+          scripts/build-audio.sh
+          scripts/build-installer.sh
+          scripts/build-dns.sh
+
+      - name: Build GPU stack
+        run: |
+          set -e
+          scripts/gpu-sources.sh
+          cd work/src/reims-vgpu
+          rustup toolchain install
+          rustup target add aarch64-linux-android
+          cd - >/dev/null
+          JOBS=$(sysctl -n hw.ncpu) scripts/build-gpu.sh lib bundle host
+
+      - name: Build APK
+        run: |
+          set -e
+          scripts/build-apk.sh | tee build/apk.log
+          if grep '^build-apk.sh: no' build/apk.log; then
+            echo "A required build component is missing"
+            exit 1
+          fi
+          mkdir -p out
+          cp build/apk/idroid.apk out/iDroid-cross-process-trace.apk
+          shasum -a 256 out/iDroid-cross-process-trace.apk | tee out/iDroid-cross-process-trace.apk.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: iDroid-cross-process-trace-${{ github.sha }}
+          path: out/
+          if-no-files-found: error
