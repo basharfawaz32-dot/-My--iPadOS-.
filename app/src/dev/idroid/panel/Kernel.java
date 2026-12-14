@@ -146,11 +146,15 @@ final class Kernel {
         ended.delete();  // what an earlier system said as it ended
         final int thisBoot = generation;
         try {
-            process = new ProcessBuilder(cmd)
+            ProcessBuilder builder = new ProcessBuilder(cmd)
                     .directory(home)
                     .redirectErrorStream(true)
-                    .redirectOutput(new File(home, "ikernel.log"))
-                    .start();
+                    .redirectOutput(new File(home, "ikernel.log"));
+            if (device == Device.PHONE && c.getPackageManager().hasSystemFeature(android.content.pm.PackageManager.FEATURE_WIFI)) {
+                WlanLink.start(c.getApplicationContext(), home);
+                builder.environment().put("IDROID_WIFI", "1");
+            }
+            process = builder.start();
             synchronized (boot) {
                 boot.launched = android.os.SystemClock.elapsedRealtime();
                 boot.child = process;

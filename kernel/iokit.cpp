@@ -15,6 +15,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -601,10 +602,34 @@ void add_network_stack() {
     g_nodes.push_back(std::move(n));
   }
   if (!have_iface && platform >= 0) {
-    // configd's SCNetworkInterfaceCreateWithIONetworkInterfaceObject walks up two
-    // IOService parents: interface (IOEthernetInterface "en0") -> controller
-    // (IOEthernetController) -> bus. Keep the bus named "ethernet" rather than "wlan"
-    // so launchd does not spawn wifid (which hangs clients when no Wi-Fi hardware exists).
+    // The 24B156 launchd job for wifid gates startup on a DeviceTree node
+    // named wlan. fwprep omits the physical node. Keep it absent unless the
+    // virtual controller was requested at boot. DeviceTree properties are
+    // byte strings, as in tools/fwprep/registry.go's dtToNodes().
+    const char* mode = getenv("IDROID_WIFI");
+    const bool wifi = mode && *mode && strcmp(mode, "0") && g_dt_root >= 0;
+    if (wifi) {
+      bool present = false;
+      for (const auto& node : g_nodes)
+        if ((node.planes & 2) && node.name == "wlan") present = true;
+      if (!present) {
+        static constexpr uint8_t name[] = "wlan";
+        Node dt;
+        dt.name = "wlan";
+        dt.cls = "IOService";
+        dt.chain = {"IOService", "IORegistryEntry", "OSObject"};
+        dt.id = ++top;
+        dt.planes = 2;
+        dt.props.t = Value::kDict;
+        dt.props.dict = {{"name", bytes(name, sizeof name)}};
+        dt.parent = g_dt_root;
+        g_nodes[g_dt_root].children.push_back(static_cast<int>(g_nodes.size()));
+        g_nodes.push_back(std::move(dt));
+      }
+    }
+    // configd walks up two IOService parents from en0. Keep the network
+    // stack's single Ethernet-framed interface and its BSD identity in both
+    // modes. Wireless class names follow the IO80211Family matching ABI.
     static constexpr uint8_t kEn0Mac[6] = {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x01};
     int bus_idx = static_cast<int>(g_nodes.size());
     Node bus;
@@ -614,22 +639,26 @@ void add_network_stack() {
     bus.id = ++top;
     bus.planes = 1;
     bus.props.t = Value::kDict;
-    bus.props.dict = {{"name", str("ethernet")}};
+    bus.props.dict = {{"name", str(wifi ? "wlan" : "ethernet")}};
     bus.parent = platform;
     g_nodes[platform].children.push_back(bus_idx);
     g_nodes.push_back(std::move(bus));
 
     int ctl_idx = static_cast<int>(g_nodes.size());
     Node ctl;
-    ctl.name = ctl.cls = "IOEthernetController";
+    // 24B156 wifid matches the driver by IONameMatch, separately from
+    // IOPropertyExistsMatch on its readiness and the station role below.
+    ctl.name = ctl.cls = wifi ? "AppleWLANDriver" : "IOEthernetController";
     ctl.chain = {"IOEthernetController", "IONetworkController", "IOService", "IORegistryEntry", "OSObject"};
+    if (wifi) ctl.chain.insert(ctl.chain.begin(), {ctl.cls, "IO80211Controller"});
     ctl.id = ++top;
     ctl.planes = 1;
     ctl.props.t = Value::kDict;
-    ctl.props.dict = {{"IOClass", str("IOEthernetController")},
+    ctl.props.dict = {{"IOClass", str(ctl.cls.c_str())},
                       {"IOProviderClass", str("IOService")},
                       {"IOMACAddress", bytes(kEn0Mac, sizeof kEn0Mac)},
                       {"IOBuiltin", flag(true)}};
+    if (wifi) ctl.props.dict.emplace_back("WiFiHardwareHealthy", flag(true));
     ctl.parent = bus_idx;
     g_nodes[bus_idx].children.push_back(ctl_idx);
     g_nodes.push_back(std::move(ctl));
@@ -637,13 +666,14 @@ void add_network_stack() {
     int if_idx = static_cast<int>(g_nodes.size());
     Node iface;
     iface.name = "en0";
-    iface.cls = "IOEthernetInterface";
+    iface.cls = wifi ? "IO80211Interface" : "IOEthernetInterface";
     iface.chain = {"IOEthernetInterface", "IONetworkInterface", "IOService", "IORegistryEntry", "OSObject"};
+    if (wifi) iface.chain.insert(iface.chain.begin(), iface.cls);
     iface.id = ++top;
     iface.planes = 1;
     iface.props.t = Value::kDict;
-    iface.props.dict = {{"IOClass", str("IOEthernetInterface")},
-                        {"IOProviderClass", str("IOEthernetController")},
+    iface.props.dict = {{"IOClass", str(iface.cls.c_str())},
+                        {"IOProviderClass", str(g_nodes[ctl_idx].cls.c_str())},
                         {"BSD Name", str("en0")},
                         {"IOInterfaceNamePrefix", str("en")},
                         {"IOInterfaceUnit", num(0)},
@@ -651,6 +681,10 @@ void add_network_stack() {
                         {"IOBuiltin", flag(true)},
                         {"IOPrimaryInterface", flag(true)},
                         {"IOMACAddress", bytes(kEn0Mac, sizeof kEn0Mac)}};
+    if (wifi) {
+      iface.props.dict.emplace_back("IO80211InterfaceRole", str("Infrastructure"));
+      iface.props.dict.emplace_back("IOInterfaceName", str("en0"));
+    }
     iface.parent = ctl_idx;
     g_nodes[ctl_idx].children.push_back(if_idx);
     g_nodes.push_back(std::move(iface));
@@ -1106,6 +1140,10 @@ struct Connection {
   bool home_button = false;
   uint64_t report_queue = 0;
   uint32_t* fast_path = nullptr;  // a FastPath client's mapping: u32 size, then the latest event
+  struct Watchdog {
+    uint32_t port = 0;
+    uint64_t refs[8]{};
+  } watchdog{};
 };
 std::vector<Connection> g_conns;
 
@@ -2735,6 +2773,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       }
       if (rq.id == 2816 && kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size()) {
         if (conforms(g_nodes[g_conns[rq.kobj_data].node], gpu::kServiceClass)) gpu::close(g_conns[rq.kobj_data].type);
+        g_conns[rq.kobj_data].watchdog = {};
         release_fast_path(g_conns[rq.kobj_data]);
       }
       if (rq.id == 2828 || rq.id == 2821) {
@@ -2821,11 +2860,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         return true;
       }
       bool async = rq.id == 2866;
+      uint64_t async_refs[8] = {};
+      uint32_t nref = 0;
       if (async) {
-        // (wake_port, reference[*:8], ...): the completion would go to wake_port with
-        // the reference; nothing here completes later, so both are dropped.
-        uint32_t nref = rd.u32();
-        for (uint32_t k = 0; k < nref && k < 8; ++k) rd.u64();
+        nref = rd.u32();
+        if (nref > 8) { out.ret = kIOReturnBadArgument; return true; }
+        for (uint32_t k = 0; k < nref; ++k) async_refs[k] = rd.u64();
       }
       uint32_t selector = rd.u32();
       std::vector<uint64_t> scalars = rd.scalars();
@@ -2862,7 +2902,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       const bool frame_call = !log_on(Log::kTrap) &&
                               ((cls == "IOMobileFramebufferShim" && selector >= 4 && selector <= 6) ||
                                (cls == "IOSurfaceRoot" && selector == 58));
-      if (log_on(Log::kMissing) && !gpu_call && !frame_call) {
+      const bool wifi_call = cls == "IO80211Interface" || cls == "AppleWLANDriver";
+      if (log_on(Log::kMissing) && !gpu_call && !frame_call && !wifi_call) {
         char hex[400] = {};
         uint32_t n = rq.size > 24 + 120 ? 120 : rq.size - 24;
         for (uint32_t k = 0; k < n; ++k) snprintf(hex + 3 * k, 4, "%02x ", rq.body[k]);
@@ -2874,7 +2915,51 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (scalar_out > 16) scalar_out = 16;
       std::vector<uint8_t> obytes(inband_out);
       std::vector<uint64_t> oscal(scalar_out);
-      if (cls == "IOHIDResource") {
+      if (cls == "IO80211Interface") {
+        // 24B156 Apple80211BindToInterfaceWithService passes a fixed-size
+        // envelope. Only report small candidate header fields, never the
+        // command data, name, pointers, or the generic raw MIG body.
+        static std::atomic<unsigned> traces{};
+        if (log_on(Log::kMissing) && traces.fetch_add(1, std::memory_order_relaxed) < 48) {
+          auto field = [&](size_t offset, uint32_t max) -> int {
+            if (selector != 0 || inband.size() != 15408 || cn.type || async) return -1;
+            uint32_t v;
+            memcpy(&v, inband.data() + offset, sizeof v);
+            return v <= max ? static_cast<int>(v) : -1;
+          };
+          const bool en0 = inband.size() >= 4 && !memcmp(inband.data(), "en0", 4);
+          const bool name_only = en0 && inband.find_first_not_of('\0', 4) == std::string::npos;
+          int cmd = -1;
+          if (inband.size() == 15408) {
+            uint32_t first;
+            memcpy(&first, inband.data(), sizeof first);
+            if (first == 0xc02869c9 || first == 0xc03069c9) cmd = 201;
+            if (first == 0x802869c8 || first == 0x803069c8) cmd = 200;
+          }
+          logf("wifi-io type=%u selector=%u async=%d in=%zu out=%u ool=%llu "
+               "en0=%d nameOnly=%d cmd=%d v0=%d op4=%d op8=%d len12=%d op16=%d len20=%d op24=%d "
+               "len28=%d len32=%d len36=%d op40=%d len44=%d tail8=%d tail4=%d ret=%#x",
+               cn.type, selector, async, inband.size(), inband_out, (unsigned long long)ool_out,
+               en0, name_only, cmd, field(0, 32), field(4, 2048), field(8, 2048), field(12, 15408),
+               field(16, 2048), field(20, 15408), field(24, 2048), field(28, 15408), field(32, 15408),
+               field(36, 15408), field(40, 2048), field(44, 15408), field(15400, 15408), field(15404, 15408),
+               uint32_t(kIOReturnUnsupported));
+        }
+        out.ret = kIOReturnUnsupported;
+        return true;
+      } else if (cls == "AppleWLANDriver" && cn.type == 1 && selector == 0 && async) {
+        // 24B156 WiFiWatchdogMonitor installs its callback on this connection.
+        // It is a subscription to driver failures, not a completed operation.
+        // No failure is signalled just because the client registered.
+        if (rq.nports != 1 || !rq.ports[0] || nref != 8 || !scalars.empty() || !inband.empty() ||
+            ool_in_size || scalar_out || inband_out || ool_out) {
+          out.ret = kIOReturnBadArgument;
+          return true;
+        }
+        auto& watch = g_conns[rq.kobj_data].watchdog;
+        watch.port = rq.ports[0];
+        memcpy(watch.refs, async_refs, sizeof watch.refs);
+      } else if (cls == "IOHIDResource") {
         out.ret = async ? kIOReturnUnsupported : button_method(g_conns[rq.kobj_data], selector, scalars, inband);
         if (out.ret) return true;
       } else if (cls == "AppleAPFSContainer" && selector == 9 && inband.size() >= 4 && inband_out >= 2) {
