@@ -794,14 +794,11 @@ void report(const Report& r) {
   if (notify_events) shm::futex_wake_all(&g_shared->event_seq);
 
   if (first || notify_events) {
-    char ip_str[INET_ADDRSTRLEN] = "0.0.0.0";
-    uint32_t shown_ip = eff_addr ? eff_addr : r.ipv4_addr;
-    if (shown_ip) inet_ntop(AF_INET, &shown_ip, ip_str, sizeof ip_str);
-    uint32_t slen = std::min<uint32_t>(r.ssid_len, 32);
-    logf("ikernel: wifi: %s, %s, ssid=\"%.*s\", sec=%u, rssi=%d dBm, freq=%u MHz, %u Mbps, ip=%s",
+    // This log is shared in bug reports. Keep network names and addresses out of it.
+    logf("ikernel: wifi: %s, %s, sec=%u, rssi=%d dBm, freq=%u MHz, %u Mbps, en0 IPv4=%s",
          r.powered ? "on" : "off", r.associated ? "associated" : "idle",
-         static_cast<int>(slen), reinterpret_cast<const char*>(r.ssid),
-         static_cast<unsigned>(r.security), r.rssi, r.frequency, r.link_speed, ip_str);
+         static_cast<unsigned>(r.security), r.rssi, r.frequency, r.link_speed,
+         eff_addr ? "present" : "absent");
   }
 }
 
