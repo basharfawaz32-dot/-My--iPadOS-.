@@ -8,6 +8,10 @@ import java.util.Arrays;
 
 public class GpuDriverTest {
     public static void main(String[] args) throws Exception {
+        // At 8 GB there is no memory warning. The CPU result alone keeps the notice.
+        if (!Gpu.Probe.POSTERS.cpuRendering() || !Gpu.Probe.NO_HOST.cpuRendering()
+                || !Gpu.Probe.REFUSED.cpuRendering() || Gpu.Probe.YES.cpuRendering()
+                || Gpu.Probe.APPS.cpuRendering()) throw new AssertionError("CPU performance notice");
         File home = Files.createTempDirectory("gpu-driver").toFile();
         File driver = new File(home, "gpu-driver"), log = new File(home, "gpu-host.log");
         try {

@@ -48,7 +48,7 @@ uint64_t mach(Ctx& c, int num, const uint64_t* a);
 void reset_sync_after_fork();
 
 // NECP result readiness and lifetime (bsd_net.cpp) and effective en0 IPv4 (bsd_if.cpp).
-bool net_ipv4_route();
+uint32_t net_ipv4_source();
 bool net_en0_ipv4(uint32_t* addr, uint32_t* mask);
 void necp_route_event();
 void necp_route_tick();

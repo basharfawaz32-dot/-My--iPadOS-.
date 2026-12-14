@@ -46,6 +46,8 @@
     <string name="gpu_body">iOS draws with this device\'s GPU where it can. Without it, iOS draws on the processor: it works, but slowly.</string>
     <string name="gpu_checking">Checking the GPU…</string>
     <string name="gpu_ok">The GPU can draw for iOS.</string>
+    <string name="gpu_posters">Only the built-in wallpapers use the GPU. The CPU draws the rest of iOS.</string>
+    <string name="diag_poster_gpu">CPU (GPU for wallpapers)</string>
     <string name="gpu_apps">The GPU can draw the faces and apps of the watch; the screen is put together on the processor.</string>
     <string name="gpu_no_host">This build of the app has no GPU support: iOS will draw on the processor.</string>
     <string name="gpu_old_android">Hardware rendering needs Android 11 or later. iOS will draw on the CPU.</string>
@@ -174,6 +176,15 @@
     <string name="settings_watch_charger_on">Charges with this phone, and shows Nightstand mode when left alone</string>
     <string name="settings_watch_charger_off">On the wrist, running on its battery</string>
     <string name="settings_device_busy">A firmware is being downloaded or installed. Pause it or let it finish first.</string>
+    <string name="settings_delete_system">Delete a system</string>
+    <string name="settings_delete_system_detail">Free the storage an installed system takes</string>
+    <string name="settings_delete_system_choose">Delete which system?</string>
+    <string name="settings_delete_system_confirm">Delete %2$s\'s %1$s?</string>
+    <string name="settings_delete_system_confirm_detail">Its apps and data are deleted with it. To use %1$s again, its firmware is downloaded and prepared again.</string>
+    <string name="settings_delete_system_running">%1$s is powered off first.</string>
+    <string name="settings_delete_system_delete">Delete</string>
+    <string name="settings_delete_system_done">System deleted: %1$s freed</string>
+    <string name="settings_delete_system_failed">Not all of the system could be deleted.</string>
     <string name="settings_refresh">Refresh rate</string>
     <string name="settings_refresh_auto">Auto</string>
     <string name="settings_refresh_auto_detail">Auto: draws as fast as this screen refreshes</string>

@@ -392,7 +392,7 @@ public final class SetupActivity extends Activity {
     /** Whether iOS will draw on the CPU; null while the GPU has not answered for this device. */
     private Boolean cpuRendering() {
         if (gpu == null || gpuFor != Device.current(this)) return null;
-        return gpu == Gpu.Probe.NO_HOST || gpu == Gpu.Probe.REFUSED;
+        return gpu.cpuRendering();
     }
 
     /** Asks the GPU for its answer, as the GPU step does, where it has not been asked for this device. */
@@ -432,9 +432,10 @@ public final class SetupActivity extends Activity {
             return;
         }
         int what = gpu == Gpu.Probe.YES ? R.string.gpu_ok : gpu == Gpu.Probe.APPS ? R.string.gpu_apps
+                : gpu == Gpu.Probe.POSTERS ? R.string.gpu_posters
                 : gpu == Gpu.Probe.NO_HOST ? R.string.gpu_no_host : R.string.gpu_refused;
         item(R.string.gpu_title, getString(what), gpu == Gpu.Probe.YES || gpu == Gpu.Probe.APPS ? GREEN : AMBER);
-        if (gpu != Gpu.Probe.YES && gpu != Gpu.Probe.APPS) {
+        if (gpu == Gpu.Probe.NO_HOST || gpu == Gpu.Probe.REFUSED) {
             String detail = Gpu.probeDetail(this, gpu);
             text(body, detail, 14, GREY);
             Button copy = button(body, getString(R.string.gpu_copy), null);
