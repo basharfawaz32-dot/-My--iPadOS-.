@@ -493,6 +493,15 @@ int add_node(const Value& v, int parent) {
   g_nodes[idx] = std::move(n);
   if (const Value* x = v.get("children"))
     for (const auto& c : x->arr) {
+      // The Camera2 provider builds its preview graph on Metal. With no
+      // accelerator for cameracaptured, announcing the camera makes the
+      // service abort repeatedly ("Output can't be nil", #1672).
+      const Value* name = c.get("name");
+      if (name && name->s == "iDroidCamera") {
+        const Value* cls = c.get("class");
+        if (cls && cls->s == "AppleCamera" &&
+            (!gpu::present() || gpu::kept_from("cameracaptured"))) continue;
+      }
       int ci = add_node(c, idx);
       g_nodes[idx].children.push_back(ci);
     }

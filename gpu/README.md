@@ -63,12 +63,16 @@ Besides the device and build requirements ([README.md](../README.md),
   workgroups of 512), and the GPU then draws for the apps alone, the window server
   compositing on the CPU (`--gpu-not backboardd`, with fwprep's `idroid-restore-apps`).
   On ARM Mali-G78 (Google Pixel 6 / Tensor, driver `v1.r54p3`), a phone's full compositor
-  still cannot run. The app retries the small floor for the phone's built-in wallpaper
-  extensions alone (`--gpu-only MercuryPosterExtension --gpu-only CollectionsPoster`).
-  The CPU window server needs standard-gamut snapshots and PNG gallery resources.
-  For a development boot, start the host with `M2V_SMALL_FLOOR=1` and add the two
-  `--gpu-only` arguments alongside `--gpu SOCKET`. The Android app also sets aside
-  previous ATX scratch caches on upgrade. A `no-gpu` file still disables the host;
+  still cannot run. The app retries the small floor for the built-in wallpaper
+  extensions and the camera service. For a development boot, start the host with
+  `M2V_SMALL_FLOOR=1` and pass `--gpu SOCKET --gpu-only MercuryPosterExtension
+  --gpu-only CollectionsPoster` to ikernel. When the guest has the Camera2 provider
+  (`/System/Library/MediaCapture/ISP.mediacapture`), add `--gpu-only cameracaptured`
+  and omit `--gpu-not cameracaptured` from the development script's options. The
+  preview graph needs Metal even when Camera.app draws on the CPU. If the service
+  cannot use the GPU, ikernel omits the camera for that boot. A `no-gpu` file still
+  disables the host. The CPU window server needs standard-gamut snapshots and PNG
+  gallery resources. The Android app sets aside previous ATX scratch caches on upgrade.
 - [rustup](https://rustup.rs). The reims-vgpu working copy names its toolchain (a dated
   nightly, installed on first use); that toolchain needs the Android target:
   `rustup target add aarch64-linux-android` run inside `work/src/reims-vgpu`.

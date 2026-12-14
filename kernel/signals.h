@@ -52,6 +52,8 @@ struct ThreadHost {
   uint64_t restart_x0;
   uint64_t restart_x16;
   uint64_t restart_pstate;
+  // Stable IPC key of this thread's kThread port (restores send rights without leaking ports).
+  uint64_t thread_port_key;
 };
 static_assert(__builtin_offsetof(ThreadHost, host_x18) == 8);
 static_assert(__builtin_offsetof(ThreadHost, host_tpidr) == 48);
