@@ -3,7 +3,6 @@
 package dev.idroid.panel;
 
 import android.content.Context;
-import android.os.PowerManager;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.util.Log;
@@ -41,6 +40,15 @@ final class Kernel {
     /** The directory of the device the app is now (Device): files/ for the phone. */
     static File home(Context c) {
         return Device.current(c).home(c);
+    }
+
+    /**
+     * The phone display a boot started now takes, as start() works it out: null for the
+     * standard one (or where ikernel.args gives its own --panel). Throws for an invalid
+     * --phone-display in ikernel.args.
+     */
+    static PhoneDisplay phoneDisplay(Context c) {
+        return Device.phoneDisplay(c).effective(lines(new File(home(c), "ikernel.args")));
     }
 
     /** Is the firmware's root file system in place (scripts/demo.sh puts it there)? */
@@ -91,12 +99,8 @@ final class Kernel {
         String macPanelSpec = null;
         if (device == Device.PHONE) {
             android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
-            int quality = prefs.getInt(PhoneDisplay.SCALE, 3);
-            // 只在启动时读取一次，保证内核与 GPU 使用同一个分辨率。
-            PowerManager power = quality == PhoneDisplay.AUTO ? c.getSystemService(PowerManager.class) : null;
             try {
-                display = new PhoneDisplay(prefs.getInt(PhoneDisplay.WIDTH, 390), quality,
-                        power != null && power.isPowerSaveMode()).effective(extra);
+                display = Device.phoneDisplay(c).effective(extra);
             } catch (IllegalArgumentException e) {
                 return launchFailed(c, boot, "Invalid phone display option", e);
             }

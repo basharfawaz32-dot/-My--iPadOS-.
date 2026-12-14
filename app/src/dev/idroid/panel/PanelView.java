@@ -230,6 +230,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             naturalScroll = MacDesktop.effectiveNaturalScroll(MacDesktopPrefs.load(context));
             int[] geom = Device.macPanelGeometry(context);
             defaultAspect = (float) geom[0] / geom[1];
+        } else if (device == Device.PHONE) {
+            defaultAspect = phoneAspect(context);
         } else {
             defaultAspect = device.aspect;
         }
@@ -241,6 +243,21 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         textPaint.setTextAlign(Paint.Align.CENTER);
         java.util.Arrays.fill(pointerOfFinger, -1);
         relativeTouch = wantsRelativeTouch();
+    }
+
+    /**
+     * The shape of the display this boot gives iOS (PhoneDisplay: as tall as this screen), so
+     * that the boot animation is laid out in it from the start rather than in the iPhone's
+     * and again when the first picture comes. The iPhone's where the boot takes it.
+     */
+    private static float phoneAspect(Context context) {
+        try {
+            PhoneDisplay display = Kernel.phoneDisplay(context);
+            if (display != null) return (float) display.width / display.height;
+        } catch (IllegalArgumentException invalid) {
+            // The boot says so (Kernel.start); the panel keeps the iPhone's shape meanwhile.
+        }
+        return Device.PHONE.aspect;
     }
 
     @Override

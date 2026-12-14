@@ -144,6 +144,30 @@ enum Device {
         return new File(home, "root/sbin/launchd").exists();
     }
 
+    /**
+     * The phone's own screen (DEFAULT_DISPLAY), whole, system bars and cutout included, in its
+     * present orientation. A Mac takes its boot display instead (macTargetDisplayMetrics).
+     */
+    static android.util.DisplayMetrics screenMetrics(Context c) {
+        android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
+        android.hardware.display.DisplayManager dman = c.getSystemService(android.hardware.display.DisplayManager.class);
+        android.view.Display disp = dman != null ? dman.getDisplay(android.view.Display.DEFAULT_DISPLAY) : null;
+        if (disp != null) disp.getRealMetrics(dm);
+        else dm = c.getResources().getDisplayMetrics();
+        return dm;
+    }
+
+    /** The iPhone's display for this boot: the chosen interface size and quality, as tall as this screen. */
+    static PhoneDisplay phoneDisplay(Context c) {
+        android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
+        int quality = prefs.getInt(PhoneDisplay.SCALE, 3);
+        // Read once a boot, so that the kernel and the GPU take the same resolution.
+        android.os.PowerManager power = quality == PhoneDisplay.AUTO ? c.getSystemService(android.os.PowerManager.class) : null;
+        android.util.DisplayMetrics dm = screenMetrics(c);
+        return new PhoneDisplay(prefs.getInt(PhoneDisplay.WIDTH, 390), quality, power != null && power.isPowerSaveMode(),
+                dm.widthPixels, dm.heightPixels);
+    }
+
     /** Target display metrics {widthPixels, heightPixels, densityDpi} for macOS. */
     @SuppressWarnings("deprecation")
     static int[] macTargetDisplayMetrics(Context c) {
