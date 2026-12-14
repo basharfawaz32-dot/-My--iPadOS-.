@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Catalin Stochita <stochitacatalin@gmail.com>
+Date: Sun, 13 Dec 2026 11:52:16 +0200
+Subject: [PATCH] Android: run command buffer decoders at render priority
+
+A decoder walks a frame's commands before the submit thread can give them to Vulkan. Set its priority as it starts, including after an idle timeout. Give it a distinct short name so the host can tell it from background shader compilers even under Android's 15-byte thread name limit.
+
+Upstream-Status: Inappropriate [iDroid's Android render priority]
+Signed-off-by: Catalin Stochita <stochitacatalin@gmail.com>
+---
+ crates/reims-vgpu-vulkan/src/os/linux/threads.rs | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/crates/reims-vgpu-vulkan/src/os/linux/threads.rs b/crates/reims-vgpu-vulkan/src/os/linux/threads.rs
+index af1ffe7bbcc2ccb72ab53910445404dc5be2c27e..06ae245e02233bfcbbf9c6e8f330b2444b4cadf1 100644
+--- a/crates/reims-vgpu-vulkan/src/os/linux/threads.rs
++++ b/crates/reims-vgpu-vulkan/src/os/linux/threads.rs
+@@ -90,6 +90,16 @@ impl Threads for LinuxThreads {
+     /// start.
+     fn give_walk_hints(&self) {
+         super::hints::hint_walk_thread();
++        // Android truncates queue, walk and compiler names to "reims-vgpu.grap".
++        // Identify the decoder here, before its first job, so only walk threads
++        // get the same render priority as submission and display. A refusal
++        // leaves the inherited priority in place.
++        #[cfg(target_os = "android")]
++        // SAFETY: both calls target this thread; the name is a static C string.
++        unsafe {
++            libc::pthread_setname_np(libc::pthread_self(), c"rvg-walk".as_ptr());
++            libc::setpriority(libc::PRIO_PROCESS, 0, -8);
++        }
+     }
+ 
+     fn handle(&self) -> Arc<dyn Threads> {
