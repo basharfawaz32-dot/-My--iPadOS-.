@@ -29,7 +29,6 @@
 #include <string_view>
 #include <vector>
 
-#include "bsd_aio.h"
 #include "commpage.h"
 #include "darwin.h"
 #include "gen/trap_names.inc"
@@ -764,9 +763,6 @@ int lo_convert(int fd, uint32_t port) {
   g_has_loopback = true;
   aliases.insert(aliases.begin(), fd);
   for (size_t i = 0; i < aliases.size(); ++i) {
-    // Serialize the final identity check and replacement with a guest close
-    // and new AIO submission on a reused descriptor number.
-    bsd_aio::FdMutation aio_fd(aliases[i]);
     int flags = fcntl(aliases[i], F_GETFD);
     struct stat current{};
     bool same = flags >= 0 && !fstat(aliases[i], &current) && S_ISSOCK(current.st_mode) &&
@@ -1504,6 +1500,7 @@ struct NecpState {
   size_t nflows = 0;
   bool signalled = false;
   bool up = false;
+  uint32_t source = 0;  // the IPv4 source address the clients last heard of
   NecpClient client[4096];
   NecpFlow flow[16384];
   std::span<NecpClient> clients() { return {client, nclients.load()}; }
@@ -1586,12 +1583,17 @@ void stop_unused_route_watch() {
 }
 
 void refresh_route() {
-  bool up = net_ipv4_route();
+  const uint32_t source = net_ipv4_source();
+  const bool up = source != 0;
   for (auto& desc : g_necp) {
     auto& state = *desc.state;
     shm::Hold hold(state.lock);
-    if (up == state.up) continue;
+    // A VPN can take the default path without it going down: the route stays up
+    // while its source address changes. Compare that too, so clients re-evaluate
+    // their flows instead of keeping the old path.
+    if (up == state.up && source == state.source) continue;
     state.up = up;
+    state.source = source;
     for (auto& c : state.clients()) c.read = false;
     state.sync(desc.fds.front().number);
   }
@@ -1751,8 +1753,8 @@ Sys necp_action(const uint64_t* a) {
   state.sync(fd);
   return result;
 }
-// Minimal RFC 1035 IPv4 A-record resolver against /etc/resolv.conf for plain Linux hosts
-// (where Android's /dev/socket/dnsproxyd does not exist and static glibc NSS is unavailable).
+// Minimal RFC 1035 IPv4 A-record fallback for an unreachable Android resolver socket
+// or a plain Linux host without that socket and without static glibc NSS.
 void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t cap, size_t* len) {
   // A fully qualified name can have a final dot after its 253 characters.
   if (name_len && name[name_len - 1] == '.') --name_len;
@@ -1807,31 +1809,27 @@ void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t 
       ++nservers;
     }
   };
-  // The app publishes the default network's DNS servers (NetworkLink): on Android the
-  // resolver socket above is not connectable from an app UID, and there is no
-  // /etc/resolv.conf, so these are the only usable servers on phones. The companion
-  // app change withholds this file's servers while Private DNS is active on the
-  // default network, so strict Private DNS never falls back to plaintext UDP here.
-  {
-    char pathbuf[path::kMax + 32];
-    snprintf(pathbuf, sizeof pathbuf, "%s/../network-dns", path::root());
-    if (FILE* f = fopen(pathbuf, "r")) {
-      char line[128];
+  // An empty app-published list also carries policy (offline or Private DNS).
+  // Only a standalone root without the app's file uses /etc/resolv.conf.
+  char dns_path[path::kMax + 32];
+  snprintf(dns_path, sizeof dns_path, "%s/../network-dns", path::root());
+  if (FILE* f = fopen(dns_path, "r")) {
+    char line[128];
+    while (nservers < 4 && fgets(line, sizeof line, f)) {
+      char ip[96];
+      if (sscanf(line, " %95s", ip) == 1) add_server(ip);
+    }
+    fclose(f);
+  } else if (errno == ENOENT) {
+    if (FILE* f = fopen("/etc/resolv.conf", "r")) {
+      char line[256];
       while (nservers < 4 && fgets(line, sizeof line, f)) {
         char ip[96];
-        if (sscanf(line, " %95s", ip) == 1) add_server(ip);
+        if (sscanf(line, " nameserver %95s", ip) != 1) continue;
+        add_server(ip);
       }
       fclose(f);
     }
-  }
-  if (FILE* f = fopen("/etc/resolv.conf", "r")) {
-    char line[256];
-    while (nservers < 4 && fgets(line, sizeof line, f)) {
-      char ip[96];
-      if (sscanf(line, " nameserver %95s", ip) != 1) continue;
-      add_server(ip);
-    }
-    fclose(f);
   }
   if (nservers == 0) return;
 

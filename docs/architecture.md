@@ -22,19 +22,13 @@ app and links are structured, and where everything lives in the repository.
   sockets use `pidfd_getfd` where available, or a Unix socket relay on older hosts.
   When another task drops the last right, the owner's IPC watcher releases its
   private descriptor even if the owner never uses a kqueue.
-- **BSD asynchronous file I/O** (`kernel/bsd_aio.cpp`) runs positional regular-file
-  reads and writes on a lazy, per-process worker. The supported interface is
-  `aio_read`/`aio_write` with zero priority and `SIGEV_NONE`, followed by polling
-  `aio_error` and reaping with `aio_return`. The limit is 32 unreaped requests and
-  1 MiB per request, returning `EAGAIN` when either limit is exceeded. The worker
-  uses the original descriptor, snapshots submitted write data, and copies read
-  data out before publishing completion. Close or descriptor replacement waits
-  for its queued and running jobs to finish, without silently cancelling them.
-  Using the original descriptor avoids dropping POSIX record locks by closing a
-  private duplicate. Queued jobs are not inherited on fork, and exec drops old
-  jobs after any already-running I/O finishes.
-  Notification, non-regular files, cancellation, suspend, sync and list operations return
-  `ENOTSUP`; this is not full POSIX AIO.
+- **BSD asynchronous file I/O** (`kernel/bsd_aio.cpp`) uses upstream Darwin AIO
+  (#1232). Storage operations run on the submitting thread and publish results
+  in a per-process completion table. In addition to positional reads and writes,
+  the interface includes suspend, cancellation queries, synchronization, list I/O,
+  and caught-signal notification. The guest regressions cover offset and EOF
+  behavior, record-lock retention, completed I/O followed by descriptor reuse,
+  and clearing old completions on fork and both exec paths.
 - **One-time shared cache preparation (`fwprep cache`).** Ahead of boots, the dyld shared
   cache is rebased at slide 0 with thread-pointer reads rewritten. `arm64e` code runs with
   pointer-authentication keys switched off, so signed pointers behave as plain pointers.
@@ -251,6 +245,11 @@ If the active source is absent (for example on a stacked 464XLAT link), the kern
 queries Linux for that address and its route. A directly connected default route
 identifies the link itself and has no IPv4 gateway.
 
+In a shared log archive, `device.txt` reports the saved IPv4 default route as
+`direct`, `via gateway` or `none` without including addresses. An empty snapshot
+has no IPv4 records. Check the timestamp of `network-v4` in the file listing.
+The snapshot can outlive the panel and does not establish Internet reachability.
+
 Guest networking (`kernel/bsd_net.cpp`, `guest/dns/idroid-dns.c`) uses Android sockets and
 the app's network access:
 
@@ -260,8 +259,8 @@ the app's network access:
   The process's epoll thread watches the panel's atomic replacement of `network-v4`
   through inotify and checks the effective IPv4 route again, even while clients are
   waiting. Its timer thread also checks every three seconds while clients exist,
-  as the file can outlive the panel. A change of route availability makes all
-  their results unread again. Duplicates surviving a fork share the client and
+  as the file can outlive the panel. A change of the route (its availability or
+  the source address it selects) makes all their results unread again. Duplicates surviving a fork share the client and
   flow tables with the parent, along with the descriptor's readiness.
 - The optional `idroid-dns` daemon uses Android's resolver for IPv4 lookups. It answers
   `Network.framework` on `com.apple.dnssd.service`. For libc's `getaddrinfo`, it answers

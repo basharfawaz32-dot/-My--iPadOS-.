@@ -24,7 +24,6 @@
 #include <cstdio>
 #include <cstring>
 
-#include "bsd_aio.h"
 #include "darwin.h"
 #include "loader.h"
 #include "log.h"
@@ -1267,12 +1266,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = host(fd);
       return true;
     }
-    case B_sem_close: {
-      int fd = static_cast<int>(a[0]);
-      bsd_aio::FdMutation aio_fd(fd);
-      *out = host(close(fd));
-      return true;
-    }
+    case B_sem_close: *out = host(close(static_cast<int>(a[0]))); return true;
     case B_sem_wait: case B_sem_wait_nocancel: case B_sem_trywait: case B_sem_post: {
       void* m = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, static_cast<int>(a[0]), 0);
       if (m == MAP_FAILED) { *out = Sys::fail(d::EINVAL_); return true; }

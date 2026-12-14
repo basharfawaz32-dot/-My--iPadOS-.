@@ -66,6 +66,10 @@ final class Gpu {
             this.actual = actual;
             this.host = host;
         }
+
+        boolean posterOnly() {
+            return args.contains("--gpu-only");
+        }
     }
 
     private static final Start SOFTWARE = new Start(Collections.emptyList(), RenderMode.CPU, null);
@@ -105,7 +109,8 @@ final class Gpu {
      * where no driver's device is over metal2vulkan's floor, its host is tried once more under
      * the small floor (floor.rs, `small`: ARM's Mali-G78 is over that one), and then draws for
      * the apps alone, the window server compositing on the CPU (`--gpu-not backboardd`; the
-     * translator refuses the two-plane blends it composites with).
+     * translator refuses the two-plane blends it composites with). A phone uses this small
+     * floor only for the two built-in wallpaper providers; the display still renders on CPU.
      */
     static Start start(Context c, File home, RenderMode mode, PhoneDisplay display) {
         if (!supportsHost()) return SOFTWARE;
@@ -131,7 +136,7 @@ final class Gpu {
             log.delete();
             boolean watch = device == Device.WATCH;
             boolean stuck = false;
-            for (int pass = 0; pass < (watch ? 2 : 1) && !stuck; pass++)
+            for (int pass = 0; pass < (watch || device == Device.PHONE ? 2 : 1) && !stuck; pass++)
             for (RenderMode attempt : order) {
                 boolean turnip = attempt == RenderMode.TURNIP;
                 boolean small = pass == 1;
@@ -158,14 +163,27 @@ final class Gpu {
                     if (panel != null)
                         Collections.addAll(cmd, "--mode", panel[0] + "x" + panel[1]);
                 }
-                Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so", SOCKET);
+                boolean posters = small && device == Device.PHONE;
+                if (!posters) Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so");
+                cmd.add(SOCKET);
                 long from = log.length();
                 Process p = launch(cmd, dir, log, small);
                 // It listens once it has its device: a moment where there is one.
                 if (listens(p, log, from, SOCKET) && matchesLoader(attempt, log, from)) {
                     Log.i(TAG, "the GPU's host is up (" + (turnip ? "Turnip" : "the device's driver")
-                            + (small ? ", for the apps alone" : "") + ")");
+                            + (posters ? ", for wallpapers" : small ? ", for the apps alone" : "") + ")");
                     remember(c, home, turnip);
+                    if (posters) {
+                        try {
+                            PosterCache.refresh(new File(home, "root"));
+                        } catch (IOException e) {
+                            Log.w(TAG, "cannot refresh wallpaper thumbnails", e);
+                        }
+                        List<String> restricted = new ArrayList<>();
+                        Collections.addAll(restricted, "--gpu", SOCKET,
+                                "--gpu-only", "MercuryPosterExtension", "--gpu-only", "CollectionsPoster");
+                        return new Start(restricted, RenderMode.CPU, p);
+                    }
                     List<String> o = options(c, home);
                     if (small) Collections.addAll(o, "--gpu-not", "backboardd");
                     return new Start(o, attempt, p);
@@ -183,7 +201,14 @@ final class Gpu {
     }
 
     /** APPS: for the apps alone, the window server compositing on the CPU (the second pass of `start`). */
-    enum Probe { YES, APPS, NO_HOST, REFUSED }
+    enum Probe {
+        YES, APPS, POSTERS, NO_HOST, REFUSED;
+
+        // Wallpaper acceleration does not change scrolling or app rendering.
+        boolean cpuRendering() {
+            return this == POSTERS || this == NO_HOST || this == REFUSED;
+        }
+    }
 
     /**
      * Can this device's GPU draw for iOS? The host is started as a boot starts it (without
@@ -200,9 +225,10 @@ final class Gpu {
         new File(dir, "tmp").mkdirs();
         log.delete();
         try {
-            boolean watch = Device.current(c) == Device.WATCH;
+            Device device = Device.current(c);
+            boolean watch = device == Device.WATCH;
             boolean stuck = false;
-            for (int pass = 0; pass < (watch ? 2 : 1) && !stuck; pass++)
+            for (int pass = 0; pass < (watch || device == Device.PHONE ? 2 : 1) && !stuck; pass++)
             for (RenderMode attempt : drivers(c, null, RenderMode.AUTO)) {
                 boolean turnip = attempt == RenderMode.TURNIP;
                 List<String> cmd = new ArrayList<>();
@@ -215,7 +241,8 @@ final class Gpu {
                 boolean ended = end(p);
                 if (up) {
                     remember(c, home, turnip);
-                    return pass == 1 ? Probe.APPS : Probe.YES;
+                    if (pass == 0) return Probe.YES;
+                    return watch ? Probe.APPS : Probe.POSTERS;
                 }
                 if (!ended) { stuck = true; break; }
             }

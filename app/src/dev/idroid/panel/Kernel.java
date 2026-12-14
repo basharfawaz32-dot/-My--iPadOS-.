@@ -192,6 +192,7 @@ final class Kernel {
                 boot.launched = android.os.SystemClock.elapsedRealtime();
                 boot.child = process;
                 boot.gpu = requestsGpu;
+                boot.posterGpu = gpu.posterOnly();
             }
             ExitReport.watch(c, process);
             panelPort = port;

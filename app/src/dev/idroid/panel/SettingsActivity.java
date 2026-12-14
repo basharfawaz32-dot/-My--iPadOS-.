@@ -330,7 +330,8 @@ public final class SettingsActivity extends Activity {
     private void updateRendererStatus() {
         Kernel.Rendering current = Kernel.activeRendering(renderHome);
         String active = current == null ? getString(R.string.render_unknown)
-                : getString(current.fellBack ? R.string.render_cpu_fallback : renderName(current.start.actual));
+                : getString(current.start.posterOnly() ? R.string.diag_poster_gpu
+                        : current.fellBack ? R.string.render_cpu_fallback : renderName(current.start.actual));
         String text = getString(R.string.render_current, active);
         if (!TextUtils.equals(renderStatus.getText(), text)) renderStatus.setText(text);
     }

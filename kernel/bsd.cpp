@@ -27,8 +27,8 @@
 #include <utility>
 #include <vector>
 
-#include "bsd_lock.h"
 #include "bsd_aio.h"
+#include "bsd_lock.h"
 #include "bsd_fd.h"
 #include "commpage.h"
 #include "fileport.h"
@@ -1073,6 +1073,7 @@ std::atomic<int> g_ulock_waiters_lock{0};
 }  // namespace
 
 void reset_sync_after_fork() {
+  bsd_aio::reset();
   memobj::reset_lock_after_fork();
   for (auto& w : g_ulock_waiters) w = {0, 0};
   g_ulock_waiters_lock.store(0);
@@ -1281,10 +1282,6 @@ static Sys transfer(int fd, bool write, Sys result, uint64_t darwin_peer = 0, ui
 Sys bsd(Ctx& c, int n, const uint64_t* a) {
   switch (n) {
     case B_exit: do_exit(static_cast<int>(a[0]));
-    case B_aio_read: case B_aio_write: return bsd_aio::submit(a[0], n == B_aio_write);
-    case B_aio_error: case B_aio_return: return bsd_aio::status(a[0], n == B_aio_return);
-    case B_aio_cancel: case B_aio_fsync: case B_aio_suspend: case B_aio_suspend_nocancel:
-    case B_lio_listio: return Sys::fail(d::ENOTSUP_);
     case B_read: case B_read_nocancel: {
       ssize_t r = read(static_cast<int>(a[0]), gp<void>(a[1]), a[2]);
       if (r < 0 && errno == EFAULT && memobj::prepare_write(a[1], a[2]))
@@ -1386,7 +1383,6 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_close: case B_close_nocancel: {
       int fd = static_cast<int>(a[0]);
       if (fd == kLogFd || fileport::is_endpoint(fd) || proc::is_image_fd(fd)) return Sys::fail(d::EBADF_);
-      bsd_aio::FdMutation aio_fd(fd);
       if (fd >= 0) {
         if (int err = kevent::fd_closed(fd)) return Sys::fail(err);
         net_fd_closed(fd);
@@ -1437,7 +1433,6 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_dup2: {
       int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), lo = -1;
       if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to)) return Sys::fail(d::EBADF_);
-      bsd_aio::FdMutation aio_fd(from == to ? -1 : to);
       if (from != to && to >= 0 && fcntl(from, F_GETFD) >= 0) {
         if (int err = kevent::fd_closed(to)) return Sys::fail(err);
         net_fd_closed(to);
@@ -1452,7 +1447,6 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (flags & ~(d::O_CLOEXEC_ | d::O_CLOFORK_)) return Sys::fail(d::EINVAL_);
       if (from == to) return Sys::fail(d::EINVAL_);
       if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to)) return Sys::fail(d::EBADF_);
-      bsd_aio::FdMutation aio_fd(to);
       if (to >= 0 && fcntl(from, F_GETFD) >= 0) {
         if (int err = kevent::fd_closed(to)) return Sys::fail(err);
         net_fd_closed(to);
@@ -2244,6 +2238,22 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       }
       if (fs_call(c, n, a, &r)) return r;
       if (misc_call(c, n, a, &r)) return r;
+      static constexpr bsd_aio::Ops kAioOps{
+          copy_in,
+          vm::range_in_guest,
+          memobj::prepare_write,
+          [](int dsig) {
+            int lsig = proc::darwin_signal_to_linux(dsig);
+            if (lsig <= 0) return;
+            if (!guest_signal_is_caught(dsig)) {
+              ILOG(kMissing, "aio signal %d: guest signal has no handler", dsig);
+              return;
+            }
+            ::kill(getpid(), lsig);
+          },
+          kLogFd,
+      };
+      if (bsd_aio::call(n, a, &r, kAioOps)) return r;
       ILOG(kMissing, "bsd %s (%d)", bsd_name(n), n);
       return Sys::fail(d::ENOSYS_);
     }

@@ -47,6 +47,8 @@
     <string name="gpu_body">iOS は可能な限りこのデバイスの GPU で描画します。利用できない場合はプロセッサで描画するため、動作はしますが遅くなります。</string>
     <string name="gpu_checking">GPU を確認中…</string>
     <string name="gpu_ok">GPU で iOS を描画できます。</string>
+    <string name="gpu_posters">内蔵壁紙のみ GPU で描画し、その他の iOS 画面は CPU で描画します。</string>
+    <string name="diag_poster_gpu">CPU（壁紙は GPU）</string>
     <string name="gpu_apps">文字盤とアプリは GPU で描画でき、画面合成はプロセッサで行います。</string>
     <string name="gpu_no_host">このビルドには GPU サポートが含まれていないため、iOS はプロセッサで描画します。</string>
     <string name="gpu_old_android">ハードウェア描画には Android 11 以降が必要です。iOS は CPU で描画します。</string>

@@ -3,6 +3,7 @@
 #include "proc.h"
 
 #include "battery.h"
+#include "bsd_aio.h"
 #include "fileport.h"
 #include "gpu.h"
 #include "hostlink.h"
@@ -36,7 +37,6 @@
 #include "shm.h"
 #include "signals.h"
 #include "threads.h"
-#include "bsd_aio.h"
 #include "vm.h"
 
 namespace idroid {
@@ -52,7 +52,6 @@ namespace {
 namespace d = idroid::darwin;
 
 pid_t fork_guest() {
-  bsd_aio::before_fork();
   battery::before_fork();
   hostlink::battery_before_fork();
   hostlink::volume_before_fork();
@@ -70,7 +69,6 @@ pid_t fork_guest() {
   hostlink::volume_after_fork(child == 0);
   hostlink::battery_after_fork(child == 0);
   battery::after_fork(child == 0);
-  bsd_aio::after_fork(child == 0);
   errno = saved_errno;
   return child;
 }
@@ -362,6 +360,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   }
 
   ILOG(kLoad, "exec %s: fd0 %s", path_buf, fcntl(0, F_GETFD) >= 0 ? "open" : "closed");
+  bsd_aio::reset();
   iosurface::reset();
   gpu::reset();
   loader::reset_and_map_shared_cache(loader::shared_cache_dir());
@@ -418,7 +417,6 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   threads::GuestRegs r{};
   r.pc = dyld.entry;
   r.sp = sp;
-  bsd_aio::after_exec();
   idroid_enter_guest_regs(&r.x[0]);
 }
 
@@ -896,10 +894,6 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     trap::reset_sync_after_fork();
     guest_signals_on_fork(current_thread());
     trap::necp_reset(trap::NecpReset::Spawn);
-  } else {
-    // SETEXEC did not fork: stop old-image AIO before file actions can close
-    // or replace descriptors, and before exec_image replaces guest memory.
-    bsd_aio::before_exec();
   }
   // File actions.
   bool keep[1025] = {};
@@ -1069,7 +1063,6 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   char** envp = copy_strings(a[2], added, nadded);
   // Other threads of the old image end with it (exec keeps only the calling thread).
   threads::kill_others();
-  bsd_aio::before_exec();
   threads::reset_after_fork();
   kevent::reset_after_fork();
   gpu::reset_after_fork();

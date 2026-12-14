@@ -1,258 +1,490 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+// Per-process POSIX AIO (Darwin syscalls 313..320, 421).
+//
+// XNU only admits vnode file descriptors (regular files, block/char devices; pipes and
+// sockets fail with ESPIPE), so pread/pwrite/write/fsync/fdatasync complete directly on
+// the calling thread without blocking indefinitely or spawning background threads that
+// would complicate fork/exec. Each request reserves a slot in the per-process table under
+// a futex lock, executes I/O unlocked (so concurrent aio_error/aio_suspend/aio_cancel
+// observe EINPROGRESS / AIO_NOTCANCELED and wake on completion), records its result, and
+// retains the completion entry until aio_return() consumes it.
 #include "bsd_aio.h"
 
 #include <fcntl.h>
-#include <pthread.h>
-#include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
-#include <cstddef>
-#include <limits>
+#include <climits>
+#include <cstring>
 
 #include "darwin.h"
-#include "signals.h"
-#include "torch.h"
-#include "vm.h"
+#include "shm.h"
+#include "gen/trap_names.inc"
 
 namespace idroid::bsd_aio {
 namespace {
-namespace d = darwin;
+
+using namespace idroid::gen;
+namespace d = idroid::darwin;
 using trap::Sys;
 
-// Darwin arm64 <sys/aio.h>: aiocb and the inlined sigevent. Only the public
-// input fields used by positional, poll-only read/write are needed here.
-struct Control {
-  int32_t fd;
-  int64_t offset;
-  uint64_t buffer;
-  uint64_t size;
-  int32_t priority;
-  int32_t align_event;
-  int32_t notify;
-  int32_t signo;
-  uint64_t event_value;
-  uint64_t notify_function;
-  uint64_t notify_attributes;
-  int32_t opcode;
-};
-static_assert(sizeof(Control) == 80 && offsetof(Control, offset) == 8 &&
-              offsetof(Control, buffer) == 16 && offsetof(Control, size) == 24 &&
-              offsetof(Control, priority) == 32 && offsetof(Control, notify) == 40 &&
-              offsetof(Control, opcode) == 72);
+constexpr size_t kMaxEntries = 256;
+constexpr int kDarwinNSig = 32;
+constexpr int kDarwinSigKill = 9;
+constexpr int kDarwinSigStop = 17;
 
-constexpr size_t kSlots = 32;
-constexpr size_t kMaxTransfer = 1 << 20;
-constexpr int kSigevNone = 0;
+enum class Kind : uint8_t { kRead, kWrite, kFsync, kDsync };
 
-enum class State { Free, Queued, Running, Done };
-struct Job {
-  State state = State::Free;
-  uint64_t key = 0, sequence = 0;
-  Control req{};
-  void* bounce = nullptr;
-  bool write = false;
-  ssize_t result = 0;
-  int error = 0;
-};
-Job jobs[kSlots];
-pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-pthread_cond_t work = PTHREAD_COND_INITIALIZER;
-pthread_cond_t completed = PTHREAD_COND_INITIALIZER;
-pthread_t worker;
-bool running = false;
-bool accepting = true;
-uint64_t next_sequence = 0;
-
-struct Hold {
-  Hold() { pthread_mutex_lock(&lock); }
-  ~Hold() { pthread_mutex_unlock(&lock); }
+struct Entry {
+  bool used;
+  bool done;
+  int fd;
+  int err;
+  int64_t ret;
+  uint64_t uaiocbp;
+  uint64_t gen;
+  uint64_t dev;
+  uint64_t ino;
 };
 
-bool using_fd(int fd) {
-  for (const auto& j : jobs)
-    if ((j.state == State::Queued || j.state == State::Running) && j.req.fd == fd)
-      return true;
-  return false;
+struct FdMeta {
+  int fl;
+  uint64_t dev;
+  uint64_t ino;
+};
+
+shm::Lock g_lock;
+Entry g_entries[kMaxEntries];
+uint64_t g_next_gen = 1;
+std::atomic<uint32_t> g_seq{0};
+
+int64_t now_ns() {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<int64_t>(ts.tv_sec) * 1000000000ll + ts.tv_nsec;
 }
 
-void release_buffer(Job& j) {
-  if (j.bounce) munmap(j.bounce, j.req.size);
-  j.bounce = nullptr;
-}
-
-void* run_worker(void*) {
-  Hold hold;
-  while (accepting) {
-    Job* job = nullptr;
-    for (auto& j : jobs)
-      if (j.state == State::Queued && (!job || j.sequence < job->sequence))
-        job = &j;
-    if (!job) {
-      pthread_cond_wait(&work, &lock);
-      continue;
+int validate_sigevent(const DarwinSigevent& ev) {
+  if (ev.notify == kSigevNone) return 0;
+  if (ev.notify == kSigevSignal) {
+    if (ev.signo <= 0 || ev.signo >= kDarwinNSig ||
+        ev.signo == kDarwinSigKill || ev.signo == kDarwinSigStop) {
+      return d::EINVAL_;
     }
-    job->state = State::Running;
-    pthread_mutex_unlock(&lock);
-
-    char zero_byte = 0;
-    void* buf = job->bounce ? job->bounce : &zero_byte;
-    ssize_t count;
-    do {
-      count = job->write ? pwrite(job->req.fd, buf, job->req.size, job->req.offset)
-                         : pread(job->req.fd, buf, job->req.size, job->req.offset);
-    } while (count < 0 && errno == EINTR);
-    int error = count < 0 ? d::err(errno) : 0;
-    // Darwin records the number of transferred bytes separately from the
-    // operation status; the host's -1 is not a byte count.
-    if (count < 0) count = 0;
-    if (!job->write && count > 0 && !trap::copy_out(job->req.buffer, buf, count)) {
-      count = 0;
-      error = d::EFAULT_;
-    }
-
-    pthread_mutex_lock(&lock);
-    release_buffer(*job);
-    job->result = count;
-    job->error = error;
-    job->state = State::Done;
-    pthread_cond_broadcast(&completed);
+    return 0;
   }
-  return nullptr;
+  return d::EINVAL_;
 }
 
-}  // namespace
-
-FdMutation::FdMutation(int fd) : locked_(fd >= 0) {
-  if (locked_) {
-    pthread_mutex_lock(&lock);
-    while (using_fd(fd)) pthread_cond_wait(&completed, &lock);
+int validate_fd(int fd, Kind kind, const Ops& ops, FdMeta* meta_out) {
+  if (fd < 0 || fd == ops.log_fd) return d::EBADF_;
+  int fl = fcntl(fd, F_GETFL);
+  if (fl < 0) return d::EBADF_;
+  int acc = fl & O_ACCMODE;
+  if (kind == Kind::kRead) {
+    if (acc == O_WRONLY) return d::EBADF_;
+  } else {
+    if (acc == O_RDONLY) return d::EBADF_;
   }
-}
-
-FdMutation::~FdMutation() {
-  if (locked_) pthread_mutex_unlock(&lock);
-}
-
-trap::Sys submit(uint64_t address, bool write) {
-  Control req{};
-  if (!trap::copy_in(&req, address, sizeof req)) return Sys::fail(d::EFAULT_);
-  if (req.notify != kSigevNone || req.priority != 0) return Sys::fail(d::ENOTSUP_);
-  if (req.offset < 0 ||
-      req.size > static_cast<uint64_t>(std::numeric_limits<int64_t>::max() - req.offset))
-    return Sys::fail(d::EINVAL_);
-  if (req.size > kMaxTransfer) return Sys::fail(d::EAGAIN_);
-  if (req.size && !vm::range_in_guest(req.buffer, req.size)) return Sys::fail(d::EFAULT_);
-  Hold hold;
-  if (!accepting) return Sys::fail(d::EAGAIN_);
-  if (write && torch::is_inherited_writable(req.fd)) return Sys::fail(d::EPERM_);
-  Job* free_slot = nullptr;
-  for (auto& j : jobs) {
-    if (j.state == State::Free) {
-      if (!free_slot) free_slot = &j;
-    } else if (j.key == address) {
-      return Sys::fail(d::EAGAIN_);
-    }
-  }
-  if (!free_slot) return Sys::fail(d::EAGAIN_);
-  // Borrow the original fd. Closing even an internal duplicate would drop the
-  // guest's process-owned POSIX record locks on this file. FdMutation prevents
-  // closing or replacing the original while a job can still use it.
-  int fd = req.fd;
-  Job j;
-  j.req = req;
-  auto fail = [&](int error) {
-    release_buffer(j);
-    return Sys::fail(error);
-  };
   struct stat st;
-  if (fstat(fd, &st) < 0) return fail(d::err(errno));
-  if (!S_ISREG(st.st_mode)) return fail(d::ENOTSUP_);
-  int flags = fcntl(fd, F_GETFL);
-  if (flags < 0) return fail(d::err(errno));
-  if ((flags & (O_ACCMODE | O_PATH)) == O_PATH ||
-      (flags & O_ACCMODE) == (write ? O_RDONLY : O_WRONLY))
-    return fail(d::EBADF_);
-  if (write && d::is_macos_sealed_fd(fd)) return fail(d::EROFS_);
-  if (req.size) {
-    void* p = mmap(nullptr, req.size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (p == MAP_FAILED) return fail(d::EAGAIN_);
-    j.bounce = p;
-    if (write && !trap::copy_in(j.bounce, req.buffer, req.size)) return fail(d::EFAULT_);
+  if (fstat(fd, &st) != 0) return d::err(errno);
+  if (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode)) return d::ESPIPE_;
+  if (!S_ISREG(st.st_mode) && !S_ISBLK(st.st_mode)) {
+    if (lseek(fd, 0, SEEK_CUR) < 0 && errno == ESPIPE) return d::ESPIPE_;
   }
-  if (!running) {
-    if (create_host_thread(&worker, nullptr, run_worker, nullptr) != 0)
-      return fail(d::EAGAIN_);
-    running = true;
+  if (meta_out) {
+    meta_out->fl = fl;
+    meta_out->dev = static_cast<uint64_t>(st.st_dev);
+    meta_out->ino = static_cast<uint64_t>(st.st_ino);
   }
-  j.key = address;
-  j.sequence = next_sequence++;
-  j.write = write;
-  j.state = State::Queued;
-  *free_slot = j;
-  pthread_cond_signal(&work);
-  return Sys::ok();
+  return 0;
 }
 
-trap::Sys status(uint64_t address, bool reap) {
-  Hold hold;
-  for (auto& j : jobs) {
-    if (j.state == State::Free || j.key != address) continue;
-    if (j.state != State::Done)
-      return reap ? Sys::fail(d::EINPROGRESS_) : Sys::ok(d::EINPROGRESS_);
-    if (!reap) return Sys::ok(j.error);
-    // A completed operation's error is returned by aio_error, not as the
-    // syscall's own errno. aio_return still reaps it and returns its byte count.
-    auto result = Sys::ok(static_cast<uint64_t>(j.result));
-    j = {};
-    return result;
+int validate_request(const DarwinAiocb& cb, Kind kind, const Ops& ops, FdMeta* meta_out) {
+  // XNU ignores aio_reqprio (Darwin does not implement _POSIX_PRIORITIZED_IO), so stack
+  // aiocbs that leave aio_reqprio uninitialized must not be rejected.
+  if (kind == Kind::kRead || kind == Kind::kWrite) {
+    if (cb.offset < 0 || cb.nbytes > static_cast<uint64_t>(INT32_MAX) || cb.buf == 0) {
+      return d::EINVAL_;
+    }
+  }
+  if (int e = validate_sigevent(cb.sigevent)) return e;
+  return validate_fd(cb.fildes, kind, ops, meta_out);
+}
+
+// Reserves an in-progress slot for uaiocbp; returns slot index or -1 if duplicate/full.
+int reserve_slot(uint64_t uaiocbp, int fd, const FdMeta& meta, uint64_t* gen_out) {
+  shm::Hold h(g_lock);
+  int free_idx = -1;
+  for (size_t i = 0; i < kMaxEntries; ++i) {
+    if (g_entries[i].used) {
+      if (g_entries[i].uaiocbp == uaiocbp) return -1;
+    } else if (free_idx < 0) {
+      free_idx = static_cast<int>(i);
+    }
+  }
+  if (free_idx < 0) return -1;
+  uint64_t gen = g_next_gen++;
+  g_entries[free_idx] = {true, false, fd, d::EINPROGRESS_, -1, uaiocbp, gen, meta.dev, meta.ino};
+  *gen_out = gen;
+  return free_idx;
+}
+
+void complete_slot(int slot, uint64_t gen, int err, int64_t ret) {
+  {
+    shm::Hold h(g_lock);
+    if (slot >= 0 && static_cast<size_t>(slot) < kMaxEntries &&
+        g_entries[slot].used && g_entries[slot].gen == gen) {
+      g_entries[slot].err = err;
+      g_entries[slot].ret = ret;
+      g_entries[slot].done = true;
+      g_seq.fetch_add(1, std::memory_order_release);
+    }
+  }
+  shm::futex_wake_all(&g_seq);
+}
+
+// Delays aio_fsync/fdatasync behind earlier unfinished requests on the same descriptor
+// (or same underlying inode) so a concurrent sync cannot overtake an in-flight write.
+void wait_prior_ops(int fd, const FdMeta& meta, uint64_t my_gen) {
+  while (true) {
+    uint32_t seq;
+    bool has_prior = false;
+    {
+      shm::Hold h(g_lock);
+      for (const auto& e : g_entries) {
+        if (!e.used || e.done || e.gen >= my_gen) continue;
+        if (e.fd == fd || (meta.ino != 0 && e.ino == meta.ino && e.dev == meta.dev)) {
+          has_prior = true;
+          break;
+        }
+      }
+      if (!has_prior) return;
+      seq = g_seq.load(std::memory_order_acquire);
+    }
+    bool interrupted = false;
+    shm::wait(&g_seq, seq, -1, &interrupted);
+  }
+}
+
+// Reserves a slot and executes an already-validated request. Returns 0 on submission
+// (with I/O result stored in the completion table), or EAGAIN if duplicate/full.
+// When io_err_out is non-null, receives the completed I/O error (0 on success).
+int execute_validated(uint64_t uaiocbp, const DarwinAiocb& cb, Kind kind, const FdMeta& meta,
+                      bool notify, const Ops& ops, int* io_err_out = nullptr) {
+  uint64_t gen = 0;
+  int slot = reserve_slot(uaiocbp, cb.fildes, meta, &gen);
+  if (slot < 0) return d::EAGAIN_;
+
+  ssize_t r = 0;
+  int io_err = 0;
+  const size_t nbytes = static_cast<size_t>(cb.nbytes);
+  if ((kind == Kind::kRead || kind == Kind::kWrite) && nbytes > 0 &&
+      !ops.range_in_guest(cb.buf, nbytes)) {
+    // Reject non-guest addresses (e.g. __PAGEZERO < 4 GiB, where host/ikernel mappings live)
+    // as an I/O EFAULT completion without touching host memory, matching unmapped guest pages.
+    r = -1;
+    errno = EFAULT;
+  } else if (kind == Kind::kRead) {
+    do {
+      r = pread(cb.fildes, reinterpret_cast<void*>(cb.buf), nbytes, static_cast<off_t>(cb.offset));
+      if (r < 0 && errno == EFAULT && ops.prepare_write && ops.prepare_write(cb.buf, nbytes)) {
+        r = pread(cb.fildes, reinterpret_cast<void*>(cb.buf), nbytes, static_cast<off_t>(cb.offset));
+      }
+    } while (r < 0 && errno == EINTR);
+  } else if (kind == Kind::kWrite) {
+    const bool append = (meta.fl & O_APPEND) != 0;
+    do {
+      r = append ? write(cb.fildes, reinterpret_cast<const void*>(cb.buf), nbytes)
+                 : pwrite(cb.fildes, reinterpret_cast<const void*>(cb.buf), nbytes,
+                          static_cast<off_t>(cb.offset));
+    } while (r < 0 && errno == EINTR);
+  } else if (kind == Kind::kFsync) {
+    wait_prior_ops(cb.fildes, meta, gen);
+    do {
+      r = fsync(cb.fildes);
+    } while (r < 0 && errno == EINTR);
+  } else {
+    wait_prior_ops(cb.fildes, meta, gen);
+    do {
+      r = fdatasync(cb.fildes);
+    } while (r < 0 && errno == EINTR);
+  }
+
+  if (r < 0) {
+    io_err = d::err(errno);
+    r = -1;
+  }
+
+  complete_slot(slot, gen, io_err, static_cast<int64_t>(r));
+  if (io_err_out) *io_err_out = io_err;
+  if (notify && cb.sigevent.notify == kSigevSignal && ops.deliver_signal) {
+    ops.deliver_signal(cb.sigevent.signo);
+  }
+  return 0;
+}
+
+int submit_one(uint64_t uaiocbp, const DarwinAiocb& cb, Kind kind, bool notify, const Ops& ops,
+               int* io_err_out = nullptr) {
+  FdMeta meta{};
+  if (int e = validate_request(cb, kind, ops, &meta)) return e;
+  return execute_validated(uaiocbp, cb, kind, meta, notify, ops, io_err_out);
+}
+
+Sys do_aio_rw(uint64_t uaiocbp, Kind kind, const Ops& ops) {
+  DarwinAiocb cb{};
+  if (!uaiocbp || !ops.copy_in(&cb, uaiocbp, sizeof cb)) return Sys::fail(d::EFAULT_);
+  int e = submit_one(uaiocbp, cb, kind, true, ops);
+  return e ? Sys::fail(e) : Sys::ok(0);
+}
+
+Sys do_aio_fsync(int op, uint64_t uaiocbp, const Ops& ops) {
+  Kind kind;
+  if (op == kDarwinOSync || op == 0) {
+    kind = Kind::kFsync;
+  } else if (op == kDarwinODSync) {
+    kind = Kind::kDsync;
+  } else {
+    return Sys::fail(d::EINVAL_);
+  }
+  DarwinAiocb cb{};
+  if (!uaiocbp || !ops.copy_in(&cb, uaiocbp, sizeof cb)) return Sys::fail(d::EFAULT_);
+  int e = submit_one(uaiocbp, cb, kind, true, ops);
+  return e ? Sys::fail(e) : Sys::ok(0);
+}
+
+Sys do_aio_error(uint64_t uaiocbp) {
+  if (!uaiocbp) return Sys::fail(d::EINVAL_);
+  shm::Hold h(g_lock);
+  for (const auto& e : g_entries) {
+    if (e.used && e.uaiocbp == uaiocbp) {
+      return Sys::ok(static_cast<uint64_t>(e.done ? e.err : d::EINPROGRESS_));
+    }
   }
   return Sys::fail(d::EINVAL_);
 }
 
-void before_fork() { pthread_mutex_lock(&lock); }
-
-void after_fork(bool child) {
-  if (child) {
-    // Parent worker threads are not inherited. The child drops its copy of the
-    // jobs and leaves the inherited guest descriptors untouched.
-    for (auto& j : jobs) {
-      release_buffer(j);
-      j = {};
+Sys do_aio_return(uint64_t uaiocbp) {
+  if (!uaiocbp) return Sys::fail(d::EINVAL_);
+  shm::Hold h(g_lock);
+  for (auto& e : g_entries) {
+    if (e.used && e.uaiocbp == uaiocbp) {
+      if (!e.done) return Sys::fail(d::EINPROGRESS_);
+      int64_t ret = e.ret;
+      e.used = false;
+      return Sys::ok(static_cast<uint64_t>(ret));
     }
-    work = PTHREAD_COND_INITIALIZER;
-    completed = PTHREAD_COND_INITIALIZER;
-    running = false;
-    accepting = true;
-    next_sequence = 0;
   }
-  pthread_mutex_unlock(&lock);
+  return Sys::fail(d::EINVAL_);
 }
 
-void before_exec() {
-  pthread_mutex_lock(&lock);
-  accepting = false;
-  pthread_cond_signal(&work);
-  bool join = running;
-  pthread_mutex_unlock(&lock);
-  // An in-progress operation may still be copying to the old image. It must
-  // finish before the VM is replaced. Queued operations need not run.
-  if (join) pthread_join(worker, nullptr);
-  Hold hold;
-  for (auto& j : jobs) {
-    release_buffer(j);
-    j = {};
+Sys do_aio_cancel(int fd, uint64_t uaiocbp, const Ops& ops) {
+  if (fd < 0 || fd == ops.log_fd || fcntl(fd, F_GETFL) < 0) return Sys::fail(d::EBADF_);
+  if (uaiocbp) {
+    DarwinAiocb cb{};
+    if (!ops.copy_in(&cb, uaiocbp, sizeof cb)) return Sys::fail(d::EFAULT_);
+    if (cb.fildes != fd) return Sys::fail(d::EBADF_);
   }
-  pthread_cond_broadcast(&completed);
-  running = false;
-  next_sequence = 0;
+  shm::Hold h(g_lock);
+  for (const auto& e : g_entries) {
+    if (!e.used || e.fd != fd) continue;
+    if (uaiocbp && e.uaiocbp != uaiocbp) continue;
+    if (!e.done) return Sys::ok(kAioNotCanceled);
+  }
+  return Sys::ok(kAioAllDone);
 }
 
-void after_exec() {
-  Hold hold;
-  accepting = true;
+Sys do_aio_suspend(uint64_t list_addr, int nent, uint64_t timeout_addr, const Ops& ops) {
+  if (nent < 1 || static_cast<size_t>(nent) > kMaxEntries) return Sys::fail(d::EINVAL_);
+  bool has_timeout = timeout_addr != 0;
+  int64_t deadline = 0;
+  if (has_timeout) {
+    d::timespec_ ts{};
+    if (!ops.copy_in(&ts, timeout_addr, sizeof ts)) return Sys::fail(d::EFAULT_);
+    if (ts.sec < 0 || ts.nsec < 0 || ts.nsec >= 1000000000ll) return Sys::fail(d::EINVAL_);
+    int64_t t = now_ns();
+    int64_t dur = ts.sec > (INT64_MAX - ts.nsec) / 1000000000ll
+                      ? INT64_MAX
+                      : ts.sec * 1000000000ll + ts.nsec;
+    deadline = dur > INT64_MAX - t ? INT64_MAX : t + dur;
+  }
+
+  uint64_t ptrs[kMaxEntries];
+  if (!list_addr || !ops.copy_in(ptrs, list_addr, static_cast<size_t>(nent) * sizeof(uint64_t))) {
+    return Sys::fail(d::EFAULT_);
+  }
+
+  while (true) {
+    uint32_t seq;
+    bool any_work = false;
+    bool any_pending = false;
+    {
+      shm::Hold h(g_lock);
+      for (const auto& e : g_entries) {
+        if (e.used) {
+          any_work = true;
+          break;
+        }
+      }
+      if (!any_work) return Sys::fail(d::EINVAL_);
+      for (int i = 0; i < nent; ++i) {
+        uint64_t p = ptrs[i];
+        if (!p) continue;
+        for (const auto& e : g_entries) {
+          if (e.used && e.uaiocbp == p) {
+            if (e.done) return Sys::ok(0);
+            any_pending = true;
+          }
+        }
+      }
+      seq = g_seq.load(std::memory_order_acquire);
+    }
+
+    int64_t left = -1;
+    if (has_timeout) {
+      left = deadline - now_ns();
+      if (left <= 0) return Sys::fail(d::EAGAIN_);
+    } else if (!any_pending) {
+      // No listed aiocbp is active or complete, and no timeout was given: avoid hanging forever.
+      return Sys::fail(d::EINVAL_);
+    }
+
+    bool interrupted = false;
+    bool woke = shm::wait(&g_seq, seq, left, &interrupted);
+    if (interrupted) return Sys::fail(d::EINTR_);
+    if (!woke && has_timeout) {
+      // Re-check once in case a matching op completed as the timeout expired.
+      shm::Hold h(g_lock);
+      for (int i = 0; i < nent; ++i) {
+        uint64_t p = ptrs[i];
+        if (!p) continue;
+        for (const auto& e : g_entries) {
+          if (e.used && e.uaiocbp == p && e.done) return Sys::ok(0);
+        }
+      }
+      return Sys::fail(d::EAGAIN_);
+    }
+  }
+}
+
+Sys do_lio_listio(int mode, uint64_t list_addr, int nent, uint64_t sig_addr, const Ops& ops) {
+  if (mode != kLioNoWait && mode != kLioWait) return Sys::fail(d::EINVAL_);
+  if (nent < 1 || nent > kAioListioMax) return Sys::fail(d::EINVAL_);
+
+  DarwinSigevent sig{};
+  const bool has_sig = mode == kLioNoWait && sig_addr != 0;
+  if (has_sig) {
+    if (!ops.copy_in(&sig, sig_addr, sizeof sig)) return Sys::fail(d::EFAULT_);
+    if (int e = validate_sigevent(sig)) return Sys::fail(e);
+  }
+
+  uint64_t ptrs[kAioListioMax];
+  if (!list_addr || !ops.copy_in(ptrs, list_addr, static_cast<size_t>(nent) * sizeof(uint64_t))) {
+    return Sys::fail(d::EFAULT_);
+  }
+
+  // Copy in and validate all non-null, non-NOP entries before executing any I/O so an
+  // invalid entry rejects the batch without modifying files or leaving partial completions.
+  struct Prepared {
+    uint64_t uaiocbp;
+    DarwinAiocb cb;
+    Kind kind;
+    FdMeta meta;
+  };
+  Prepared items[kAioListioMax];
+  int count = 0;
+  for (int i = 0; i < nent; ++i) {
+    uint64_t p = ptrs[i];
+    if (!p) continue;
+    DarwinAiocb cb{};
+    if (!ops.copy_in(&cb, p, sizeof cb)) return Sys::fail(d::EFAULT_);
+    Kind kind;
+    if (cb.lio_opcode == kLioNop) {
+      continue;
+    } else if (cb.lio_opcode == kLioRead) {
+      kind = Kind::kRead;
+    } else if (cb.lio_opcode == kLioWrite) {
+      kind = Kind::kWrite;
+    } else {
+      return Sys::fail(d::EINVAL_);
+    }
+    FdMeta meta{};
+    if (int e = validate_request(cb, kind, ops, &meta)) return Sys::fail(e);
+    items[count++] = {p, cb, kind, meta};
+  }
+
+  // Execute validated entries. Per-entry signals are suppressed for lio_listio (both
+  // LIO_WAIT and LIO_NOWAIT), matching XNU kern_aio.c which delivers only the single
+  // list-level notification for LIO_NOWAIT.
+  bool had_error = false;
+  bool had_again = false;
+  int submitted = 0;
+  for (int i = 0; i < count; ++i) {
+    int io_err = 0;
+    int e = execute_validated(items[i].uaiocbp, items[i].cb, items[i].kind, items[i].meta,
+                              /*notify=*/false, ops, &io_err);
+    if (e == d::EAGAIN_) {
+      had_again = true;
+    } else if (e != 0) {
+      had_error = true;
+    } else {
+      ++submitted;
+      if (mode == kLioWait && io_err != 0) had_error = true;
+    }
+  }
+
+  if (mode == kLioNoWait && has_sig && sig.notify == kSigevSignal && submitted > 0 &&
+      ops.deliver_signal) {
+    ops.deliver_signal(sig.signo);
+  }
+  if (had_again) return Sys::fail(d::EAGAIN_);
+  if (had_error) return Sys::fail(d::EIO_);
+  return Sys::ok(0);
+}
+
+}  // namespace
+
+bool call(int num, const uint64_t* a, Sys* out, const Ops& ops) {
+  switch (num) {
+    case B_aio_fsync:
+      *out = do_aio_fsync(static_cast<int>(a[0]), a[1], ops);
+      return true;
+    case B_aio_return:
+      *out = do_aio_return(a[0]);
+      return true;
+    case B_aio_suspend:
+    case B_aio_suspend_nocancel:
+      *out = do_aio_suspend(a[0], static_cast<int>(a[1]), a[2], ops);
+      return true;
+    case B_aio_cancel:
+      *out = do_aio_cancel(static_cast<int>(a[0]), a[1], ops);
+      return true;
+    case B_aio_error:
+      *out = do_aio_error(a[0]);
+      return true;
+    case B_aio_read:
+      *out = do_aio_rw(a[0], Kind::kRead, ops);
+      return true;
+    case B_aio_write:
+      *out = do_aio_rw(a[0], Kind::kWrite, ops);
+      return true;
+    case B_lio_listio:
+      *out = do_lio_listio(static_cast<int>(a[0]), a[1], static_cast<int>(a[2]), a[3], ops);
+      return true;
+    default:
+      return false;
+  }
+}
+
+void reset() {
+  g_lock.s_.store(0, std::memory_order_relaxed);
+  memset(g_entries, 0, sizeof g_entries);
+  g_next_gen = 1;
+  g_seq.fetch_add(1, std::memory_order_relaxed);
 }
 
 }  // namespace idroid::bsd_aio
