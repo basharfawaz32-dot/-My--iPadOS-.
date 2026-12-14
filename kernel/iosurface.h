@@ -66,6 +66,17 @@ void unhold(uint32_t id);
 bool pages_for_gpu(uint32_t id, uint64_t base, uint64_t length, uint64_t* at, uint64_t* pages_length);
 // Before this process reads the pixels of surface `id` without a lock of the client's (the
 // panel link's scan of the front buffer): they hold what the GPU drew.
-void cpu_reads(uint32_t id);
+bool cpu_reads(uint32_t id);
+// Identify two already locked CPU ranges within one surface. The descriptor
+// belongs to gpu::surface_ram and must not be closed by the caller.
+bool ram_planes(uint64_t y, uint64_t y_bytes, uint64_t uv, uint64_t uv_bytes,
+                int* fd, uint64_t* y_at, uint64_t* uv_at);
+bool carplay_pair(uint32_t src, uint32_t dst, bool& defer);
+bool carplay_scope(uint64_t mode);
+bool carplay_fallback(uint64_t y = 0);
+void carplay_encoded(uint64_t token);
+uint64_t carplay_token(uint64_t y, uint64_t uv, uint64_t ys, uint64_t uvs);
+bool scale_display(uint32_t src, uint32_t dst, bool source_synchronized, uint64_t token = 0,
+                   bool defer = false, uint64_t* retired = nullptr);
 
 }  // namespace idroid::iosurface

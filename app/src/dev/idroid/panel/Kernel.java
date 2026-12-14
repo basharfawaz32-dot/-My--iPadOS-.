@@ -20,6 +20,25 @@ import java.net.Socket;
  * the GPU's host (Gpu), started before them where the device has a GPU for it.
  */
 final class Kernel {
+    private static native boolean startAvc(String endpoint);
+    private static String avcEndpoint;
+
+    // Called from synchronized boot(). The listener belongs to this app process.
+    // MediaCodec and shared frame storage are allocated only on first use.
+    private static void configureAvc(ProcessBuilder child) {
+        try {
+            if (avcEndpoint == null) {
+                System.loadLibrary("idroidavc");
+                String name = "idroid-avc-" + java.util.UUID.randomUUID();
+                if (!startAvc(name)) return;
+                avcEndpoint = name;
+            }
+            child.environment().put("IDROID_AVC", avcEndpoint);
+        } catch (UnsatisfiedLinkError e) {
+            Log.w(TAG, "Android encoder unavailable", e);
+        }
+    }
+
     private static final String TAG = "iDroid";
     private static final long PANEL_GONE_MS = 5000;  // for a killed system's panel link to close
     /**
@@ -146,11 +165,15 @@ final class Kernel {
         ended.delete();  // what an earlier system said as it ended
         final int thisBoot = generation;
         try {
-            process = new ProcessBuilder(cmd)
+            ProcessBuilder builder = new ProcessBuilder(cmd)
                     .directory(home)
                     .redirectErrorStream(true)
-                    .redirectOutput(new File(home, "ikernel.log"))
-                    .start();
+                    .redirectOutput(new File(home, "ikernel.log"));
+            if (device == Device.PHONE) {
+                configureAvc(builder);
+                builder.environment().put("IDROID_CARPLAY_GPU", "1");
+            }
+            process = builder.start();
             synchronized (boot) {
                 boot.launched = android.os.SystemClock.elapsedRealtime();
                 boot.child = process;

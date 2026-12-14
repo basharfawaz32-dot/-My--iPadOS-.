@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E6=9D=8E=E6=AD=A3=E8=BE=BE?= <lizhengda@starfire.site>
+Date: Mon, 14 Dec 2026 00:08:26 +0800
+Subject: [PATCH] Android: skip undriven black frames on display 1
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The secondary Android image reader pairs each queued buffer with a guest present. A synthetic black frame at window startup or reset precedes the first guest frame and offsets that FIFO.
+
+Upstream-Status: Pending
+Signed-off-by: 李正达 <lizhengda@starfire.site>
+---
+ crates/reims-vgpu/src/graphics.rs | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index 2579337dac3af427f1c5a9b40603b40e7a4a206b..703ed8f6c45da482edbf1979711f7a2d6be38460 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -1394,7 +1394,12 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
+                 // nothing on a display after display 0 with a window, as before; a device without
+                 // windows draws nothing then.
+                 let shown = Arc::new(Shown {
+-                    black_undriven: display > 0 && window_config.is_some(),
++                    // Android port 1 feeds a FIFO image reader. A black draw on
++                    // open or reset has no matching present and shifts every
++                    // subsequent capture by a frame.
++                    black_undriven: display > 0
++                        && window_config.is_some()
++                        && !(cfg!(target_os = "android") && display == 1),
+                     ..Shown::default()
+                 });
+                 let window_config = window_config.map(|mut window_config| {

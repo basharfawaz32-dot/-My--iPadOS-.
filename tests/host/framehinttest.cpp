@@ -156,6 +156,7 @@ void test_thread_cap() {
         "over the cap, the preferred threads truncated: the reporter's first, then the host's in order");
   check(logged("takes 32 of the 45 threads") == 1, "one line for the truncated session");
   for (int32_t tid = 146; tid <= 150; ++tid) fake.threads.push_back(tid);
+  fake.window.push_back(150);  // change the selected set as well as the total
   second(hint);
   second(hint);
   check(fake.sets == 1 && fake.set_to[0].size() == 32,
@@ -209,6 +210,43 @@ void test_all_refused_is_not_retried() {
   check(fake.creates == 10 && fake.asked.size() == 10 && fake.asked[5] == 11,
         "a changed set asks once more, from its size down");
   check(logged("was refused") == 1, "still one refusal line");
+}
+
+void test_shared_target() {
+  Fake fake;
+  g = &fake;
+  fake.threads = {101};
+  FrameHint hint(seam_say, test_seams(), &fake);
+  auto scaler = [&] { hint.report(4000000, 16000000, 0, 0, 0, true); };
+  scaler();
+  hint.report(5000000, 8000000);
+  fake.now += 16000000;
+  scaler();
+  check(fake.targets.back() == 6000000 && fake.reports.size() == 2,
+        "a concurrent scaler does not relax the active window target");
+  fake.now += 16000000;
+  scaler();
+  check(fake.targets.back() == 12000000 && fake.reports.size() == 3,
+        "scaler reports resume after two idle periods");
+}
+
+void test_worker_churn() {
+  Fake fake;
+  g = &fake;
+  for (int tid = 101; tid <= 135; ++tid) fake.threads.push_back(tid);
+  fake.self = 115;
+  FrameHint hint(seam_say, test_seams(), &fake);
+  second(hint);
+  fake.threads.push_back(136);
+  fake.workers.push_back(136);
+  second(hint);
+  second(hint);
+  check(fake.creates == 1 && fake.sets == 0, "an extra unselected worker leaves the session alone");
+  fake.threads.push_back(137);
+  fake.window.push_back(137);
+  second(hint);
+  second(hint);
+  check(fake.sets == 1 && fake.set_to.back()[1] == 137, "a new window thread still updates the session");
 }
 
 void test_growth_after_a_session() {
@@ -283,6 +321,8 @@ int main() {
   test_no_retry_while_threads_stand();
   test_all_refused_is_not_retried();
   test_growth_after_a_session();
+  test_worker_churn();
+  test_shared_target();
   test_recreate_without_set_threads();
   test_frame_threads_prioritized();
   if (failures) {
