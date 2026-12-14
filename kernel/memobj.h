@@ -9,6 +9,7 @@
 // until a write occurs (on_write_fault / prepare_write), allowing repeated mach_vm_copy +
 // make_entry(VM_COPY) handoffs (e.g. lsd's 11.5 MiB CSStore) to run zero-copy.
 #pragma once
+#include <atomic>
 #include <cstdint>
 
 namespace idroid::memobj {
@@ -92,6 +93,8 @@ void note_region(uint64_t addr, uint64_t len);
 // Its mapping becomes another, with the same bytes at the same place (vm::make_shareable).
 void forget_region(uint64_t addr, uint64_t len);
 void on_protect(uint64_t addr, uint64_t len, int new_prot);
+inline std::atomic<uint64_t> g_maps_gen{1};
+inline void bump_maps_gen() { g_maps_gen.fetch_add(1, std::memory_order_release); }
 void reset_local();
 void reset_lock_after_fork();
 

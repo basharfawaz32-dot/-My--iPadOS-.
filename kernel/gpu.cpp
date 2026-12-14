@@ -23,6 +23,7 @@
 #include "gpu_link.h"
 #include "iosurface.h"
 #include "log.h"
+#include "memobj.h"
 #include "path.h"
 #include "shm.h"
 #include "vm.h"
@@ -401,9 +402,11 @@ int32_t host_method(uint32_t selector, const std::vector<uint64_t>& in, const st
     std::lock_guard<std::mutex> hold(g_lock);
     auto it = g_blocks.find(in[0]);
     if (it != g_blocks.end()) {
-      if (g_window)
+      if (g_window) {
         mmap(reinterpret_cast<void*>(g_window + it->first), it->second, PROT_NONE,
              MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+        memobj::bump_maps_gen();
+      }
       g_blocks.erase(it);
     }
   }
@@ -452,6 +455,7 @@ int32_t host_method(uint32_t selector, const std::vector<uint64_t>& in, const st
       return kIOReturnNoMemory;
     }
     g_blocks[rp.map_offset] = rp.map_size;
+    memobj::bump_maps_gen();
   }
   return 0;
 }
