@@ -83,6 +83,8 @@ void power(bool) {}
 void sensor_interval(Sensor, uint32_t) {}
 void set_scanout(bool (*)(Picture*), void (*)()) {}
 void changed(bool) {}
+void cursor_image(uint32_t, uint32_t, const uint8_t*) {}
+void cursor_pos(int32_t, int32_t, uint32_t, uint32_t, uint32_t, uint32_t, bool) {}
 }  // namespace hostlink
 
 namespace battery {

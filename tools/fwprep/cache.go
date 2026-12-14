@@ -1074,7 +1074,7 @@ func refreshWatchCachePatches(root string) error {
 	return writeFileAtomic(stamp, []byte(watchCachePatchVersion))
 }
 
-const macCachePatchVersion = "mac-2\n" // mac-1: libmalloc fallback; mac-2: .resolve/33, umask perms, 8-bit FB, LaunchAgents prune
+const macCachePatchVersion = "mac-3\n" // mac-1: libmalloc fallback; mac-2: .resolve/33, umask perms, 8-bit FB, LaunchAgents prune; mac-3: HW cursor (CAUseSWCursor=false)
 
 func refreshMacCachePatches(root string) error {
 	if !isMac(root) {
