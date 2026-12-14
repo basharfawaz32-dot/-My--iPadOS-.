@@ -147,7 +147,11 @@ int main() {
   assert(wifi::query(cache, state, false, reply, scan, 3, &cursor, ies) == d::EACCES_);
   assert(!wifi::query(cache, state, true, reply, scan, 3, &cursor, ies));
   assert(cursor == 2 && reply.payload[138] == 4 && !memcmp(reply.payload + 140, ies + 64, 4));
+  assert(!wifi::query(cache, state, true, reply, scan, 3, &cursor, ies) && cursor == 3);
+  reply = {};
+  assert(wifi::query(cache, state, true, reply, scan, 3, &cursor, ies) == d::ENOENT_ && !reply.length);
   cursor = 0;
+  assert(wifi::query(cache, state, true, reply, nullptr, 0, &cursor) == d::ENOENT_);
   ies[65] = 63;
   assert(!wifi::query(cache, state, true, reply, scan, 3, &cursor, ies));
   assert(reply.payload[138] == 0 && reply.payload[140] == 0);

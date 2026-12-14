@@ -229,14 +229,16 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
 
 ## Guest networking
 
-Darwin interface ioctls, routing sysctls and IOKit expose an Ethernet interface `en0`
+Darwin interface ioctls, routing sysctls and IOKit expose the interface `en0`
 at the same index (4) as NECP. `kernel/bsd_if.cpp` selects the source address with a
 UDP connect which sends no traffic. The panel writes the default network's IPv4
 addresses, masks, gateways, route flags, transport and Linux interface index to
 `network-v4` beside the root. The final 32-bit network-order word holds default route,
 Wi-Fi, known transport, cellular and Ethernet in bits 0 through 4, with ifindex in bits
 8 through 31. A VPN does not inherit its underlying radio type. Interface ioctls
-expose Wi-Fi media on a direct Wi-Fi path. IOKit still uses an Ethernet controller.
+expose Wi-Fi media on a direct Wi-Fi path. On phones with Wi-Fi the panel sets
+`IDROID_WIFI=1` and IOKit publishes AppleWLANDriver and IO80211Interface.
+Other configurations use the Ethernet controller.
 Explicit IP_BOUND_IF, IPV6_BOUND_IF, IPv6 scope IDs and IPV6_MULTICAST_IF translate
 guest indices to the current host interfaces. These options cannot select a separate
 Android Network for an accessory. See [Wi-Fi](wifi.md).

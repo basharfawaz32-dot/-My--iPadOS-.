@@ -54,46 +54,51 @@ Sys wireless_ioctl(uint32_t cmd, uint64_t arg) {
   const bool get = (cmd & 255) == 201;
   bool trusted = !strcmp(g_exe_path, "/usr/sbin/wifid") || !strcmp(g_exe_path, "/usr/libexec/wifid");
   wifi::Reply result;
-  static thread_local uint8_t scan[4096];
-  static thread_local unsigned count, cursor, cached_cursor;
-  unsigned& position = req.selector == 390 ? cached_cursor : cursor;
-  static thread_local time_t lease;
+  // GET11 and GET390 may interleave while Android publishes new scans.
+  // Keep each cursor and its records together until enumeration ends.
+  struct Scan {
+    uint8_t data[4096];
+    unsigned count, cursor;
+    time_t lease;
+  };
+  static thread_local Scan active{}, cached{};
+  const bool cache = get && req.selector == 390;
+  auto& scan = cache ? cached : active;
+  const bool start = !get && (req.selector == 10 || req.selector == 86);
   const auto now = time(nullptr);
-  const bool refresh = trusted && ((req.selector == 11 && (!cursor || now < lease || now - lease > 18))
-                                    || (!get && (req.selector == 10 || req.selector == 86)));
-  const bool snapshot = trusted && get && (req.selector == 27 || req.selector == 254 || req.selector == 103 || req.selector == 390);
+  const bool refresh = trusted && (start || ((cache || (get && req.selector == 11)) &&
+      (!scan.cursor || now < scan.lease || now - scan.lease > 18)));
+  const bool snapshot = trusted && get && (req.selector == 27 || req.selector == 254 || req.selector == 103);
   uint8_t observed[4096];
   unsigned observed_count = 0;
   auto link = snapshot ? wlan_state(&observed, &observed_count)
-                       : refresh ? wlan_state(&scan, &count) : wlan_state();
+                       : refresh ? wlan_state(&scan.data, &scan.count) : wlan_state();
   if (req.selector == 51) {
     const char* region = getenv("IDROID_WIFI_COUNTRY");
     if (region && strlen(region) == 2) memcpy(link.country, region, 2);
   }
-  if (refresh) { cursor = 0; lease = now; }
-  if (trusted && ((!get && (req.selector == 10 || req.selector == 86)) || (get && req.selector == 390 && observed_count <= 1))) {
-    // Coalesce demand until the authenticated companion consumes it.
+  if (refresh) { scan.cursor = 0; scan.lease = now; }
+  if (refresh && (start || (cache && scan.count <= 1))) {
+    // WlanLink consumes the request on its next publication.
     char file[path::kMax + 32];
     snprintf(file, sizeof file, "%s/../wlan-refresh", path::root());
     int fd = open(file, O_CREAT|O_TRUNC|O_NOFOLLOW|O_CLOEXEC|O_WRONLY|O_NONBLOCK, 0600);
     if (fd >= 0) close(fd);
   }
-  unsigned next = position;
-  int error = get ? wifi::query(req, link, trusted, result, snapshot ? observed : scan,
-                                snapshot ? observed_count : count, &next,
-                                snapshot ? observed + 64 * observed_count : scan + 64 * count)
-                  : wifi::set(req, trusted, scan, count, &next);
+  unsigned next = scan.cursor;
+  const auto* records = snapshot ? observed : scan.data;
+  const unsigned count = snapshot ? observed_count : scan.count;
+  int error = get ? wifi::query(req, link, trusted, result, records, count, &next, records + 64 * count)
+                  : wifi::set(req, trusted, records, count, &next);
   if (!error && result.length && !copy_out(req.buffer, result.payload, result.length)) error = d::EFAULT_;
   if (!error && get) {
     uint32_t value = result.length ? result.length : result.scalar;
     if (!copy_out(arg + offset + (result.length ? 8 : 4), &value, sizeof value)) error = d::EFAULT_;
   }
-  if (!error) position = next;
-  if (!error && !get && (req.selector == 10 || req.selector == 86)) wifi_scan_done();
-  if (error == d::EIO_ && (req.selector == 390 || req.selector == 11)) {
-    position = 0;
-    if (req.selector == 390) error = d::ENOENT_;
-  }
+  if (!error) scan.cursor = next;
+  if (!error && start) wifi_scan_done();
+  if ((cache && error == d::ENOENT_) || (req.selector == 11 && error == d::EIO_))
+    scan.cursor = 0;
   // Log only interface metadata, never the value or contents of a request.
   static std::atomic<unsigned> counts[2048]{};
   if (log_on(Log::kMissing) && counts[(get ? 0 : 1024) + (req.selector % 1024)].fetch_add(1, std::memory_order_relaxed) < 4)

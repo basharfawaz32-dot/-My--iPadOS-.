@@ -187,7 +187,7 @@ inline int query(const Query& request, const WlanState& link, bool trusted, Repl
         return 0;
       }
       // AirportSTAIOCTL.cpp getSCAN_RESULT ends enumeration with EIO.
-      return current ? d::ENOENT_ : d::EIO_;
+      return request.selector == 11 ? d::EIO_ : d::ENOENT_;
     }
     case 12: {  // CARD_CAPABILITIES
       // Apple80211BindToInterfaceWithService on 24B156 requests a 23-byte
