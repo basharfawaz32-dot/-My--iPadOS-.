@@ -12,6 +12,7 @@
 #include "torch.h"
 
 #include <fcntl.h>
+#include <sched.h>
 #include <signal.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
@@ -351,6 +352,18 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   snprintf(self().path, sizeof self().path, "%s", path_buf);
   set_comm(self(), path_buf);
   hold_image(path_buf);
+  // Set the UI process's affinity before it creates its rendering threads.
+  if (!strcmp(self().comm, "SpringBoard") || !strcmp(self().comm, "backboardd")) {
+    if (const char* mask = getenv("IDROID_UI_CPUS")) {
+      cpu_set_t cpus;
+      CPU_ZERO(&cpus);
+      unsigned long bits = strtoul(mask, nullptr, 16);
+      for (unsigned i = 0; bits; ++i, bits >>= 1)
+        if (bits & 1) CPU_SET(i, &cpus);
+      if (sched_setaffinity(0, sizeof cpus, &cpus) != 0)
+        ILOG(kLoad, "UI CPU affinity failed: %s", strerror(errno));
+    }
+  }
   {
     // The host thread name shows the guest program in ps/top (15 characters).
     const char* base = strrchr(path_buf, '/');

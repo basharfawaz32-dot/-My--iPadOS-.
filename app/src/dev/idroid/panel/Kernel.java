@@ -78,9 +78,11 @@ final class Kernel {
         // Hardware rendering, where the GPU's host starts.
         Device device = Device.current(c);
         PhoneDisplay display = null;
+        int uiCpus = 0;
         if (device == Device.PHONE) {
             android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
-            int quality = prefs.getInt(PhoneDisplay.SCALE, 3);
+            if (prefs.getBoolean(PhoneProfile.ENABLED, false)) uiCpus = Gpu.verifiedPhoneCpus(c, home);
+            int quality = prefs.getInt(PhoneDisplay.SCALE, uiCpus != 0 ? 2 : 3);
             // 只在启动时读取一次，保证内核与 GPU 使用同一个分辨率。
             PowerManager power = quality == PhoneDisplay.AUTO ? c.getSystemService(PowerManager.class) : null;
             try {
@@ -109,7 +111,7 @@ final class Kernel {
             cmd.add("--touch-rotate");
             cmd.add("0");
         }
-        java.util.List<String> gpu = Gpu.start(c, home, display);
+        java.util.List<String> gpu = Gpu.start(c, home, display, uiCpus);
         cmd.addAll(gpu);
         if (gpu.isEmpty()) {
             // Drawn on the CPU there are no GPU options, --refresh included: Settings' refresh
@@ -145,11 +147,13 @@ final class Kernel {
         ended.delete();  // what an earlier system said as it ended
         final int thisBoot = generation;
         try {
-            process = new ProcessBuilder(cmd)
+            ProcessBuilder kernel = new ProcessBuilder(cmd)
                     .directory(home)
                     .redirectErrorStream(true)
-                    .redirectOutput(new File(home, "ikernel.log"))
-                    .start();
+                    .redirectOutput(new File(home, "ikernel.log"));
+            if (uiCpus != 0 && !gpu.isEmpty())
+                kernel.environment().put("IDROID_UI_CPUS", Integer.toHexString(uiCpus));
+            process = kernel.start();
             synchronized (boot) {
                 boot.launched = android.os.SystemClock.elapsedRealtime();
                 boot.child = process;

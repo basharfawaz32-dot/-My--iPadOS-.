@@ -218,9 +218,18 @@ public final class SettingsActivity extends Activity {
         }
         if (Device.current(this) == Device.PHONE) {
             android.content.SharedPreferences prefs = getSharedPreferences(PhoneDisplay.PREFS, MODE_PRIVATE);
-            PhoneDisplay display = new PhoneDisplay(prefs.getInt(PhoneDisplay.WIDTH, 390),
-                    prefs.getInt(PhoneDisplay.SCALE, 3));
             LinearLayout screen = group(getString(R.string.phone_display));
+            boolean supported = Gpu.phonePerformanceCpus(this) != 0;
+            boolean fast = supported && prefs.getBoolean(PhoneProfile.ENABLED, false);
+            if (supported) {
+                ui.switchRow(screen, getString(R.string.phone_performance, Build.MODEL),
+                        getString(R.string.phone_performance_detail), fast, (button, checked) -> {
+                            prefs.edit().putBoolean(PhoneProfile.ENABLED, checked).apply();
+                            button.post(this::render);
+                        });
+            }
+            PhoneDisplay display = new PhoneDisplay(prefs.getInt(PhoneDisplay.WIDTH, 390),
+                    prefs.getInt(PhoneDisplay.SCALE, fast ? 2 : 3));
             row(screen, getString(R.string.phone_zoom), getString(R.string.phone_points, display.points),
                     v -> chooseDisplay(prefs, display, true));
             row(screen, getString(R.string.phone_quality), qualityLabel(display),

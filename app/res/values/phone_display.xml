@@ -7,4 +7,6 @@
     <string name="phone_points">%1$d pt wide · fewer points enlarge the interface</string>
     <string name="phone_next_boot">Saved. Force stop iDroid in Android app settings and reopen it to apply. Default is 390 pt at 3×.</string>
     <string name="phone_quality_auto">Auto · 2× with Android Battery Saver at boot, otherwise 3×</string>
+    <string name="phone_performance">Performance profile · %1$s</string>
+    <string name="phone_performance_detail">Test Turnip and use performance cores for the iOS interface at startup. If the test fails, keep normal settings. Recommended scale: 2×. Manual choices take priority. May use more power.</string>
 </resources>
