@@ -94,8 +94,12 @@
 
 #include "gpu_link.h"
 
+#ifdef __ANDROID__
 #include "display_out.hpp"
 #include "frame_hint.hpp"
+#else
+#include "host_linux.hpp"
+#endif
 
 // SIGUSR2: every thread's frames (module + offset), for a call that never comes back from the
 // library or the driver. Each thread writes its own, one at a time.
@@ -214,6 +218,7 @@ bool g_verbose = false;
 bool g_trace = false;  // --trace: a line for each command buffer the GPU completed, with what it holds
 bool g_trace_draws = false;  // --trace-draws: --trace, with each render pass's fragment functions
 bool g_batch = true;  // --no-batch: the bundle's messages one a call, as before SubmitBatch
+uint32_t g_mode_width = 0, g_mode_height = 0;  // --mode: the headless display's mode, with no window
 bool g_frame_hint = true;  // --no-frame-hint: no performance hint session (frame_hint.hpp)
 
 void say(const char* fmt, ...) {
@@ -519,9 +524,19 @@ class Host {
     if (display) {
       window.mode_width = static_cast<uint16_t>(display->width());
       window.mode_height = static_cast<uint16_t>(display->height());
+#ifdef __ANDROID__
       rvg_android_set_native_window(display->window());
+#endif
       config.window = &window;
     }
+#ifndef __ANDROID__
+    else {
+      // A Linux host has no window: the display offers this mode and shows nothing, as
+      // RvgGraphicsDeviceConfig's `window` says (host_linux.hpp). 0 is the library's own 1920x1080.
+      config.headless_mode_width = static_cast<uint16_t>(g_mode_width);
+      config.headless_mode_height = static_cast<uint16_t>(g_mode_height);
+    }
+#endif
     if (ram_size_) config.memory_map = &ram_map;
     RvgStatus status = rvg_graphics_device_create(&config, &device_);
     if (status != RVG_OK || !device_) {
@@ -3457,6 +3472,7 @@ int main(int argc, char** argv) {
     return 2;
   }
   const char* path = argv[arg];
+  g_mode_width = mode_width, g_mode_height = mode_height;
   if (driver && !use_driver(driver)) return 1;
   signal(SIGPIPE, SIG_IGN);
   sockaddr_un addr = {};

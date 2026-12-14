@@ -3,7 +3,10 @@
 build
 work
 app
-gpu
+gpu/tests
+gpu/perf
+gpu/record
+gpu/bundle
 site
 assets
 docs

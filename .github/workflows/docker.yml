@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 # Builds the firmware-free arm64 Linux Docker image (ikernel + fwprep + web panel) natively on
-# ubuntu-24.04-arm and publishes it to GHCR (ghcr.io/tiann/idroid) on main and v* tags.
-# Pull requests build the image without pushing.
+# ubuntu-24.04-arm and publishes it to GHCR (ghcr.io/<owner>/idroid, i.e. a fork's own image) on
+# main and v* tags. One image runs the iPhone (iOS) or, with IDROID_DEVICE=MacBookAir10,1, macOS.
+# Pull requests build the image without pushing. A push to a claude/** branch, or a manual run
+# (Actions -> Docker -> Run workflow) from any branch, publishes ghcr.io/<owner>/idroid:<branch>.
 name: Docker
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'claude/**']
     tags: ['v*']
     paths:
       - 'Dockerfile'
@@ -18,6 +20,13 @@ on:
       - 'tools/fwprep/**'
       - 'tools/panel.py'
       - 'docker/**'
+      - 'gpu/host/**'
+      - 'gpu/patches/**'
+      - 'gpu/sources.lock'
+      - 'gpu/env.sh'
+      - 'scripts/gpu-sources.sh'
+      - 'scripts/build-gpu.sh'
+      - 'scripts/build-gpu-linux.sh'
       - '.github/workflows/docker.yml'
   pull_request:
     paths:
@@ -29,8 +38,20 @@ on:
       - 'tools/fwprep/**'
       - 'tools/panel.py'
       - 'docker/**'
+      - 'gpu/host/**'
+      - 'gpu/patches/**'
+      - 'gpu/sources.lock'
+      - 'gpu/env.sh'
+      - 'scripts/gpu-sources.sh'
+      - 'scripts/build-gpu.sh'
+      - 'scripts/build-gpu-linux.sh'
       - '.github/workflows/docker.yml'
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Extra image tag to publish (e.g. 0.1); empty for none'
+        required: false
+        default: ''
 
 concurrency:
   group: docker-${{ github.ref }}
@@ -40,14 +61,57 @@ permissions:
   contents: read
 
 jobs:
+  # macOS's Metal driver, reims-graphics.bundle: the guest's side of the GPU, which only Xcode
+  # builds (scripts/build-gpu.sh bundle-mac, from reims-vgpu's pinned sources and gpu/patches).
+  # The image carries it beside gpu-host, so that macOS finds a Metal device in a container.
+  # The image is still made without it (iOS needs none) where this job fails.
+  mac-bundle:
+    runs-on: xcode-27
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v7
+      - name: GPU sources
+        run: scripts/gpu-sources.sh reims-vgpu metal2vulkan
+      - name: Metal bundle for macOS
+        run: JOBS=$(sysctl -n hw.ncpu) scripts/build-gpu.sh bundle-mac
+      - name: Pack
+        run: |
+          lipo -info build/gpu/bundle-mac/reims-graphics.bundle/Contents/MacOS/reims-graphics
+          COPYFILE_DISABLE=1 tar -C build/gpu/bundle-mac -czf reims-graphics-mac.tar.gz reims-graphics.bundle
+      - uses: actions/upload-artifact@v7
+        with:
+          name: reims-graphics-mac
+          path: reims-graphics-mac.tar.gz
+          if-no-files-found: error
+
   build:
+    needs: mac-bundle
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
+    timeout-minutes: 60
     permissions:
       contents: read
       packages: write
     steps:
       - uses: actions/checkout@v7
+
+      - name: Download the macOS Metal bundle
+        if: needs.mac-bundle.result == 'success'
+        uses: actions/download-artifact@v8
+        with:
+          name: reims-graphics-mac
+          path: ${{ runner.temp }}/mac-bundle
+
+      - name: Put the bundle in the build context
+        if: needs.mac-bundle.result == 'success'
+        run: |
+          mkdir -p docker/gpu-bundle-mac
+          tar -C docker/gpu-bundle-mac -xzf "$RUNNER_TEMP/mac-bundle/reims-graphics-mac.tar.gz"
+          ls -R docker/gpu-bundle-mac | head -20
 
       - uses: docker/setup-buildx-action@v4
 
@@ -68,10 +132,12 @@ jobs:
             latest=false
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
+            type=ref,event=branch,enable=${{ github.event_name != 'pull_request' && github.ref_type == 'branch' && github.ref_name != github.event.repository.default_branch }}
             type=ref,event=tag
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=sha,prefix=sha-
+            type=raw,value=${{ inputs.tag }},enable=${{ inputs.tag != '' }}
           labels: |
             org.opencontainers.image.licenses=GPL-3.0-or-later
 

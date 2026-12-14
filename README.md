@@ -117,7 +117,7 @@ docker run --rm -it \
   --security-opt seccomp=unconfined \
   -p 127.0.0.1:8080:8080 \
   -v idroid-data:/data \
-  ghcr.io/tiann/idroid:latest
+  ghcr.io/ducminh1110/idroid:latest
 ```
 
 The image contains no Apple firmware: on first start, it downloads the required iOS
@@ -126,6 +126,42 @@ rootfs; subsequent runs reuse that volume. Once booted, open http://127.0.0.1:80
 interactive web viewer. See [Dockerfile](Dockerfile) and
 [docker-compose.yml](docker-compose.yml) to build locally or mount optional guest
 components.
+
+#### macOS (experiment)
+
+The same image can boot the macOS 27.2.1 guest (MacBook Air M1, as in the app's macOS
+experiment) by choosing its device. It needs ~14 GB of downloads and ~65 GB of free disk, and
+keeps its own root in `/data/mac`, so the iPhone's files in the same volume stay as they are:
+
+```sh
+docker run --rm -it \
+  --platform linux/arm64 \
+  --security-opt seccomp=unconfined \
+  -p 127.0.0.1:8080:8080 \
+  -v idroid-data:/data \
+  -e IDROID_DEVICE=MacBookAir10,1 \
+  ghcr.io/ducminh1110/idroid:latest
+```
+
+macOS's WindowServer needs a Metal device and, unlike iOS, has no CPU fallback. As in the app,
+it comes from reims-vgpu: the guest's Metal driver (`reims-graphics.bundle`, which only Xcode
+builds, so the Docker workflow builds it on a macOS runner and puts it in the image) and
+`gpu-host`, which the image carries (`scripts/build-gpu-linux.sh`) and which carries the
+commands out on Vulkan. With no GPU in the container that is Mesa's llvmpipe, on the CPU: slow.
+Pass a GPU's device (`--device /dev/dri`) to use its driver. `IDROID_GPU=0` starts no GPU host;
+the host's log is `/data/mac/gpu-host.log`. An image built locally with `docker build` has no
+bundle: mount one built with `scripts/build-gpu.sh bundle-mac` on a Mac at
+`/opt/idroid/guest/reims-graphics.bundle`.
+
+**Not yet verified end to end:** the Linux GPU host starts and creates its device on llvmpipe
+here, but a macOS guest drawing through it in a container has not been run.
+
+(With Compose: `IDROID_DEVICE=MacBookAir10,1 docker compose up --build`.) The web viewer
+then shows a landscape desktop: the mouse (left, right and middle buttons), the scroll
+wheel and your keyboard (⌘ is the browser's Meta key) go to macOS; click the screen first
+so it has the keyboard focus. `IDROID_MAC_PANEL=WxH[@PPI]` changes the desktop's size
+(default `1920x1080@166`). macOS is young: expect daemons and apps that do not run.
+Local IPSWs work too: put the *universal macOS* `*.ipsw` in `/data/mac/firmware`.
 
 ### Troubleshooting & bug reports
 
