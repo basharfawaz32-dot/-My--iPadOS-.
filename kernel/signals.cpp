@@ -566,6 +566,15 @@ int thread_resume_port(uint32_t port) {
   }
 }
 
+bool thread_suspend_count_port(uint32_t port, uint32_t* count) {
+  // Keep a concurrently exiting thread's block from being recycled during the lookup.
+  RetiredHold h;
+  ThreadHost* th = live_find(port);
+  if (!th) return false;
+  *count = static_cast<uint32_t>(load(&th->suspend_count));
+  return true;
+}
+
 int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_t* count) {
   ThreadHost* th = live_find(port);
   if (!th) return 4;
