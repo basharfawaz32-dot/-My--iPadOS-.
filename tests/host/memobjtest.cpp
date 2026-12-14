@@ -524,6 +524,24 @@ int main() {
     check(!memobj::handle_write_fault(SIGSEGV, SEGV_MAPERR, 0x100000000ull, unmapped_va),
           "handle_write_fault rejects unmapped address");
 
+    // Both writers faulted before the first one restored the entire range.
+    // The second one may be on a different page, after the last guard is gone.
+    auto delayed = [](void* ptr) -> void* {
+      uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+      bool once = memobj::handle_write_fault(SIGSEGV, SEGV_ACCERR, 0x100000000ull, addr);
+      bool twice = memobj::handle_write_fault(SIGSEGV, SEGV_ACCERR, 0x100000000ull, addr);
+      return once && !twice ? ptr : nullptr;
+    };
+    pthread_t writer;
+    void* page = reinterpret_cast<void*>(src_va + vm::kPage);
+    if (pthread_create(&writer, nullptr, delayed, page)) fatal("cannot start delayed writer");
+    void* result = nullptr;
+    pthread_join(writer, &result);
+    check(result == page, "late CoW writer retries exactly once");
+    memobj::on_protect(src_va, cow_len, PROT_READ);
+    check(!memobj::handle_write_fault(SIGSEGV, SEGV_ACCERR, 0x100000000ull, src_va),
+          "a new read-only protection cancels the CoW retry");
+
     // 9b. Real multi-threaded SIGSEGV write fault through shared handle_write_fault().
     memset(src, 0x5A, cow_len);
     memset(dst, 0x11, cow_len);
