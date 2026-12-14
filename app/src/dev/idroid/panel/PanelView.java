@@ -1179,8 +1179,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (mac && externalHolder != null) {
                 int vw = getWidth(), vh = getHeight();
                 if (vw <= 0 || vh <= 0) return;
-                x = px / vw;
-                y = py / vh;
+                float panelAspect = screen.width() > 0 && screen.height() > 0
+                        ? screen.width() / screen.height() : defaultAspect;
+                x = ExternalTrackpad.normalizeX(px, vw, vh, panelAspect);
+                y = ExternalTrackpad.normalizeY(py, vw, vh, panelAspect);
             } else {
                 x = (px - screen.left) / screen.width();
                 y = (py - screen.top) / screen.height();
