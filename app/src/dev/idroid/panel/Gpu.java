@@ -160,14 +160,15 @@ final class Gpu {
                     Log.i(TAG, "the GPU's host is up (" + drv.label
                             + (restricted ? ", for selected services" : small && watch ? ", for the apps alone" : "") + ")");
                     remember(c, home, drv);
-                    if (restricted) {
+                    if (device == Device.PHONE) {
                         try {
-                            PosterCache.refresh(new File(home, "root"));
+                            if (restricted) PosterCache.refresh(new File(home, "root"));
+                            else PosterCache.refreshEmpty(new File(home, "root"));
                         } catch (IOException e) {
                             Log.w(TAG, "cannot refresh wallpaper thumbnails", e);
                         }
-                        return serviceOptions(home, true, enableCamera);
                     }
+                    if (restricted) return serviceOptions(home, true, enableCamera);
                     List<String> o = options(c, home, small, enableCamera);
                     if (small && watch) Collections.addAll(o, "--gpu-not", "backboardd");
                     return o;

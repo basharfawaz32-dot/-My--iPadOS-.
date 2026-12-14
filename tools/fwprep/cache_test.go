@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -496,6 +497,27 @@ func TestApplyCodePatches(t *testing.T) {
 	want := map[uint64]uint32{0x10040: 0x11111111, 0x20040: 0x22222222, 0x20044: 0x33333333}
 	if !maps.Equal(got, want) {
 		t.Errorf("restore words %#x, want %#x", got, want)
+	}
+}
+
+// The list is an iPad's too, and fails on code it was not made for, so a patch known for the
+// iPhone's cache alone is left out of every other.
+func TestPhonePatchesAreTheIPhonesAlone(t *testing.T) {
+	old, active := codePatches, activePatches
+	defer func() { codePatches, activePatches = old, active }()
+	codePatches = []codePatch{{addr: 0x1000}, {addr: 0x2000, phone: true}}
+	for id, want := range map[string]int{phoneCacheUUID: 2, strings.Repeat("ab", 16): 1} {
+		dir := t.TempDir()
+		b := make([]byte, 0x100)
+		uuid, _ := hex.DecodeString(id)
+		copy(b[0x58:], uuid)
+		if err := os.WriteFile(filepath.Join(dir, "dyld_shared_cache_arm64e"), b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		selectCodePatches(dir)
+		if len(activePatches) != want || activePatches[0].addr != 0x1000 {
+			t.Errorf("%s: patches %v, want %d", id, activePatches, want)
+		}
 	}
 }
 
