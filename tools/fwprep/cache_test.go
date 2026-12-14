@@ -3,6 +3,8 @@
 package main
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"maps"
@@ -566,5 +568,71 @@ func TestMacCodePatchesAppliedAndNotRestored(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, appsRestoreFile)); err == nil {
 		t.Fatal("saveAppsRestore wrote apps restore file for non-GPU-restorable macOS cache")
+	}
+}
+
+func TestCPUOverlay(t *testing.T) {
+	dir := t.TempDir()
+	main := filepath.Join(dir, "dyld_shared_cache_arm64e")
+	path := filepath.Join(dir, cpuFile)
+	write := func(name string, b []byte) {
+		t.Helper()
+		if err := os.WriteFile(name, b, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	header := make([]byte, 0x100)
+	write(main, header)
+	if err := saveCPUOverlay(dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("overlay for an unknown UUID")
+	}
+
+	id, _ := hex.DecodeString(phoneCacheUUID)
+	copy(header[0x58:], id)
+	write(main, header)
+	b := patchCacheFile(0x48)
+	le.PutUint32(b[0x40+28:], 5)
+	sum := sha256.Sum256(b[0x1040:0x1044])
+	old, active := codePatches, activePatches
+	defer func() { codePatches, activePatches = old, active }()
+	codePatches = []codePatch{
+		{cpuSubcache: ".36", addr: 0x10040, sum: hex.EncodeToString(sum[:]), words: []uint32{0x11110000}},
+		{cpuSubcache: ".17", addr: 0x30040, sum: hex.EncodeToString(sum[:]), words: []uint32{0x22220000}},
+	}
+	activePatches = codePatches
+	unchanged := slices.Clone(b)
+	if _, err := applyCodePatches(b); err != nil || !bytes.Equal(b, unchanged) {
+		t.Fatal("CPU-only change reached the shared cache")
+	}
+	write(main+".36", b)
+	le.PutUint64(unchanged[0x40:], 0x30000)
+	b = slices.Clone(unchanged)
+	b[0x1040]++
+	write(main+".17", b)
+	if saveCPUOverlay(dir) == nil {
+		t.Fatal("accepted different code")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("part of an overlay was published")
+	}
+	write(main+".17", unchanged)
+	for range 2 {
+		if err := saveCPUOverlay(dir); err != nil {
+			t.Fatal(err)
+		}
+		got, err := os.ReadFile(path)
+		if err != nil || string(got) != "uuid "+phoneCacheUUID+"\n10040 11110000\n30040 22220000\nend\n" {
+			t.Fatalf("bad CPU file %q, %v", got, err)
+		}
+	}
+	write(main+".17", b)
+	if saveCPUOverlay(dir) == nil {
+		t.Fatal("accepted changed code after an update")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("stale CPU overlay remains")
 	}
 }

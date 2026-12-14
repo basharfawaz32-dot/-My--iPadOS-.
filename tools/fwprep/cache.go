@@ -45,10 +45,11 @@ const (
 )
 
 type codePatch struct {
-	addr   uint64
-	expect []uint32
-	words  []uint32
-	sum    string // the SHA-256, in hex, of the bytes that words replaces
+	cpuSubcache string // when set, validate here and apply privately on the CPU only
+	addr        uint64
+	expect      []uint32
+	words       []uint32
+	sum         string // the SHA-256, in hex, of the bytes that words replaces
 }
 
 func branch(from, to uint64) uint32 { return 0x14000000 | uint32(((to-from)>>2)&0x3FFFFFF) }
@@ -104,6 +105,54 @@ var codePatches = []codePatch{
 		words: []uint32{0x949AE3BA}}, // bl internalSWContextWithOptions:
 	{addr: 0x1A59AD100, sum: "e6e0c83a03401f664e9075aeed341daf28fddc1292b8a5d2bb47827196dc7c65",
 		words: []uint32{0xD503201F}}, // tbz -> nop
+	// PosterBoard _imageForView: builds CARenderer options with a Metal command
+	// queue. Without a device that queue is nil and NSDictionary raises (#1343).
+	{addr: posterPC, cpuSubcache: ".36", sum: "b0231dcf2ed0a506533eed70b809c2644cbfa6f3719e1a3270c6dd7bf5f69915",
+		words: posterSnapshot()},
+	// PRSCodableImage: use UTTypePNG instead of UTTypeHEIC for a new bitmap.
+	// HEVC encoding fails with -12782, leaving Settings with no image to decode.
+	// adrp/add x8, UTTypePNG (0x1E0BDCCE0), before the existing load.
+	{addr: 0x1C60B3DC0, cpuSubcache: ".17", sum: "4eef8fc7e52ca4aff89ea1862559cc88a4908aee046a2c448b11deb7391ecec6",
+		words: []uint32{0xB00D5948, 0x91338108}},
+}
+
+const posterPC = 0x222D56470
+
+// 24B156 PBFHomeScreenPreviewImageBuilder holds the view in x24, its scale in
+// d8 and its pixel dimensions in d9/d10. Draw its layer into a UIKit bitmap
+// at that scale. Hand the retained UIImage in x28 to the usual return path.
+// API names and calling conventions from UIKit, QuartzCore and the arm64 ABI.
+func posterSnapshot() []uint32 {
+	var w []uint32
+	pc := func() uint64 { return posterPC + 4*uint64(len(w)) }
+	emit := func(words ...uint32) { w = append(w, words...) }
+	addr := func(r uint32, a uint64) { // adrp + add
+		d := uint32((a >> 12) - (pc() >> 12))
+		emit(0x90000000|(d&3)<<29|((d>>2)&0x7ffff)<<5|r, 0x91000000|uint32(a&4095)<<10|r<<5|r)
+	}
+	call := func(a uint64) {
+		if delta := int64(a - pc()); delta >= -1<<27 && delta < 1<<27 {
+			emit(branch(pc(), a) | 0x80000000)
+		} else {
+			addr(16, a)
+			emit(0xd63f0200) // blr x16
+		}
+	}
+	emit(0x1E681920, 0x1E681941, 0x1E604102, 0x52800000) // d9/d8, d10/d8, d8, NO
+	call(0x184AE2858)                                    // UIGraphicsBeginImageContextWithOptions
+	call(0x1847FD4B8)                                    // UIGraphicsGetCurrentContext
+	emit(0xAA0003F3, 0xAA1803E0)                         // save context, view
+	call(0x228006900)                                    // layer
+	emit(0xAA1303E2)
+	addr(1, 0x1F54430A6) // renderInContext:
+	call(0x228000800)    // objc_msgSend
+	call(0x184AE2860)    // UIGraphicsGetImageFromCurrentImageContext
+	call(0x22813F330)    // objc_claimAutoreleasedReturnValue
+	emit(0xAA0003FC)
+	call(0x1849505FC) // UIGraphicsEndImageContext
+	call(0x22813F3D0) // objc_release_x24
+	emit(branch(pc(), 0x222D566B4))
+	return w
 }
 
 var le = binary.LittleEndian
@@ -637,10 +686,94 @@ func saveAppsRestore(dir string) error {
 // saveRestoreFiles writes both files for the cache in dir, after its patches were made: a
 // fresh preparation and a later run of the patches alone leave the same two.
 func saveRestoreFiles(dir string) error {
+	if err := saveCPUOverlay(dir); err != nil {
+		return err
+	}
 	if err := saveReplaced(dir); err != nil {
 		return err
 	}
 	return saveAppsRestore(dir)
+}
+
+// The phone and pad have different UIKit addresses. Only the verified phone
+// cache gets these words. As with the watch restore list, ikernel applies
+// them to private mappings, here only when there is no GPU.
+const phoneCacheUUID = "2031cc2ca338374fac86d04d7e4b2b5c"
+const cpuFile = "idroid-cpu"
+
+// Also runs on an existing install from fwprep job. Only read the two
+// subcaches the overlay uses, and never rebase or modify them.
+func saveCPUOverlay(dir string) error {
+	const main = "dyld_shared_cache_arm64e"
+	f, err := os.Open(filepath.Join(dir, main))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var uuid [16]byte
+	_, err = f.ReadAt(uuid[:], 0x58)
+	f.Close()
+	if err != nil || hex.EncodeToString(uuid[:]) != phoneCacheUUID {
+		return nil
+	}
+
+	path := filepath.Join(dir, cpuFile)
+	var out strings.Builder
+	fmt.Fprintf(&out, "uuid %s\n", phoneCacheUUID)
+	for _, p := range codePatches {
+		if p.cpuSubcache == "" {
+			continue
+		}
+		if err := checkCPUCode(filepath.Join(dir, main+p.cpuSubcache), p); err != nil {
+			// An app boot can continue after a failed job. Discard a stale overlay.
+			if e := os.Remove(path); e != nil && !os.IsNotExist(e) {
+				return e
+			}
+			return err
+		}
+		for i, w := range p.words {
+			fmt.Fprintf(&out, "%x %08x\n", p.addr+4*uint64(i), w)
+		}
+	}
+	out.WriteString("end\n")
+	if old, err := os.ReadFile(path); err == nil && string(old) == out.String() {
+		return nil
+	}
+	return writeFileAtomic(path, []byte(out.String()))
+}
+
+func checkCPUCode(path string, p codePatch) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	b, err := syscall.Mmap(int(f.Fd()), 0, int(info.Size()), syscall.PROT_READ, syscall.MAP_PRIVATE)
+	if err != nil {
+		return err
+	}
+	defer syscall.Munmap(b)
+	maps, err := plainMappings(b)
+	if err != nil {
+		return err
+	}
+	size := uint64(len(p.words) * 4)
+	for _, m := range maps {
+		if m.initp&4 != 0 && p.addr >= m.addr && size <= m.size && p.addr-m.addr <= m.size-size {
+			off := m.foff + (p.addr - m.addr)
+			sum := sha256.Sum256(b[off : off+size])
+			if hex.EncodeToString(sum[:]) == p.sum {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("%s: unexpected CPU patch target at %#x", filepath.Base(path), p.addr)
 }
 
 var activePatches = codePatches
@@ -663,6 +796,9 @@ func applyCodePatches(b []byte) (int, error) {
 	done := 0
 	for i := range activePatches {
 		p := &activePatches[i]
+		if p.cpuSubcache != "" {
+			continue
+		}
 		for _, m := range maps {
 			if p.addr < m.addr || p.addr >= m.addr+m.size {
 				continue
@@ -914,8 +1050,7 @@ func patchCache(dir string) error {
 // A watch's root prepared by an older fwprep gets the code patches added since, before a
 // boot (`fwprep job`): the cache's files are patched in place, as `cache -patch-only` does,
 // once for each version of the list (a patch already made is left). The Data volume is not
-// touched. The phone's roots are left as they are: their list has no patch that a root made
-// by an older fwprep lacks and needs.
+// touched.
 const watchCachePatchVersion = "2\n" // 1: the empty face gallery; 2: appsRestoreFile
 
 func refreshWatchCachePatches(root string) error {
