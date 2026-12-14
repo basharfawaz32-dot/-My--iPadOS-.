@@ -115,6 +115,11 @@ int snapshot_net(NetSnapshot* out, int max_out) {
 namespace idroid::trap {
 bool net_call(int n, const uint64_t* a, Sys* out);
 bool net_ipv4_route() { return route_up; }
+// The test network has loopback and a Wi-Fi interface, with identical
+// indices on both sides. Route availability is controlled separately.
+uint32_t net_host_index(uint32_t index) { return index == 1 || index == 4 ? index : 0; }
+uint32_t net_guest_index(uint32_t index) { return net_host_index(index); }
+uint32_t net_functional_type() { return 3; }
 }
 
 using namespace idroid;

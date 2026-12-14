@@ -8,11 +8,13 @@
 #include <unistd.h>
 
 #include <cstring>
+#include <cstdio>
 #include <ctime>
 
 #include "commpage.h"
 #include "darwin.h"
 #include "identity.h"
+#include "bluetooth.h"
 #include "loader.h"
 #include "log.h"
 #include "memobj.h"
@@ -49,6 +51,22 @@ struct Entry {
 int ncpu() { return static_cast<int>(sysconf(_SC_NPROCESSORS_CONF)); }
 int hwcap(unsigned long bit) { return (getauxval(AT_HWCAP) & bit) != 0 ? 1 : 0; }
 int hwcap2(unsigned long bit) { return (getauxval(AT_HWCAP2) & bit) != 0 ? 1 : 0; }
+int64_t max_cpu_hz() {
+  static const int64_t maximum = []() -> int64_t {
+    long long max_khz = 0;
+    for (int cpu = 0; cpu < ncpu(); ++cpu) {
+      char path[128];
+      snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", cpu);
+      if (FILE* file = fopen(path, "r")) {
+        long long khz;
+        if (fscanf(file, "%lld", &khz) == 1 && khz > max_khz && khz < 100000000) max_khz = khz;
+        fclose(file);
+      }
+    }
+    return max_khz * 1000;
+  }();
+  return maximum;
+}
 int64_t memsize() {
   struct sysinfo si;
   sysinfo(&si);
@@ -87,10 +105,11 @@ const Entry kEntries[] = {
     {"kern.osproductversioncompat", {0}, [] { return str(identity::get().os_version); }},
     {"kern.osreleasetype", {0}, [] { return str("User"); }},
     {"kern.secure_kernel", {0}, [] { return i32(1); }},
-    // bluetoothd looks here whether to start its chip. There is none, and answered 0 it gives up
-    // ("chip boot failure"), exits, and launchd starts it again, for as long as the system runs, with
-    // securityd, runningboardd and its clients busy each time. In a virtual machine it stays, idle.
-    {"kern.hv_vmm_present", {0}, [] { return i32(identity::ios() && strcmp(g_exe_path, "/usr/sbin/bluetoothd") == 0); }},
+    // Without a controller, keep iOS bluetoothd idle instead of retrying chip
+    // boot. With a configured HCI transport it must initialize that controller.
+    {"kern.hv_vmm_present", {0}, [] {
+      return i32(identity::ios() && !strcmp(g_exe_path, "/usr/sbin/bluetoothd") && !bluetooth::enabled());
+    }},
     {"kern.willshutdown", {0}, [] { return i32(0); }},
     {"kern.development", {0}, [] { return i32(0); }},
     {"kern.num_tasks", {0}, [] { return i32(4096); }},
@@ -150,6 +169,7 @@ const Entry kEntries[] = {
     {"hw.l1icachesize", {0}, [] { return i64(131072); }},
     {"hw.l1dcachesize", {0}, [] { return i64(65536); }},
     {"hw.l2cachesize", {0}, [] { return i64(4194304); }},
+    {"hw.cpufrequency_max", {0}, [] { return i64(max_cpu_hz()); }},
     {"hw.tbfrequency", {0}, [] { return i64(commpage::kFrequency); }},
     {"hw.pagesize32", {0}, [] { return i64(16384); }},
     {"hw.targettype", {0}, [] { return str(loader::is_macos() ? "J313" : identity::get().target_type); }},

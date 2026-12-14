@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E6=9D=8E=E6=AD=A3=E8=BE=BE?= <lizhengda@starfire.site>
+Date: Sun, 13 Dec 2026 10:10:32 +0800
+Subject: [PATCH] Handle IOSurface listeners without a Metal queue getter
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Signed-off-by: 李正达 <lizhengda@starfire.site>
+---
+ guest/bundle/src/RgfxSharedEvent.mm | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/guest/bundle/src/RgfxSharedEvent.mm b/guest/bundle/src/RgfxSharedEvent.mm
+index 4db5180701e58fb80aaba8140b21ae358d7178e1..bf8fc212aa13ef183096b162b63090609c532af9 100644
+--- a/guest/bundle/src/RgfxSharedEvent.mm
++++ b/guest/bundle/src/RgfxSharedEvent.mm
+@@ -338,7 +338,18 @@ bool rgfxSendRightOnly(mach_port_t port)
+ 		                    }];
+ 		return;
+ 	}
+-	dispatch_queue_t queue = listener.dispatchQueue;
++	// External displays can supply an IOSurface listener without the Metal getter.
++	dispatch_queue_t queue = nil;
++	if ([listener respondsToSelector:@selector(dispatchQueue)]) {
++		queue = listener.dispatchQueue;
++	} else {
++		static dispatch_queue_t delivery;
++		static dispatch_once_t once;
++		dispatch_once(&once, ^{
++			delivery = dispatch_queue_create("reims.shared-event.delivery", DISPATCH_QUEUE_SERIAL);
++		});
++		queue = delivery;
++	}
+ 	if (queue == nil)
+ 		queue = dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
+ 	MTLSharedEventNotificationBlock copied = [block copy];

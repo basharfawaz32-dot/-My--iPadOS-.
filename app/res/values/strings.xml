@@ -255,4 +255,5 @@
     <string name="running_channel">System running</string>
     <string name="running_title">iOS is running</string>
     <string name="running_text">Kept running in the background, so its notifications and timers go on.</string>
+    <string name="close_idroid">Close iDroid</string>
 </resources>

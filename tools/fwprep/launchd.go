@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v16\n"
+const launchdPruneVersion = "p1-2-v17\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -83,8 +83,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.facemetricsd",
 	"com.apple.nearbyd",
 	"com.apple.wirelessinsightsd",
-	"com.apple.accessoryd",
-	"com.apple.caraccessoryd",
 	"com.apple.dockaccessoryd",
 	"com.apple.nfcd",
 
@@ -204,11 +202,9 @@ var launchdDisabledLabels = []string{
 	"com.apple.DeviceConfigurationAgent",
 	"com.apple.appmanagedfeaturesd",
 
-	// Continuity / CarPlay / External Accessories / OTA Assets / Telemetry / Indexers.
-	"com.apple.rapportd",
+	// Continuity / OTA Assets / Telemetry / Indexers.
 	"com.apple.cloudpaird",
 	"com.apple.coreservices.useractivityd",
-	"com.apple.carkitd",
 	"com.apple.deviceaccessd",
 	"com.apple.bluetoothuserd",
 	"com.apple.wifip2pd",
@@ -303,6 +299,13 @@ var launchdDisabledLabels = []string{
 //	DuetExpertCenterAsset first (MAEnsureDataVault), and aborts when that fails: without
 //	mobileassetd duetexpertd ends on a breakpoint each time it starts.
 var launchdReenabledLabels = []string{
+	// airplayd needs rapportd's com.apple.PairingManager to obtain a
+	// system pairing identity before it can start the CarPlay transaction.
+	"com.apple.rapportd",
+	// Keep the phone's original accessory and CarKit Mach services on demand.
+	"com.apple.accessoryd",
+	"com.apple.caraccessoryd",
+	"com.apple.carkitd",
 	"com.apple.videocodecd",
 	"com.apple.nanoregistryd",
 	"com.apple.nanoregistrylaunchd",
@@ -493,6 +496,10 @@ var watchOwnLabels = map[string]bool{
 // and here the guest reads the host's counter, whose rate is the host's. locationd: a watch's
 // registry has no motion sensors to serve (registry.go), and it was never run there.
 var watchDisabledLabels = []string{
+	"com.apple.rapportd",
+	"com.apple.accessoryd",
+	"com.apple.caraccessoryd",
+	"com.apple.carkitd",
 	"com.apple.healthlited",
 	"com.apple.locationd",
 }

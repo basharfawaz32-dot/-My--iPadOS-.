@@ -20,6 +20,25 @@ import java.net.Socket;
  * the GPU's host (Gpu), started before them where the device has a GPU for it.
  */
 final class Kernel {
+    private static native boolean startAvc(String endpoint);
+    private static String avcEndpoint;
+
+    // Called from synchronized boot(). The listener belongs to this app process.
+    // MediaCodec and shared frame storage are allocated only on first use.
+    private static void configureAvc(ProcessBuilder child) {
+        try {
+            if (avcEndpoint == null) {
+                System.loadLibrary("idroidavc");
+                String name = "idroid-avc-" + java.util.UUID.randomUUID();
+                if (!startAvc(name)) return;
+                avcEndpoint = name;
+            }
+            child.environment().put("IDROID_AVC", avcEndpoint);
+        } catch (UnsatisfiedLinkError e) {
+            Log.w(TAG, "Android encoder unavailable", e);
+        }
+    }
+
     private static final String TAG = "iDroid";
     private static final long PANEL_GONE_MS = 5000;  // for a killed system's panel link to close
     /**
@@ -46,8 +65,19 @@ final class Kernel {
         return new File(home(c), "root/sbin/launchd").exists();
     }
 
+    private static boolean exiting;
+
+    static synchronized void exitPanel() {
+        exiting = true;
+        synchronized (bootLock) { ++generation; }
+        shutdown();
+        // Catch children forked during the first /proc snapshot.
+        killAll();
+    }
+
     /** Boots iOS unless it is running already (from this or an earlier app process). */
     static synchronized State boot(Context c) {
+        if (exiting) return State.FAILED;
         if (!hasFirmware(c)) return State.NO_FIRMWARE;
         if (process != null && process.isAlive()) return State.RUNNING;
         ExitReport.finish();
@@ -79,6 +109,7 @@ final class Kernel {
         Device device = Device.current(c);
         PhoneDisplay display = null;
         if (device == Device.PHONE) {
+            if (!extra.contains("--usb-bluetooth") && BluetoothLink.available(c)) cmd.add("--android-bluetooth");
             android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
             int quality = prefs.getInt(PhoneDisplay.SCALE, 3);
             // 只在启动时读取一次，保证内核与 GPU 使用同一个分辨率。
@@ -136,6 +167,15 @@ final class Kernel {
             cmd.add("--panel-port");
             cmd.add(String.valueOf(port));
         }
+        // Reduce backdrop work on the GPU when the wireless external display is available.
+        // Keep the negotiated screen and encoder dimensions unchanged.
+        if (device == Device.PHONE && cmd.contains("--android-bluetooth") && BootStats.requestsGpu(cmd)) {
+            java.util.Collections.addAll(cmd, "--guest-env", "CA_DISABLE_COMPUTE_CLASSIC_VAR_BLUR=1",
+                    "--guest-env", "CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR=1",
+                    "--guest-env", "CA_BACKDROP_SCALE=0.25",
+                    "--guest-env", "CA_BACKDROP_LUMA_RATE_OVERRIDE=15",
+                    "--guest-env", "CA_BACKDROP_THROTTLE_CONSTANT=4");
+        }
         cmd.addAll(extra);
         boolean requestsGpu = BootStats.requestsGpu(cmd);
         if (device.ios()) Locales.apply(c, new File(home, "root"));  // Android's languages, region, clock format
@@ -145,11 +185,17 @@ final class Kernel {
         ended.delete();  // what an earlier system said as it ended
         final int thisBoot = generation;
         try {
-            process = new ProcessBuilder(cmd)
+            ProcessBuilder builder = new ProcessBuilder(cmd)
                     .directory(home)
                     .redirectErrorStream(true)
-                    .redirectOutput(new File(home, "ikernel.log"))
-                    .start();
+                    .redirectOutput(new File(home, "ikernel.log"));
+            if (device == Device.PHONE && cmd.contains("--android-bluetooth"))
+                BluetoothLink.configure(c, builder);
+            if (device == Device.PHONE) {
+                configureAvc(builder);
+                builder.environment().put("IDROID_CARPLAY_GPU", "1");
+            }
+            process = builder.start();
             synchronized (boot) {
                 boot.launched = android.os.SystemClock.elapsedRealtime();
                 boot.child = process;
