@@ -178,7 +178,7 @@ final class Gpu {
     }
 
     /** APPS: for the apps alone, the window server compositing on the CPU (the second pass of `start`). */
-    enum Probe { YES, APPS, NO_HOST, REFUSED }
+    enum Probe { YES, APPS, POSTERS, NO_HOST, REFUSED }
 
     /**
      * Can this device's GPU draw for iOS? The host is started as a boot starts it (without
@@ -195,9 +195,10 @@ final class Gpu {
         new File(dir, "tmp").mkdirs();
         log.delete();
         try {
-            boolean watch = Device.current(c) == Device.WATCH;
+            Device device = Device.current(c);
+            boolean watch = device == Device.WATCH;
             boolean stuck = false;
-            for (int pass = 0; pass < (watch ? 2 : 1) && !stuck; pass++)
+            for (int pass = 0; pass < (watch || device == Device.PHONE ? 2 : 1) && !stuck; pass++)
             for (boolean turnip : drivers(c, null)) {
                 List<String> cmd = new ArrayList<>();
                 cmd.add(host.getPath());
@@ -209,7 +210,8 @@ final class Gpu {
                 boolean ended = end(p);
                 if (up) {
                     remember(c, home, turnip);
-                    return pass == 1 ? Probe.APPS : Probe.YES;
+                    if (pass == 0) return Probe.YES;
+                    return watch ? Probe.APPS : Probe.POSTERS;
                 }
                 if (!ended) { stuck = true; break; }
             }

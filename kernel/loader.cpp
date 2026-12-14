@@ -633,7 +633,7 @@ void map_shared_cache(const char* guest_dir) {
       apply_cache_words(host, gpu::kept_from("backboardd") ? "idroid-restore-apps" : "idroid-restore");
   }
   // Even GPU-backed extensions send their snapshots to the CPU window server.
-  if (identity::phone() && (!gpu::present() || gpu::restricted())) {
+  if (identity::phone() && (!gpu::present() || (gpu::restricted() && gpu::kept_from("backboardd")))) {
     apply_cache_words(host, "idroid-cpu");
   }
   if (identity::phone()) set_counter_rate();

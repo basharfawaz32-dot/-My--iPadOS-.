@@ -6,6 +6,7 @@ Subject: [PATCH] Resolve Mercury at 4x where the device lacks 2x MSAA
 The Pixel 6 supports four samples but not two. Mercury checks for two before creating its renderer. Its targets are resolved before use, so use the higher count for both the render pipeline and its textures. Keep exact counts for all other clients.
 
 Signed-off-by: Everett <everettjf@live.com>
+Upstream-Status: Inappropriate [iDroid-specific Mercury renderer compatibility]
 ---
  guest/bundle/src/RgfxMetalDevice.mm         | 10 +++++++++-
  guest/bundle/src/RgfxRenderPipelineState.mm |  4 ++--

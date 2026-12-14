@@ -400,11 +400,12 @@ int main() {
     uint32_t port = make_4page_entry(0x50, &eid);
     uint64_t va = map_remote_4page(1, eid, PROT_READ);
     check(memobj::on_remote_fault(va), "first thread realizes PROT_READ mapping");
+    memobj::on_protect(va, 4 * vm::kPage, PROT_READ);
     PeerRetryArgs pa{va, false, true};
     pthread_t th;
     pthread_create(&th, nullptr, peer_retry_thread, &pa);
     pthread_join(th, nullptr);
-    check(pa.first_retry, "late peer thread gets single retry after slot cleared");
+    check(pa.first_retry, "late remote reader gets one retry across PROT_READ");
     check(!pa.second_retry, "second fault on same page+generation rejected (genuine fault)");
 
     // Real SIGSEGV write to PROT_READ realized mapping must deliver a fault (not loop).
