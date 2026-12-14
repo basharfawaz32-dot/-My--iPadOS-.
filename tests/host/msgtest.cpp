@@ -421,6 +421,23 @@ int main() {
     ipc::mk_timer_destroy(t2);
   }
 
+  // A task that fills the port and name tables gets an error for what it asks next, not a
+  // kernel that ends (kernel/ipc.cpp: alloc_name_in and kobject_port used to call fatal()).
+  // A long-running guest making a port per kernel object (a semaphore per dispatch, #708)
+  // reaches this.
+  {
+    uint32_t first = 0, name = 1;
+    int made = 0;
+    for (; made < 70000; ++made) {
+      name = ipc::kobject_port(mig::Kobj::kSemaphore, 0);
+      if (!name) break;
+      if (!first) first = name;
+    }
+    check(!name && made > 60000, "a full port and name table: an error, not a kernel that ends");
+    check(first && ipc::semaphore_signal(first, false) == 0 && ipc::semaphore_wait(first, 0) == 0,
+          "a semaphore made before the table filled still works");
+  }
+
   if (failures) {
     fprintf(stderr, "msgtest: %d failed\n", failures);
     return 1;

@@ -394,7 +394,14 @@ uint32_t alloc_name_in(int t, uint32_t want = 0) {
       return name_of(i);
     }
   }
-  fatal("ipc: out of names");
+  // A task whose table is full gets no name, not a dead kernel: the call that asked for
+  // one answers KERN_NO_SPACE, as XNU's ipc_entry_alloc_name does when its table cannot grow.
+  uint32_t used = 0;
+  for (uint32_t i = 0x10; i < kMaxNames; ++i)
+    if (tbl[i].used) ++used;
+  ILOG(kLoad, "ipc: task %d (pid %d) has no free port name: %u of %u in use", t, tk.pid, used,
+       kMaxNames - 0x10);
+  return 0;
 }
 
 void owner_link(int t, uint32_t id) {
@@ -906,6 +913,7 @@ uint32_t insert_in(int t, uint32_t id, uint8_t right) {
   Port& p = g->ports[id];
   if (right == R_SEND_ONCE) {
     uint32_t n = alloc_name_in(t);
+    if (!n) return 0;
     Entry* e = entry_in(t, n);
     e->port = id;
     e->port_gen = p.gen;
@@ -916,6 +924,7 @@ uint32_t insert_in(int t, uint32_t id, uint8_t right) {
   uint32_t n = idx ? name_of(idx) : 0;
   if (!n || !entry_in(t, n) || entry_in(t, n)->port != id) {
     n = alloc_name_in(t);
+    if (!n) return 0;
     Entry* ne = entry_in(t, n);
     ne->port = id;
     ne->port_gen = p.gen;
@@ -1907,15 +1916,32 @@ int registered_set(int t, int which, uint32_t name) {
   return 0;
 }
 
+// Whether the port table has room for one more: alloc_port() ends the kernel when it has
+// not, so a guest's request is refused with an error first (XNU's ipc_object_alloc: KERN_NO_SPACE).
+static bool port_space() {
+  return g->port_hi < kMaxPorts || g->port_free_head != g->port_free_tail;
+}
+
 uint32_t kobject_port(mig::Kobj kind, uint64_t data) {
   IpcHold h;
+  if (!port_space()) {
+    ILOG(kLoad, "ipc: no free port for a kernel object of kind %d: the table is full",
+         static_cast<int>(kind));
+    return 0;
+  }
   uint32_t id = alloc_port(Kind::kKobj);
   g->ports[id].kobj = kind;
   g->ports[id].kobj_data = data;
   g->ports[id].srights = 1;
   if (kind == mig::Kobj::kThread || kind == mig::Kobj::kSemaphore)
     owner_link(g_task, id);
-  return insert(id, R_SEND);
+  uint32_t name = insert(id, R_SEND);
+  if (!name) {  // no name for it: give the port back rather than leave it unreachable
+    owner_unlink(id);
+    g->ports[id].srights = 0;
+    free_port(id);
+  }
+  return name;
 }
 
 // A registry entry has one port, as on XNU (iokit_make_object_port), for whoever asks and

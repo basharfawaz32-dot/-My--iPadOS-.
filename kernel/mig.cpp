@@ -38,6 +38,7 @@ namespace {
 
 constexpr int32_t KERN_SUCCESS = 0;
 constexpr int32_t KERN_INVALID_ARGUMENT = 4;
+constexpr int32_t KERN_NO_SPACE = 3;
 constexpr int32_t KERN_NOT_SUPPORTED = 46;
 constexpr int32_t MIG_BAD_ID = -303;
 
@@ -782,6 +783,10 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
         return 0;
       }
       uint32_t name = ipc::semaphore_create(value), disp = MACH_MSG_TYPE_MOVE_SEND;
+      if (!name) {  // the system's or the task's port table is full
+        n = r.simple(KERN_NO_SPACE);
+        return 0;
+      }
       n = r.ports(&name, &disp, 1);
       return 0;
     }
