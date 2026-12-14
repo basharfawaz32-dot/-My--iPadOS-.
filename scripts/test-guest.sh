@@ -15,10 +15,12 @@ TESTS="${*:-foundation installtxn spawn fork xpcreply xpcburst manyports portset
 if [ -z "$*" ] && [ "${IDROID_TARGET:-shell}" != shell ]; then TESTS="$TESTS loopdgram"; fi
 failed=0
 for t in $TESTS; do
-  if scripts/run.sh /usr/local/bin/$t 2>&1 | grep -q '^done$'; then
+  output=$(scripts/run.sh /usr/local/bin/$t 2>&1)
+  if printf '%s\n' "$output" | grep -q '^done$'; then
     echo "ok      $t"
   else
     echo "FAILED  $t"
+    printf '%s\n' "$output" | tail -30
     failed=1
   fi
 done

@@ -21,7 +21,6 @@
 #include <atomic>
 #include <climits>
 #include <cstdio>
-#include <poll.h>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -1390,15 +1389,6 @@ Sys connect_socket(int fd, Address& dst) {
   bool relayed=false;
   if (!accessory_route(fd, dst.storage, &relayed)) return Sys::fail(d::err(ENETUNREACH));
   Sys result = relayed ? Sys::ok() : host(connect(fd, dst.ptr(), dst.len));
-  // Give a fast IPv4 handshake time to establish its outgoing interface before
-  // Network.framework evaluates the socket. Keep a bounded asynchronous fallback.
-  if (result.err == d::EINPROGRESS_ && dst.storage.ss_family == AF_INET) {
-    pollfd waitfd{fd,POLLOUT,0};
-    if (poll(&waitfd,1,150)>0 && (waitfd.revents & (POLLERR|POLLHUP))==0) {
-      sockaddr_storage peer{}; socklen_t plen=sizeof peer;
-      if (!getpeername(fd,reinterpret_cast<sockaddr*>(&peer),&plen)) result=Sys::ok();
-    }
-  }
   if (!result.err || result.err == d::EINPROGRESS_) kevent::socket_connecting(fd);
   else kevent::socket_ready(fd);
   return result;

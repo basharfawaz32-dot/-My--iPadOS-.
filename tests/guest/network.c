@@ -179,6 +179,7 @@ static int interface_selection(int family, int option) {
   }
   int invalid = 99999;
   bad |= setsockopt(fd, level, option, &invalid, sizeof invalid) != -1 || errno != ENXIO;
+  if (bad) printf("interface selection: family %d option %d failed\n", family, option);
   if (other >= 0) close(other);
   close(fd);
   return bad;
@@ -334,7 +335,11 @@ static int listener(void) {
   if (kevent64(kq, &ev, 1, &ev, 1, 0, &none) != 0) { printf("TCP listen: readable with nothing waiting\n"); return 1; }
   int c = socket(AF_INET, SOCK_STREAM, 0);
   addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  if (c < 0 || connect(c, (struct sockaddr*)&addr, sizeof addr)) { perror("connect"); return 1; }
+  if (c < 0 || fcntl(c, F_SETFL, O_NONBLOCK) ||
+      connect(c, (struct sockaddr*)&addr, sizeof addr) != -1 || errno != EINPROGRESS) {
+    printf("TCP listen: expected EINPROGRESS on nonblocking connect\n");
+    return 1;
+  }
   if (kevent64(kq, NULL, 0, &ev, 1, 0, &wait) != 1 || ev.filter != EVFILT_READ || ev.data < 1) {
     printf("TCP listen: not readable with a connection waiting\n");
     return 1;
