@@ -7,6 +7,7 @@ import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.res.Configuration;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.KeyEvent;
@@ -47,6 +48,8 @@ public final class MainActivity extends Activity {
     private Kernel.EndListener end;  // Kernel.onEnd while this activity is the one
     private boolean watch;
     private boolean mac;
+    private android.widget.FrameLayout macRoot;
+    private int lastDensityDpi;
     private MacControls macControls;
     private MacExternalDisplay macExternal;
     private Thread bootWatch;  // the boot's end, if this app process started it (watchBoot)
@@ -73,13 +76,38 @@ public final class MainActivity extends Activity {
     /** macOS desktop overlay around the panel: floating IME keyboard + Mac modifier bar. */
     private android.view.View withMacControls(PanelView panel) {
         android.widget.FrameLayout all = new android.widget.FrameLayout(this);
+        macRoot = all;
         all.addView(panel);
         macControls = new MacControls(this, () -> link);
-        macExternal = new MacExternalDisplay(this, panel, macControls::setExternalDisplay,
-                macControls::handleKeyEvent);
+        macExternal = new MacExternalDisplay(this, panel,
+                (available, active, label) -> {
+                    if (macControls != null) macControls.setExternalDisplay(available, active, label);
+                },
+                event -> macControls != null && macControls.handleKeyEvent(event));
         macControls.setOnExternalToggle(macExternal::toggle);
         all.addView(macControls);
         return all;
+    }
+
+    private void syncMacDisplay() {
+        if (!mac) return;
+        int displayId = MacExternalDisplay.activityDisplayId(this);
+        MacExternalDisplay.setLaunchDisplayId(displayId);
+        setRequestedOrientation(displayId == android.view.Display.DEFAULT_DISPLAY
+                ? android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                : android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+        if (macExternal != null) macExternal.onActivityDisplayChanged();
+    }
+
+    private void rebuildMacControls() {
+        boolean wasOpen = macControls.isKeyboardOpen();
+        if (wasOpen) macControls.setKeyboardOpen(false);
+        macRoot.removeView(macControls);
+        macControls = new MacControls(this, () -> link);
+        if (macExternal != null) macControls.setOnExternalToggle(macExternal::toggle);
+        macRoot.addView(macControls);
+        if (wasOpen) macControls.setKeyboardOpen(true);
+        if (macExternal != null) macExternal.refreshState();
     }
 
     private final Runnable reapplyImmersive = () -> {
@@ -119,9 +147,12 @@ public final class MainActivity extends Activity {
         Kernel.onEnd = end;
         watch = device == Device.WATCH;
         mac = device == Device.MAC;
-        setRequestedOrientation(mac
-                ? android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                : android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+        lastDensityDpi = getResources().getConfiguration().densityDpi;
+        if (mac) {
+            syncMacDisplay();
+        } else {
+            setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+        }
         configured = true;
         if (Build.VERSION.SDK_INT >= 30) installImmersiveInsetsListener();
         applyImmersiveMode();
@@ -514,9 +545,22 @@ public final class MainActivity extends Activity {
     }
 
     @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        syncMacDisplay();
+        if (newConfig.densityDpi != lastDensityDpi) {
+            lastDensityDpi = newConfig.densityDpi;
+            if (panel != null) panel.onDensityChanged();
+            if (watchCase != null) watchCase.onDensityChanged();
+            if (mac && macRoot != null && macControls != null) rebuildMacControls();
+        }
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
         resumed = true;
+        syncMacDisplay();
         if (floatingButton != null) floatingButton.setActive(!isInPictureInPictureMode());
         if (panel != null && !isInPictureInPictureMode()) openCameraLink();
         updatePip();
@@ -669,6 +713,7 @@ public final class MainActivity extends Activity {
         // PanelLink's connect handshake never sends its default (ring=true) ahead
         // of the actual Android ringer mode (#1103).
         startLink.ringer(audio.getRingerMode() == android.media.AudioManager.RINGER_MODE_NORMAL);
+        syncMacDisplay();
         BootStats previous = Kernel.stats;
         GuestPower.boot(app, (result, first) -> {
             if (session != current || !started || shown != GuestPower.ON) return;
@@ -845,6 +890,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         if (Kernel.onEnd == end) Kernel.onEnd = null;
+        if (mac && isFinishing()) MacExternalDisplay.setLaunchDisplayId(android.view.Display.DEFAULT_DISPLAY);
         super.onDestroy();
     }
 
