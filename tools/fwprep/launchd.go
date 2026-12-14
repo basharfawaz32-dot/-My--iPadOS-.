@@ -696,8 +696,10 @@ func jobCmd(args []string) error {
 		return err
 	}
 	if !isWatch(*root) {
+		// Wi-Fi registration can retry next boot. A damaged preferences
+		// file must not prevent DNS registration or the CPU overlay refresh.
 		if err := syncWifiService(*root, true); err != nil {
-			return err
+			fmt.Fprintf(os.Stderr, "fwprep: cannot refresh Wi-Fi service: %v\n", err)
 		}
 	}
 	if err := ensureOwnJobs(*root); err != nil {

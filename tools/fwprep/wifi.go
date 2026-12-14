@@ -72,18 +72,35 @@ func syncWifiService(root string, enable bool) error {
 	}
 
 	if enable {
-		wantSvc := map[string]any{
-			"Interface": map[string]any{
-				"DeviceName":      "en0",
-				"Hardware":        "AirPort",
-				"Type":            "Ethernet",
-				"UserDefinedName": "Wi-Fi",
-			},
-			"UserDefinedName": "Wi-Fi",
-		}
-		if !reflect.DeepEqual(services[wifiServiceID], wantSvc) {
-			services[wifiServiceID] = wantSvc
+		// iOS can add settings to this service between boots. Update the
+		// interface identity in place and keep the other settings and names.
+		svc, _ := services[wifiServiceID].(map[string]any)
+		if svc == nil {
+			svc = map[string]any{}
+			services[wifiServiceID] = svc
 			changed = true
+		}
+		iface, _ := svc["Interface"].(map[string]any)
+		if iface == nil {
+			iface = map[string]any{}
+			svc["Interface"] = iface
+			changed = true
+		}
+		for key, value := range map[string]string{
+			"DeviceName": "en0",
+			"Hardware":   "AirPort",
+			"Type":       "Ethernet",
+		} {
+			if iface[key] != value {
+				iface[key] = value
+				changed = true
+			}
+		}
+		for _, entry := range []map[string]any{svc, iface} {
+			if _, exists := entry["UserDefinedName"]; !exists {
+				entry["UserDefinedName"] = "Wi-Fi"
+				changed = true
+			}
 		}
 
 		setSvc, _ := netMap["Service"].(map[string]any)
@@ -164,5 +181,9 @@ func syncWifiService(root string, enable bool) error {
 	if err != nil {
 		return fmt.Errorf("marshal %s: %w", scPrefsRelPath, err)
 	}
-	return writeFileAtomic(path, out)
+	st, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomicMode(path, out, st.Mode().Perm())
 }

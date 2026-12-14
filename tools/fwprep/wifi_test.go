@@ -17,6 +17,53 @@ func TestSyncWifiServiceMissingFile(t *testing.T) {
 	}
 }
 
+func TestJobKeepsDNSWithInvalidWifiPreferences(t *testing.T) {
+	root := t.TempDir()
+	cache := filepath.Join(root, "System/Library/xpc/launchd.plist")
+	prefs := filepath.Join(root, scPrefsRelPath)
+	daemon := filepath.Join(root, "usr/libexec/idroid-dns")
+	for _, path := range []string{cache, prefs, daemon} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mdns := map[string]any{"MachServices": map[string]any{"com.apple.dnssd.service": true}}
+	if err := writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{mdnsJobKey: mdns}}); err != nil {
+		t.Fatal(err)
+	}
+	// First boot has no preferences. Install the DNS bridge on the next boot,
+	// when the launchd cache is already current and only ensureOwnJobs updates it.
+	if err := jobCmd([]string{"-root", root}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(daemon, nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(prefs, []byte("bplist00"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncWifiService(root, true); err == nil {
+		t.Fatal("expected an error for a truncated plist")
+	}
+	if err := jobCmd([]string{"-root", root}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc["LaunchDaemons"].(map[string]any)[dnsJobKey] == nil {
+		t.Fatal("invalid Wi-Fi preferences prevented DNS registration")
+	}
+	if got, err := os.ReadFile(prefs); err != nil || string(got) != "bplist00" {
+		t.Fatal("invalid Wi-Fi preferences were overwritten")
+	}
+}
+
 func TestSyncWifiServiceAddIdempotentAndRemove(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, scPrefsRelPath)
@@ -107,6 +154,30 @@ func TestSyncWifiServiceAddIdempotentAndRemove(t *testing.T) {
 	}
 	if !st1.ModTime().Equal(st2.ModTime()) {
 		t.Fatalf("expected idempotent no-op without rewrite")
+	}
+
+	// Between boots iOS can store more than the initial interface dictionary.
+	svc["DNS"] = map[string]any{"SearchDomains": []any{"example.invalid"}}
+	svc["Proxies"] = map[string]any{"ExceptionsList": []any{"example.invalid"}}
+	svc["UserDefinedName"] = "My link"
+	iface["UserDefinedName"] = "My interface"
+	iface["Hardware"] = "Ethernet"
+	if err := writePlist(path, doc); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncWifiService(root, true); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := os.Stat(path); err != nil || st.Mode().Perm() != 0o600 {
+		t.Fatal("refresh changed the permissions of preferences.plist")
+	}
+	iface["Hardware"] = "AirPort"
+	got := readDoc()["NetworkServices"].(map[string]any)[wifiServiceID]
+	if !reflect.DeepEqual(got, svc) {
+		t.Fatalf("service after refresh = %#v, want %#v", got, svc)
 	}
 
 	// Removal restores the original service set and order.
