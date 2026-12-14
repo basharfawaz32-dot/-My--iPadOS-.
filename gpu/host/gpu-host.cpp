@@ -372,10 +372,11 @@ struct GpuPerf {
     return placed;
   }
 
-  // Each thread of this process whose work is a frame's: its window draw, its submissions and
-  // their completions, its service thread and its display relay. Never "reims-vgpu.grap": Linux
-  // truncates a thread's comm to 15 bytes, so the background shader compile pool
-  // ("reims-vgpu.graphics-compile-0..3") shares that prefix and is no part of a frame.
+  // Each thread of this process whose work is frame-critical: its window draw, its submissions
+  // and completions, its service thread, display relay, host client workers, and the `rvg-*`
+  // control/refresh/ring0/queue/lane/surfaces threads (`reims-vgpu.graphics-*` shortened in
+  // `thread_times.rs` so Linux's 15-byte `comm` keeps them distinct from background `rvg-compile-*`
+  // and timer threads, which intentionally stay unboosted).
   // QueueCreate bursts call this often: a full scan waits 500 ms after the last (the first
   // always scans), and a thread it has placed is not placed again unless its TID now names
   // another thread.
@@ -401,7 +402,10 @@ struct GpuPerf {
         if (n <= 0) continue;
         if (strncmp(comm, "reims-vgpu.wind", 15) == 0 || strncmp(comm, "m2v-submit", 10) == 0 ||
             strncmp(comm, "m2v-complete", 12) == 0 || strncmp(comm, "gpu-service", 11) == 0 ||
-            strncmp(comm, "display-link", 12) == 0) {
+            strncmp(comm, "display-link", 12) == 0 || strncmp(comm, "gpu-client", 10) == 0 ||
+            strncmp(comm, "rvg-control", 11) == 0 || strncmp(comm, "rvg-refresh", 11) == 0 ||
+            strncmp(comm, "rvg-ring0-", 10) == 0 || strncmp(comm, "rvg-queue-", 10) == 0 ||
+            strncmp(comm, "rvg-lane-", 9) == 0 || strncmp(comm, "rvg-surfaces-", 13) == 0) {
           auto it = boosted_.find(tid);
           if (it != boosted_.end() && it->second == comm) continue;
           if (boost_tid(tid, -8, true)) boosted_[tid] = comm;
@@ -3475,6 +3479,13 @@ int main(int argc, char** argv) {
       say("accept: %s", strerror(errno));
       return 1;
     }
-    std::thread([fd] { host.serve(fd); }).detach();
+    static std::atomic<uint32_t> client_seq{0};
+    uint32_t id = client_seq.fetch_add(1, std::memory_order_relaxed);
+    std::thread([fd, id] {
+      char name[16];
+      snprintf(name, sizeof name, "gpu-client-%u", id);
+      pthread_setname_np(pthread_self(), name);
+      host.serve(fd);
+    }).detach();
   }
 }
