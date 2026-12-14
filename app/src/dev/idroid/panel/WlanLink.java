@@ -2,7 +2,6 @@
 package dev.idroid.panel;
 
 import android.content.Context;
-import android.net.wifi.WifiManager;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.util.Log;
@@ -10,9 +9,8 @@ import android.util.Log;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
-import java.util.Arrays;
 
-/** Private WIF1 lease for the phone's wifid. See kernel/wlan_state.h. */
+/** Nearby access points for wifid. WifiLink owns the current association. */
 final class WlanLink {
     private static WlanLink current;
     private final Context app;
@@ -20,7 +18,7 @@ final class WlanLink {
 
     private WlanLink(Context app, File home) {
         this.app = app;
-        state = new File(home, "wlan-state");
+        state = new File(home, "wlan-scan");
         refresh = new File(home, "wlan-refresh");
     }
 
@@ -61,17 +59,11 @@ final class WlanLink {
         try {
             WifiScanSnapshot.Snapshot scan = WifiScanSnapshot.readWithRsn(app);
             int n = scan.records.length;
-            byte[] packet = Arrays.copyOf(WifiSnapshot.read(app), 64 + 2 * n);
-            try {
-                WifiManager wifi = app.getSystemService(WifiManager.class);
-                if (wifi != null) packet[60] = (byte) (wifi.isWifiEnabled() ? 1 : 2);
-            } catch (SecurityException unavailable) {
-                // Leave power unknown if the host only allows connectivity queries.
-            }
-            System.arraycopy(scan.records, 0, packet, 64, n);
+            byte[] packet = new byte[2 * n];
+            System.arraycopy(scan.records, 0, packet, 0, n);
             for (int i = 0; i < scan.rsn.length; i++) {
                 byte[] ie = scan.rsn[i];
-                if (ie.length <= 64) System.arraycopy(ie, 0, packet, 64 + n + i * 64, ie.length);
+                if (ie.length <= 64) System.arraycopy(ie, 0, packet, n + i * 64, ie.length);
             }
             tmp = File.createTempFile("wlan-", ".tmp", state.getParentFile());
             try (FileOutputStream out = new FileOutputStream(tmp)) {

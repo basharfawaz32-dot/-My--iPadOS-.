@@ -60,7 +60,7 @@ public final class WifiScanSnapshot {
             if (wifi == null || !wifi.isWifiEnabled()) return new byte[0];
             List<ScanResult> cache = wifi.getScanResults();
             if (cache == null || cache.isEmpty()) return new byte[0];
-            return encode(cache, SystemClock.elapsedRealtimeNanos() / 1000, WifiSnapshot.read(context), elements);
+            return encode(cache, SystemClock.elapsedRealtimeNanos() / 1000, elements);
         } catch (RuntimeException unavailable) {
             // Location services or app access can be disabled while the service call is in flight.
             return new byte[0];
@@ -71,8 +71,7 @@ public final class WifiScanSnapshot {
     // the next normal publisher pass picks up the results. No polling or scheduled retries.
     @SuppressWarnings("deprecation")
     public static synchronized boolean refreshIfStale(Context context, byte[] snapshot) {
-        if (snapshot == null || (snapshot.length != 0 &&
-                !(snapshot.length == SIZE && snapshot[4] == 1))) return false;
+        if (snapshot.length > SIZE) return false;
         long now = SystemClock.elapsedRealtime();
         if (now < nextRefreshMs) return false;
         try {
@@ -100,7 +99,7 @@ public final class WifiScanSnapshot {
         }
     }
 
-    private static byte[] encode(List<ScanResult> cache, long nowUs, byte[] connected, List<byte[]> elements) {
+    private static byte[] encode(List<ScanResult> cache, long nowUs, List<byte[]> elements) {
         HashMap<String, ScanResult> latest = new HashMap<>();
         for (ScanResult r : cache) {
             if (r == null || r.timestamp <= 0 || r.timestamp > nowUs
@@ -116,19 +115,12 @@ public final class WifiScanSnapshot {
             byte[] mac = mac(r.BSSID);
             byte[] name = name(r);
             if (mac == null || name == null) continue;
-            boolean associated = connected[4] == 1;
-            for (int i = 0; associated && i < 6; i++) associated = connected[38 + i] == mac[i];
-            associated &= name.length == connected[5];
-            for (int i = 0; associated && i < name.length; i++) associated = connected[6 + i] == name[i];
-            // WifiInfo confirms the live BSS independently of the passive cache.
-            // Older beacons can supply its RSN, never its channel or signal.
-            if (nowUs - r.timestamp > MAX_AGE_US && !associated) continue;
+            if (nowUs - r.timestamp > MAX_AGE_US) continue;
             int base = frames.position();
-            frames.putInt(0x57494631).put((byte) (associated ? 1 : 0)).put((byte) name.length).put(name);
+            frames.putInt(0x57494631).put((byte) 0).put((byte) name.length).put(name);
             frames.position(base + 38);
             frames.put(mac);
-            if (associated) frames.put(connected, 44, 16);
-            else frames.putInt(r.frequency).putInt(r.level);
+            frames.putInt(r.frequency).putInt(r.level);
             frames.position(base + 60);
             frames.putInt(security(r));
             if (elements != null) elements.add(rsn(r));

@@ -70,13 +70,17 @@ final class Kernel {
         cmd.add(ikernel);
         cmd.add("--root");
         cmd.add(new File(home, "root").getPath());
+        Device device = Device.current(c);
         cmd.add("--battery-socket");
         cmd.add(BatteryLink.socketPath(c).getPath());
         cmd.add("--torch-socket");
         cmd.add(TorchLink.socketPath(c).getPath());
+        if (device.ios()) {
+            cmd.add("--wifi-socket");
+            cmd.add(WifiLink.socketPath(c).getPath());
+        }
         GuestFiles.install(c, new File(home, "root"));  // the speaker's driver, the app installer, an 8-bit framebuffer
         // Hardware rendering, where the GPU's host starts.
-        Device device = Device.current(c);
         PhoneDisplay display = null;
         if (device == Device.PHONE) {
             android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
@@ -146,15 +150,12 @@ final class Kernel {
         ended.delete();  // what an earlier system said as it ended
         final int thisBoot = generation;
         try {
-            ProcessBuilder builder = new ProcessBuilder(cmd)
+            if (device == Device.PHONE) WlanLink.start(c.getApplicationContext(), home);
+            process = new ProcessBuilder(cmd)
                     .directory(home)
                     .redirectErrorStream(true)
-                    .redirectOutput(new File(home, "ikernel.log"));
-            if (device == Device.PHONE && c.getPackageManager().hasSystemFeature(android.content.pm.PackageManager.FEATURE_WIFI)) {
-                WlanLink.start(c.getApplicationContext(), home);
-                builder.environment().put("IDROID_WIFI", "1");
-            }
-            process = builder.start();
+                    .redirectOutput(new File(home, "ikernel.log"))
+                    .start();
             synchronized (boot) {
                 boot.launched = android.os.SystemClock.elapsedRealtime();
                 boot.child = process;
@@ -276,6 +277,7 @@ final class Kernel {
     static synchronized void switchTo(Context c, Device d) {
         if (process == null) panelPort = savedPort(c);
         BackgroundService.stop();
+        if (!d.ios()) WifiLink.stop();
         ExitReport.finish();
         killAll();
         stats = null;

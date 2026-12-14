@@ -1,21 +1,36 @@
-# iDroid 虚拟 Wi-Fi
+# Nearby Wi-Fi networks and accessory routing
 
-## 当前手机
+On the phone, open **iOS Wi-Fi 扫描权限** in the panel settings, allow precise
+location and enable Android location services. Open Settings → Wi-Fi in iOS.
+Android controls the radio and association. Selecting a new network in iOS does
+not switch the Android connection.
 
-主应用在启动手机时初始化 WlanLink。
+## Scans
 
-1. 打开 iDroid 设置中的「iOS Wi-Fi 扫描权限」，按需允许精确位置并开启系统定位。
-2. 让 Android 连接目标网络，在 iDroid 中启动手机。
-3. 查看 iOS 设置 → Wi-Fi，再到通用 → CarPlay 车载。若首次提示 Wi-Fi 已关闭，可在该页选择「打开 Wi-Fi」。搜索页仅证明入口可用。
+WifiLink reports the current association over `--wifi-socket`. WlanLink publishes
+up to 32 nearby BSSIDs seen in the last 90 seconds. It atomically replaces
+`wlan-scan` in the app's files directory every five seconds. The file contains
+64-byte WIF1 records followed by one 64-byte RSN slot per record. The kernel
+ignores snapshots older than 18 seconds.
 
-## 数据流和边界
+On iOS 27.2.1 (24B156), wifid requests a scan with Apple80211 SET 10 or 86.
+GET 11 enumerates matching channels after the scan completion event. GET 390
+reads a separate UI cache, and GET 103 returns the current association. Only
+wifid receives nearby entries. A scan request or a sparse UI cache creates
+`wlan-refresh`. The panel requests an Android scan when the cache has at most
+one entry and power and throttling limits allow it.
 
-实机记录中，GET19 电源、GET51 地区和 GET27/254 信道查询成功。提供 20 MHz 主信道后，iOS 发出 SET10（5528 字节）5 GHz 扫描请求。授权后确认原生设置能显示当前网络、连接勾选和多个附近热点。未授权时名称可能为空。
+## Accessory network
 
-wifid 在两个 PF_SYSTEM 事件套接字安装 1/6/1 过滤器。返回带 en0 和 M_SCAN_DONE 的事件后，守护进程发出 GET11，单条缓冲区 2280 字节。GET103 匹配已关联的 SSID 和 BSSID。GET390 枚举缓存，部分查询结束时 CoreWiFi 仍报告 EINVAL。兼容范围仅按本机固件验证。
+On Android 14 or later, open **车机 Wi-Fi** to select a Wi-Fi network or
+request a local hotspot connection. Choose an AirPlay service discovered on
+that network. AccessoryRoute binds TCP sockets for the selected address and
+port to that Android Network before connect. Other endpoints keep their normal
+routing. Closing the session withdraws the selected endpoint.
 
-Kernel 设置 IDROID_WIFI=1。ikernel 注册 wlan、AppleWLANDriver 和 IO80211Interface。wifid 通过 en0 查询无线电、链路、信道和扫描缓存。Android 保持对物理网卡的控制。普通网络使用现有 Android 网络路径，车机端点使用独立路由选择。
+## Limitations
 
-WlanLink 将 WIF1 链路状态、扫描记录和 RSN 信息写入应用私有目录，使用临时文件原子替换 wlan-state。此处不存热点密码。
-
-附近热点采用 90 秒内的结果。仍与 WifiInfo 双重匹配的当前网络可使用旧信标的安全信息和实时信号。缓存不足时通过应用私有目录的 wlan-refresh 文件限频刷新。系统限频、后台冻结和定位设置可能影响结果。原生主动选择新网络、修改宿主无线电状态、iAP2 自动入网及无线投屏仍未打通。
+Android may redact identifiers or throttle scans. Earlier device observations
+included CoreWiFi reporting EINVAL at the end of some UI queries. Automatic
+iAP2 network selection, additional negotiated ports and UDP media routing
+are outside the selected TCP endpoint binding.

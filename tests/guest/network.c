@@ -330,7 +330,7 @@ static int listener(void) {
   socklen_t len = sizeof from;
   if (accept(ls, (struct sockaddr*)&from, &len) != -1 || errno != EWOULDBLOCK) { perror("accept, nothing waiting"); return 1; }
   int kq = kqueue();
-  struct kevent64_s ev = {.ident = ls, .filter = EVFILT_READ, .flags = EV_ADD};
+  struct kevent64_s ev = {.ident = ls, .filter = EVFILT_READ, .flags = EV_ADD | EV_ONESHOT};
   struct timespec none = {0, 50000000}, wait = {3, 0};
   if (kevent64(kq, &ev, 1, &ev, 1, 0, &none) != 0) { printf("TCP listen: readable with nothing waiting\n"); return 1; }
   int c = socket(AF_INET, SOCK_STREAM, 0);
@@ -361,6 +361,8 @@ static int listener(void) {
             getsockopt(c, SOL_SOCKET, SO_SNDBUF, &capacity, &len) ||
             kevent64(kq, &writable, 1, &ev, 1, 0, &wait) != 1 || ev.filter != EVFILT_WRITE ||
             ev.ident != (uint64_t)c || ev.data <= 0 || ev.data > capacity;
+  if (bad) printf("TCP write event: fd %d ident %llu filter %d space %lld capacity %d queued %d errno %d\n",
+                  c, ev.ident, ev.filter, ev.data, capacity, queued, errno);
   bad |= write(c, "ping", 4) != 4 || poll(&p, 1, 2000) != 1 ||
          getsockopt(s, SOL_SOCKET, SO_NREAD, &queued, &len) || queued != 4 ||
          read(s, buf, sizeof buf) != 4 || memcmp(buf, "ping", 4) ||

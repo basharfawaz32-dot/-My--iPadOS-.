@@ -12,14 +12,13 @@
 #include <cstdio>
 #include <cstring>
 
-#include "accessory_auth.h"
 #include "path.h"
 
 namespace idroid::trap {
 // AccessoryRoute.java publishes one selected TCP endpoint. The host attaches
 // the Android Network to the original socket via SCM_RIGHTS, before connect.
 // Never pass a socket to another UID, and never retry a failed bind unscoped.
-inline bool accessory_route(int fd, sockaddr_storage& destination, bool* relayed = nullptr) {
+inline bool accessory_route(int fd, sockaddr_storage& destination) {
   const auto family = destination.ss_family;
   if (family != AF_INET && family != AF_INET6) return true;
   const auto& v4 = reinterpret_cast<const sockaddr_in&>(destination);
@@ -35,8 +34,7 @@ inline bool accessory_route(int fd, sockaddr_storage& destination, bool* relayed
   unsigned char directive[request_size];
   ssize_t n = read(f, directive, sizeof directive);
   close(f);
-  bool relay = n == 32 && !memcmp(directive, "IDR2", 4);
-  if (!relay && (n != request_size || memcmp(directive, "IDR1", 4))) return true;
+  if (n != request_size || memcmp(directive, "IDR1", 4)) return true;
   uid_t owner = getuid();
   const size_t bytes = family == AF_INET ? 4 : 16;
   const void* address = family == AF_INET ? static_cast<const void*>(&v4.sin_addr) : &v6.sin6_addr;
@@ -51,13 +49,6 @@ inline bool accessory_route(int fd, sockaddr_storage& destination, bool* relayed
   memcpy(&index, directive + 23, 4);
   index = ntohl(index);
   if (!index) return false;  // withdrawn
-  if (relay) {
-    if (!relayed) return false;
-    snprintf(file, sizeof file, "%s/../ble.key", path::root());
-    *relayed = relay_connect(fd, directive, file);
-    if (!*relayed) shutdown(fd, SHUT_RDWR);
-    return *relayed;
-  }
   sockaddr_un addr{};
   addr.sun_family = AF_UNIX;
   memcpy(addr.sun_path + 1, directive + 27, 36);

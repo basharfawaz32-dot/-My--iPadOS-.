@@ -6,7 +6,6 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <net/if.h>
-#include <sys/ioctl.h>
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
@@ -38,6 +37,7 @@
 #include "log.h"
 #include "proc.h"
 #include "torch.h"
+#include "wifi.h"
 #include "memobj.h"
 #include "network_link.h"
 #include "tcp_info.h"
@@ -110,10 +110,6 @@ struct CtlSocket {
 std::mutex g_ctl_lock;
 std::vector<CtlSocket> g_ctl_sockets;
 std::atomic<bool> g_has_nstat{false};
-
-// wifid uses PF_SYSTEM/SYSPROTO_EVENT for IEEE80211 notifications.
-// A positive peer denotes the subscribed filter, a negative peer is idle.
-std::atomic<int> wifi_peer[kInertBits]{};
 
 void set_inert_ctl(int fd, bool v) {
   if (fd < 0 || fd >= kInertBits) return;
@@ -1303,19 +1299,12 @@ Sys open_socket(int domain, int type, int protocol) {
   if (domain == 17) return open_route_socket(type);  // Darwin PF_ROUTE
   // PF_SYSTEM: configd needs an event socket even when no events arrive.
   if (domain == 32 && protocol == 1) {
-    const char* wifi = getenv("IDROID_WIFI");
-    if (wifi && !strcmp(wifi, "1") && !strcmp(g_exe_path, "/usr/sbin/wifid")) {
-      int pair[2];
-      if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, pair)) return host(-1);
-      int peer = fcntl(pair[1], F_DUPFD_CLOEXEC, 900);
-      close(pair[1]);
-      if (peer < 0 || pair[0] >= kInertBits) {
-        if (peer >= 0) close(peer);
-        close(pair[0]);
-        return Sys::fail(d::EMFILE_);
+    if (wifi::enabled()) {
+      int fd = wifi::open_kev_socket();
+      if (fd >= 0) {
+        set_inert_ctl(fd, false);
+        return Sys::ok(fd);
       }
-      wifi_peer[pair[0]] = -peer;
-      return Sys::ok(pair[0]);
     }
     int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     if (fd >= 0) set_inert_ctl(fd, false);
@@ -1386,9 +1375,8 @@ Sys accept_socket(int fd, uint64_t dst, uint64_t len) {
 }
 
 Sys connect_socket(int fd, Address& dst) {
-  bool relayed=false;
-  if (!accessory_route(fd, dst.storage, &relayed)) return Sys::fail(d::err(ENETUNREACH));
-  Sys result = relayed ? Sys::ok() : host(connect(fd, dst.ptr(), dst.len));
+  if (!accessory_route(fd, dst.storage)) return Sys::fail(d::err(ENETUNREACH));
+  Sys result = host(connect(fd, dst.ptr(), dst.len));
   if (!result.err || result.err == d::EINPROGRESS_) kevent::socket_connecting(fd);
   else kevent::socket_ready(fd);
   return result;
@@ -2274,10 +2262,7 @@ Sys net_ctl_write(int fd, const void* buf, size_t len) {
 void net_fd_closed(int fd) {
   set_inert_ctl(fd, false);
   ctl_close(fd);
-  if (fd >= 0 && fd < kInertBits) {
-    int peer = wifi_peer[fd].exchange(0);
-    if (peer) close(abs(peer));
-  }
+  wifi::on_fd_closed(fd);
   if (!g_has_necp) return;
   std::lock_guard<std::mutex> lock(g_necp_lock);
   if (fd == g_route_source) {
@@ -2355,31 +2340,6 @@ void necp_reset(NecpReset how) {
     refresh_route();
   }
   for (int fd : closing) close(fd);
-}
-
-void wifi_subscribe(int fd, bool enabled) {
-  if (fd < 0 || fd >= kInertBits) return;
-  int peer = wifi_peer[fd];
-  if (peer) wifi_peer[fd].compare_exchange_strong(peer, enabled ? abs(peer) : -abs(peer));
-}
-
-void wifi_scan_done() {
-  // XNU kern_event.h, net/if.h, apple80211_var.h M_SCAN_DONE.
-  // 24B156 installs the Apple/IEEE80211/1 filter on both listeners.
-  static std::atomic<unsigned> serial{};
-  struct Event {
-    uint32_t size, vendor, cls, sub, id, code;
-    char name[16];
-    uint32_t message, length, status;
-  } event{sizeof(Event), 1, 6, 1, ++serial, 10, "en0", 10, 4, 0};
-  for (auto& entry : wifi_peer) {
-    int peer = entry.load();
-    if (peer <= 0) continue;
-    int copy = fcntl(peer, F_DUPFD_CLOEXEC, 900);
-    if (copy < 0) continue;
-    if (entry.load() == peer) send(copy, &event, sizeof event, MSG_NOSIGNAL | MSG_DONTWAIT);
-    close(copy);
-  }
 }
 
 // A private loopback socket's name goes when its last descriptor does (in any process: a
@@ -2503,6 +2463,16 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       if ((ep.srcif && ep.srcif != kInterfaceIndex) || a[5]) { *out = Sys::fail(d::ENOTSUP_); return true; }
       Address dst, src;
       int e = dst.read(ep.dst, ep.dst_len);
+      // WebKit retries QUIC path migration indefinitely without NECP flow
+      // registrations. Let its TCP candidate win before it starts migrating.
+      if (!e && dst.storage.ss_family == AF_INET &&
+          reinterpret_cast<sockaddr_in*>(dst.ptr())->sin_port == htons(443) &&
+          std::string_view(g_exe_path).ends_with("/com.apple.WebKit.Networking")) {
+        int type;
+        socklen_t length = sizeof type;
+        if (!getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) && type == SOCK_DGRAM)
+          e = d::err(ENETUNREACH);
+      }
       if (!e && ep.src) {
         e = src.read(ep.src, ep.src_len, true);
         bool done = false;
