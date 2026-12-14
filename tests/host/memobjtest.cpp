@@ -1030,6 +1030,57 @@ int main() {
     for (int i = 0; i < kBlocks; ++i) {
       if (i != 37) vm::release(base + static_cast<uint64_t>(i) * stride, vm::kPage);
     }
+
+    // Two-thread copied remap invalidation: a reader refreshing its snapshot across remap(copy=true)
+    // must observe the final destination mapping and protection once remap returns.
+    const uint64_t rsrc = 0x400700000ull, rdst = 0x400710000ull;
+    uint64_t sva = rsrc;
+    vm::map_anon(&sva, vm::kPage, 0, 0, PROT_READ | PROT_WRITE);
+    *reinterpret_cast<volatile uint32_t*>(rsrc) = 0x12345678u;
+    mprotect(reinterpret_cast<void*>(rsrc), vm::kPage, PROT_READ);
+    memobj::on_protect(rsrc, vm::kPage, PROT_READ);
+
+    struct RemapSync {
+      pthread_barrier_t bar;
+      uint64_t dst;
+      bool ok;
+    } rs{};
+    pthread_barrier_init(&rs.bar, nullptr, 2);
+    rs.dst = rdst;
+    rs.ok = false;
+
+    pthread_t reader_th;
+    pthread_create(
+        &reader_th, nullptr,
+        +[](void* arg) -> void* {
+          auto* s = static_cast<RemapSync*>(arg);
+          memobj::Region warm{};
+          (void)memobj::region(s->dst, &warm);
+          pthread_barrier_wait(&s->bar);
+          // Spin-query while remap runs; once barrier 2 finishes, final query must match PROT_READ.
+          for (int k = 0; k < 200; ++k) {
+            memobj::Region tmp{};
+            (void)memobj::region(s->dst, &tmp);
+          }
+          pthread_barrier_wait(&s->bar);
+          memobj::Region fin{};
+          s->ok = memobj::region(s->dst, &fin) && fin.lo == s->dst && fin.prot == PROT_READ;
+          return nullptr;
+        },
+        &rs);
+
+    pthread_barrier_wait(&rs.bar);
+    uint64_t out_dst = rdst;
+    int cur_p = 0, max_p = 0;
+    int rkr = memobj::remap(&out_dst, vm::kPage, 0, 0, rsrc, /*copy=*/true, &cur_p, &max_p);
+    pthread_barrier_wait(&rs.bar);
+    pthread_join(reader_th, nullptr);
+    pthread_barrier_destroy(&rs.bar);
+
+    check(rkr == 0 && out_dst == rdst && cur_p == PROT_READ && rs.ok,
+          "region snapshot: concurrent reader sees final protection after copied remap");
+    vm::release(rdst, vm::kPage);
+    vm::release(rsrc, vm::kPage);
   }
 
   cleanup_dir(path::g_shm_dir);

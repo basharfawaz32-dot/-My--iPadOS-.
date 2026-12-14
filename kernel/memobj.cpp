@@ -908,6 +908,7 @@ void commit_cow_guard(uint64_t addr, uint64_t len, int idx, int fd, int orig_pro
   if (r == MAP_FAILED) {
     erase_slot_locked(slot);
     if (orig_prot & PROT_WRITE) mprotect(reinterpret_cast<void*>(addr), len, orig_prot);
+    bump_maps_gen();
     return;
   }
   g_local[slot].entry_id = idx;
@@ -1042,13 +1043,26 @@ bool host_region(uint64_t at, Region* out) {
     snap.regs.clear();
     MapsReader reader(0, glo, ghi);
     bool done = false;
-    for (ssize_t got; !done && (got = read(fd, g_maps_chunk, sizeof g_maps_chunk)) > 0;) {
+    bool read_err = false;
+    while (!done) {
+      const ssize_t got = read(fd, g_maps_chunk, sizeof g_maps_chunk);
+      if (got < 0) {
+        if (errno == EINTR) continue;
+        read_err = true;
+        break;
+      }
+      if (got == 0) break;
       done = reader.take_all(g_maps_chunk, static_cast<size_t>(got),
                              [&](uint64_t lo, uint64_t hi, uint64_t off, int prot, bool shared) {
                                snap.regs.push_back({lo, hi, off, prot, shared});
                              });
     }
     close(fd);
+    if (read_err) {
+      snap.gen = 0;
+      snap.regs.clear();
+      return false;
+    }
     snap.gen = gen;
     snap.ghi = ghi;
     snap.pid = pid;
@@ -1854,6 +1868,7 @@ int remap(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, uint6
     safe_copy_from_guest(reinterpret_cast<void*>(addr), start, len, -1);
     mprotect(reinterpret_cast<void*>(addr), len, mi.prot);
   }
+  if (!shared) bump_maps_gen();
   *addr_io = addr + off_in_page;
   *cur = mi.prot;
   *max = 7;
