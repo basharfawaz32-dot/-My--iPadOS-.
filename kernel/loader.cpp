@@ -66,6 +66,12 @@ int g_nwr_maps = 0;
 vm::Range g_ro_ranges[kMaxRoRanges];
 int g_nro_ranges = 0;
 bool g_cache_ready = false;
+// An exec can cross the --gpu-only boundary in either direction. The inherited
+// read-only mappings then have the wrong CAMetalContextCreate implementation.
+bool g_cache_metal = false;
+bool needs_metal() {
+  return gpu::present() && (!gpu::restricted() || !gpu::kept_from_here());
+}
 bool g_cache_overflow = false;
 
 template <typename T>
@@ -226,19 +232,24 @@ void restore_metal_compositor() {
 // before fwprep kept it) stays as it is, drawn on the CPU. Where the window server is kept
 // from the GPU (--gpu-not backboardd: a GPU that draws for the apps alone), the words are
 // those of fwprep's second file, which has all but the window server's (appsRestoreFile).
-void restore_replaced_words(const char* host_dir) {
+// For a phone without Metal, idroid-cpu supplies the PosterBoard fallback
+// instead. Its terminator keeps a short read from installing half the pair.
+void apply_cache_words(const char* host_dir, const char* file) {
   char p[path::kMax];
-  snprintf(p, sizeof p, "%s/%s", host_dir,
-           gpu::kept_from("backboardd") ? "idroid-restore-apps" : "idroid-restore");
+  snprintf(p, sizeof p, "%s/%s", host_dir, file);
   int fd = open(p, O_RDONLY | O_CLOEXEC);
   if (fd < 0) {
-    logf("ikernel: no %s: the window server stays on the CPU", p);
+    if (errno != ENOENT) logf("ikernel: cannot open %s", p);
     return;
   }
   char text[4096];
   ssize_t n = read(fd, text, sizeof text - 1);
   close(fd);
-  if (n <= 0) return;
+  if (n < 38 || n == sizeof(text) - 1 || memchr(text, 0, n)) return;
+  if (strcmp(file, "idroid-cpu") == 0) {
+    if (memcmp(text + n - 4, "end\n", 4) != 0) return;
+    n -= 4;
+  }
   text[n] = 0;
   static const char kHex[] = "0123456789abcdef";
   char uuid[40] = "uuid ";
@@ -249,19 +260,20 @@ void restore_replaced_words(const char* host_dir) {
   uuid[37] = '\n';
   uuid[38] = 0;
   if (strncmp(text, uuid, 38) != 0) {
-    logf("ikernel: %s is another cache's: the window server stays on the CPU", p);
+    logf("ikernel: %s is another cache's: ignored", p);
     return;
   }
   struct Word { uint64_t addr; uint32_t word; };
   Word words[64];
   int count = 0;
-  for (char* line = text + 38; *line && count < 64;) {
+  for (char* line = text + 38; *line;) {
+    if (count == 64) return;
     char* end;
     uint64_t addr = strtoull(line, &end, 16);
-    if (end == line || *end != ' ') break;
+    if (end == line || *end != ' ') return;
     char* word = end + 1;
     uint64_t w = strtoull(word, &end, 16);
-    if (end == word || (*end != '\n' && *end != 0) || w > 0xFFFFFFFFull) break;
+    if (end == word || (*end != '\n' && *end != 0) || w > 0xFFFFFFFFull) return;
     if (!vm::range_in_guest(addr, 4) || (addr & 3)) {
       logf("ikernel: %s names %#llx, which is not the cache's code: nothing restored", p,
            (unsigned long long)addr);
@@ -274,7 +286,7 @@ void restore_replaced_words(const char* host_dir) {
     if (*reinterpret_cast<uint32_t*>(words[i].addr) != words[i].word &&
         !vm::write_code(words[i].addr, &words[i].word, 4))
       fatal("cache code at %#llx: %s", (unsigned long long)words[i].addr, strerror(errno));
-  logf("ikernel: %d words of the cache restored for the GPU (%s)", count, p);
+  logf("ikernel: %d cache words applied (%s)", count, p);
 }
 
 // Every iPhone's counter runs at 24 MHz, and the firmware's audio libraries were built
@@ -612,11 +624,17 @@ void map_shared_cache(const char* guest_dir) {
     map_cache_file(p, false);
   }
   closedir(d);
-  if (gpu::present()) {
+  g_cache_metal = needs_metal();
+  if (g_cache_metal) {
     // An iPad's QuartzCore is the phone's, at the phone's addresses (restore_metal_compositor
     // looks before it writes). macOS has no CPU-only QuartzCore patches to undo.
     if (identity::ios()) restore_metal_compositor();
-    else if (!identity::mac()) restore_replaced_words(host);
+    else if (!identity::mac())
+      apply_cache_words(host, gpu::kept_from("backboardd") ? "idroid-restore-apps" : "idroid-restore");
+  }
+  // Even GPU-backed extensions send their snapshots to the CPU window server.
+  if (identity::phone() && (!gpu::present() || (gpu::restricted() && gpu::kept_from("backboardd")))) {
+    apply_cache_words(host, "idroid-cpu");
   }
   if (identity::phone()) set_counter_rate();
   patch_shared_cache_fast_svc();
@@ -662,7 +680,7 @@ void map_shared_cache(const char* guest_dir) {
 }
 
 void reset_and_map_shared_cache(const char* guest_dir) {
-  if (g_cache_ready && !vm::ro_cache_dirty() && strcmp(guest_dir, g_cache_dir) == 0) {
+  if (g_cache_ready && g_cache_metal == needs_metal() && !vm::ro_cache_dirty() && strcmp(guest_dir, g_cache_dir) == 0) {
     vm::reset_keeping(g_ro_ranges, g_nro_ranges);
     g_nknown = 0;
     register_file(g_cache.dev, g_cache.ino, cache_guest_path());

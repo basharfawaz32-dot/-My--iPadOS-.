@@ -94,6 +94,9 @@ jobs:
             app/src/dev/idroid/panel/PhoneDisplay.java tests/android/PhoneDisplayTest.java
           java -cp build/host/java-classes dev.idroid.panel.PhoneDisplayTest
           javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
+            app/src/dev/idroid/panel/PosterCache.java tests/android/PosterCacheTest.java
+          java -cp build/host/java-classes dev.idroid.panel.PosterCacheTest
+          javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
             app/src/dev/idroid/panel/MacDesktop.java tests/android/MacDesktopTest.java
           java -cp build/host/java-classes dev.idroid.panel.MacDesktopTest
           javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
@@ -335,6 +338,11 @@ jobs:
         run: |
           scripts/run.sh /usr/local/bin/hello 2>&1 | tail -20 || true
           time scripts/test-guest.sh
+      - name: Wallpaper preview on the CPU
+        run: |
+          # This job pins the iPhone cache. A missing overlay must fail the test.
+          test -s "$IDROID_LOCAL_DIR/root/private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld/idroid-cpu"
+          scripts/test-guest.sh postersnapshot
       - name: ABI tests, ikernel against XNU's records
         run: scripts/test-abi.sh
       - name: Basic operations, base against head
