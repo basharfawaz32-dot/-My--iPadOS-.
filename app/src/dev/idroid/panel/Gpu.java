@@ -99,8 +99,8 @@ final class Gpu {
      * metal2vulkan's floor, its host is tried once more under the small floor (floor.rs,
      * `small`: ARM's Mali-G78 is over that one), and then draws for the apps alone, the window
      * server compositing on the CPU (`--gpu-not backboardd`; the translator refuses the
-     * two-plane blends it composites with). On a phone only the two built-in wallpaper
-     * providers can use this fallback. Other clients require unsupported blend formats.
+     * two-plane blends it composites with). On a phone allow the wallpaper providers and,
+     * with the Camera2 provider installed, the capture service. The display stays on the CPU.
      */
     static List<String> start(Context c, File home, PhoneDisplay display) {
         if (!supportsHost()) return Collections.emptyList();
@@ -150,26 +150,23 @@ final class Gpu {
                     if (panel != null)
                         Collections.addAll(cmd, "--mode", panel[0] + "x" + panel[1]);
                 }
-                boolean posters = small && device == Device.PHONE && drv != Driver.PANVK;
-                if (!posters) Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so");
+                boolean restricted = small && device == Device.PHONE && drv != Driver.PANVK;
+                if (!restricted) Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so");
                 cmd.add(SOCKET);
                 long from = log.length();
                 Process p = launch(cmd, dir, log, small);
                 // It listens once it has its device: a moment where there is one.
                 if (listens(p, log, from, SOCKET)) {
                     Log.i(TAG, "the GPU's host is up (" + drv.label
-                            + (posters ? ", for wallpapers" : small && watch ? ", for the apps alone" : "") + ")");
+                            + (restricted ? ", for selected services" : small && watch ? ", for the apps alone" : "") + ")");
                     remember(c, home, drv);
-                    if (posters) {
+                    if (restricted) {
                         try {
                             PosterCache.refresh(new File(home, "root"));
                         } catch (IOException e) {
                             Log.w(TAG, "cannot refresh wallpaper thumbnails", e);
                         }
-                        List<String> restricted = new ArrayList<>();
-                        Collections.addAll(restricted, "--gpu", SOCKET,
-                                "--gpu-only", "MercuryPosterExtension", "--gpu-only", "CollectionsPoster");
-                        return restricted;
+                        return phoneServiceOptions(home);
                     }
                     List<String> o = options(c, home, small);
                     if (small && watch) Collections.addAll(o, "--gpu-not", "backboardd");
@@ -187,17 +184,30 @@ final class Gpu {
         return Collections.emptyList();
     }
 
+    private static boolean hasCameraProvider(File home) {
+        return new File(home, "root/System/Library/MediaCapture/ISP.mediacapture").isFile();
+    }
+
+    static List<String> phoneServiceOptions(File home) {
+        List<String> options = new ArrayList<>();
+        Collections.addAll(options, "--gpu", SOCKET,
+                "--gpu-only", "MercuryPosterExtension", "--gpu-only", "CollectionsPoster");
+        // The ISP builds its preview graph in cameracaptured, even for a CPU-rendered Camera app.
+        if (hasCameraProvider(home)) Collections.addAll(options, "--gpu-only", "cameracaptured");
+        return options;
+    }
+
     /**
      * EXPERIMENTAL: works through an experimental driver (e.g. PanVK on Mali).
      * APPS: for the apps alone, the window server compositing on the CPU (watch second pass).
-     * POSTERS: wallpaper-only GPU acceleration on small-floor phones, the rest drawn on the CPU.
+     * SERVICES: GPU acceleration for wallpaper and camera services on small-floor phones, the rest drawn on the CPU.
      */
     enum Probe {
-        YES, EXPERIMENTAL, APPS, POSTERS, NO_HOST, REFUSED;
+        YES, EXPERIMENTAL, APPS, SERVICES, NO_HOST, REFUSED;
 
-        // Wallpaper acceleration does not change scrolling or app rendering.
+        // Accelerating these services does not change scrolling or app rendering.
         boolean cpuRendering() {
-            return this == POSTERS || this == NO_HOST || this == REFUSED;
+            return this == SERVICES || this == NO_HOST || this == REFUSED;
         }
     }
 
@@ -235,7 +245,7 @@ final class Gpu {
                 if (up) {
                     remember(c, home, drv);
                     if (small && watch) return Probe.APPS;
-                    if (small && device == Device.PHONE && drv != Driver.PANVK) return Probe.POSTERS;
+                    if (small && device == Device.PHONE && drv != Driver.PANVK) return Probe.SERVICES;
                     return drv == Driver.PANVK ? Probe.EXPERIMENTAL : Probe.YES;
                 }
                 if (!ended) { stuck = true; break; }
@@ -444,8 +454,7 @@ final class Gpu {
         // ('Output can't be nil'). The retry cost of its refused pipelines (hundreds of
         // creations a second, each a full translation in the host) is handled host-side,
         // where gpu-host caches refused pipeline creates instead of re-translating them.
-        File cameraProvider = new File(home, "root/System/Library/MediaCapture/ISP.mediacapture");
-        if (!cameraProvider.isFile())
+        if (!hasCameraProvider(home))
             Collections.addAll(o, "--gpu-not", "cameracaptured");
         if (Device.current(c) != Device.MAC) {
             Collections.addAll(o, "--system-env", "CA_DISABLE_PRECOMPILED_PIPELINES=1",

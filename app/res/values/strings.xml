@@ -47,9 +47,10 @@
     <string name="gpu_checking">Checking the GPU…</string>
     <string name="gpu_ok">The GPU can draw for iOS.</string>
     <string name="gpu_experimental">Experimental GPU support (PanVK): the GPU can draw for iOS.</string>
-    <string name="gpu_posters">Only the built-in wallpapers use the GPU. The CPU draws the rest of iOS.</string>
-    <string name="diag_poster_gpu">CPU (GPU for wallpapers)</string>
+    <string name="gpu_services">The CPU draws iOS. Built-in wallpapers and the camera can use the GPU.</string>
+    <string name="diag_service_gpu">CPU (limited GPU acceleration)</string>
     <string name="gpu_apps">The GPU can draw the faces and apps of the watch; the screen is put together on the processor.</string>
+    <string name="gpu_camera_unavailable">The iPhone camera needs GPU acceleration and will be unavailable.</string>
     <string name="gpu_no_host">This build of the app has no GPU support: iOS will draw on the processor.</string>
     <string name="gpu_old_android">Hardware rendering needs Android 11 or later. iOS will draw on the CPU.</string>
     <string name="gpu_refused">The GPU cannot draw for iOS: iOS will draw on the processor (slower).</string>

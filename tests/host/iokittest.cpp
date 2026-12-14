@@ -5,6 +5,7 @@
 //   scripts/test-host.sh
 #include <pthread.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <cstdint>
@@ -68,7 +69,9 @@ uint64_t absolute_time() { return 0; }
 }  // namespace commpage
 
 namespace gpu {
-bool present() { return false; }
+bool available = false, excluded = false;
+bool present() { return available; }
+bool kept_from(const char* name) { return excluded && !strcmp(name, "cameracaptured"); }
 bool kept_from_here() { return false; }
 int32_t open(uint32_t) { return 0; }
 void close(uint32_t) {}
@@ -348,7 +351,7 @@ int main() {
   }
   snprintf(file, sizeof file, "%s/registry.bin", dir);
 
-  // A property fixture and the two desktop HID services, in registry iterator order.
+  // A property fixture, the two desktop HID services and the Camera2 bridge, in registry iterator order.
   Val service = Val::dictOf({
       {"name", Val("chosen")},
       {"class", Val("TestService")},
@@ -364,6 +367,10 @@ int main() {
       })},
       {"children", Val::arrOf({})},
   });
+  Val camera = Val::dictOf({
+      {"name", Val("iDroidCamera")}, {"class", Val("AppleCamera")}, {"id", Val(5)},
+      {"chain", Val::arrOf({Val("AppleCamera"), Val("IOService")})},
+  });
   Val rootVal = Val::dictOf({
       {"name", Val("Root")},
       {"class", Val("IORegistryEntry")},
@@ -371,7 +378,7 @@ int main() {
       {"id", Val(1)},
       {"planes", Val(3)},
       {"props", Val::dictOf({})},
-      {"children", Val::arrOf({service, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4)})},
+      {"children", Val::arrOf({service, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), camera})},
   });
   std::string registry = std::string("\xd3\x00\x00\x00", 4);
   encode(rootVal, true, registry);
@@ -386,6 +393,24 @@ int main() {
   shm::init();
   iokit::init();
   path::set_root(root);
+
+  // The registry loads once per process. Check the camera's class chain on
+  // separate boots, including a GPU available only to wallpaper providers.
+  std::string cameraClass;
+  putCStr(cameraClass, "AppleCamera");
+  constexpr int32_t notFound = static_cast<int32_t>(0xe00002f0);
+  for (bool excluded : {false, true}) {
+    pid_t child = fork();
+    if (child == 0) {
+      gpu::available = true;
+      gpu::excluded = excluded;
+      _exit(ask(2860, 0, cameraClass) == (excluded ? notFound : 0) ? 0 : 1);
+    }
+    int status = 0;
+    expect(excluded ? "camera excluded" : "camera accelerated",
+           child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
+  }
+  expect("camera without GPU", ask(2860, 0, cameraClass), notFound);
 
   std::string payload;
   // io_registry_entry_get_property_bytes (2812): a bool is "Yes"/"No", as XNU's
