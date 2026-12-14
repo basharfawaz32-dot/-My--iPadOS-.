@@ -21,6 +21,7 @@
 #include <jni.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -67,7 +68,7 @@ static struct Layer* g_layer;
 static int g_left, g_top, g_width, g_height;  // the panel's rectangle on the surface
 static int g_shown = 1;                       // the panel is on
 static float g_alpha = 0;                     // how much the layer shows (Java's boot animation is under it)
-static int64_t g_frames;                      // frames the host has sent, all told
+static _Atomic int64_t g_frames;               // count alone; readers need no transaction state
 static int g_client = -1;                     // the host's connection
 static uint32_t g_generation;                 // of g_client
 static int g_on_screen;                       // a frame of this client's is the layer's buffer
@@ -398,6 +399,7 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
                   uint32_t flags) {
   if (!g_layer) return;
   ASurfaceTransaction* t = ASurfaceTransaction_create();
+  const int first = !g_on_screen;
   if (buffer) {
     pthread_mutex_lock(&g_pace);
     uintptr_t ticket = g_pace_end && mono_ns() < g_pace_end ? ++g_ticket : 0;
@@ -407,12 +409,14 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
     SetBufferWithRelease set = buffer_release_api();
     if (set) {
       struct FrameRelease* frame = malloc(sizeof *frame);
+      if (!frame) goto no_context;
       *frame = (struct FrameRelease){.generation = g_generation, .seq = seq,
                                      .forward_fence = (flags & kDisplayReleaseFences) != 0};
       set(t, g_layer->control, buffer, fence, frame, on_buffer_release);
     } else {
-      ASurfaceTransaction_setBuffer(t, g_layer->control, buffer, fence);
       struct Shown* shown = calloc(1, sizeof *shown);
+      if (!shown) goto no_context;
+      ASurfaceTransaction_setBuffer(t, g_layer->control, buffer, fence);
       shown->generation = g_generation;
       shown->replaced = g_on_screen;
       shown->replaced_seq = g_on_screen_seq;
@@ -420,21 +424,32 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
       ++g_layer->holds;
       ASurfaceTransaction_setOnComplete(t, shown, on_complete);
     }
-    ASurfaceTransaction_setBufferTransparency(t, g_layer->control, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
-    ARect source = {0, 0, (int32_t)width, (int32_t)height};
-    ARect dest = {g_left, g_top, g_left + g_width, g_top + g_height};
-    if (g_width > 0 && g_height > 0)
+    if (first) {
+      ASurfaceTransaction_setZOrder(t, g_layer->control, 1);
+      ASurfaceTransaction_setBufferTransparency(t, g_layer->control, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
+    }
+    if ((first || width != g_frame_width || height != g_frame_height) && g_width > 0 && g_height > 0) {
+      ARect source = {0, 0, (int32_t)width, (int32_t)height};
+      ARect dest = {g_left, g_top, g_left + g_width, g_top + g_height};
       ASurfaceTransaction_setGeometry(t, g_layer->control, &source, &dest, ANATIVEWINDOW_TRANSFORM_IDENTITY);
+    }
     g_on_screen = 1;
     g_on_screen_seq = seq;
     if (width != g_frame_width || height != g_frame_height) g_size_changed = 1;
     g_frame_width = width, g_frame_height = height;
   }
-  set_shown(t);
-  ASurfaceTransaction_setZOrder(t, g_layer->control, 1);
+  if (first || !buffer) set_shown(t);
   set_rate(t);
   ASurfaceTransaction_apply(t);
   ASurfaceTransaction_delete(t);
+  return;
+
+no_context:
+  // No transaction owns the incoming fence yet. Disconnect so the producer
+  // retires the queue and never reuses an image still owned by the old layer.
+  ASurfaceTransaction_delete(t);
+  if (fence >= 0) close(fence);
+  if (g_client >= 0) shutdown(g_client, SHUT_RDWR);
 }
 
 static void forget_buffers(void) {
@@ -532,7 +547,7 @@ static void serve(int fd) {
       for (int i = 0; i < kBuffers; ++i)
         if (g_buffers[i].buffer && g_buffers[i].id == id) b = &g_buffers[i];
       int resized = 0;
-      if (b && g_layer) ++g_frames;
+      if (b && g_layer) atomic_fetch_add_explicit(&g_frames, 1, memory_order_relaxed);
       if (b && g_layer && !skip) {
         apply(b->buffer, b->width, b->height, fence, p.c, p.d);
         resized = g_size_changed;
@@ -739,9 +754,13 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
       if (!set && g_on_screen && g_client >= 0) {
         // Removing the layer is the transaction that releases its last buffer.
         struct Shown* shown = malloc(sizeof *shown);
-        *shown = (struct Shown){g_generation, g_on_screen_seq, 1, g_layer};
-        ++g_layer->holds;
-        ASurfaceTransaction_setOnComplete(t, shown, on_complete);
+        if (shown) {
+          *shown = (struct Shown){g_generation, g_on_screen_seq, 1, g_layer};
+          ++g_layer->holds;
+          ASurfaceTransaction_setOnComplete(t, shown, on_complete);
+        } else {
+          shutdown(g_client, SHUT_RDWR);
+        }
       }
       ASurfaceTransaction_apply(t);
       ASurfaceTransaction_delete(t);
@@ -765,8 +784,9 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
     g_on_screen = 0;
     if (new_parent) {
       ASurfaceControl* control = ASurfaceControl_create(new_parent, "iDroid panel");
-      if (control) {
-        g_layer = calloc(1, sizeof *g_layer);
+      struct Layer* layer = control ? calloc(1, sizeof *layer) : NULL;
+      if (layer) {
+        g_layer = layer;
         g_layer->control = control;
         g_layer->holds = 1;
         g_parent = new_parent;
@@ -780,6 +800,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
           ASurfaceTransaction_delete(t);
         }
       } else {
+        if (control) ASurfaceControl_release(control);
         ASurfaceControl_release(new_parent);
         if (new_window) ANativeWindow_release(new_window);
       }
@@ -834,6 +855,10 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setPanel(JNIEnv* env, j
   (void)env;
   (void)cls;
   pthread_mutex_lock(&g_lock);
+  if (g_left == left && g_top == top && g_width == width && g_height == height && g_shown == on) {
+    pthread_mutex_unlock(&g_lock);
+    return;
+  }
   g_left = left, g_top = top, g_width = width, g_height = height;
   g_shown = on;
   if (!on) pace(0, 0);
@@ -874,10 +899,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setAlpha(JNIEnv* env, j
 JNIEXPORT jlong JNICALL Java_dev_idroid_panel_DisplayLink_frameCount(JNIEnv* env, jclass cls) {
   (void)env;
   (void)cls;
-  pthread_mutex_lock(&g_lock);
-  int64_t n = g_frames;
-  pthread_mutex_unlock(&g_lock);
-  return n;
+  return atomic_load_explicit(&g_frames, memory_order_relaxed);
 }
 
 // The size of the picture the host's frames carry, as the last one said it, in one read: width

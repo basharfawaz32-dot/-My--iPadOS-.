@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: liuliuya2333 <355601557+liuliuya2333@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 00:37:12 +0800
+Subject: [PATCH] tu: keep the A840 readable scanout correction independent of
+ private UBWC
+
+Use the same opt-in as the panel, still bounded to Adreno 840. Safe and Sysmem keep conservative compression and all other profile knobs remain opt-in.
+
+Upstream-Status: Inappropriate [iDroid A840 profile]
+Signed-off-by: liuliuya2333 <355601557+liuliuya2333@users.noreply.github.com>
+---
+ src/freedreno/vulkan/tu_device.cc   | 5 ++++-
+ src/freedreno/vulkan/tu_device.h    | 1 +
+ src/freedreno/vulkan/tu_image.cc    | 2 +-
+ src/freedreno/vulkan/tu_knl_kgsl.cc | 2 +-
+ 4 files changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index 34880be72f1626de898a350030c891e6d35ca1a2..ae3b3c579ddfc0adfd0fc4f89382f6477014349a 100644
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -1728,7 +1728,10 @@ tu_physical_device_init(struct tu_physical_device *device,
+    }
+ 
+    /* The device table resolves both the two- and three-slice variants. */
+-   device->idroid_a840 = TU_DEBUG_START(IDROID840) && !strcmp(fd_name, "Adreno (TM) 840");
++   const bool a840 = !strcmp(fd_name, "Adreno (TM) 840");
++   device->idroid_a840 = a840 && TU_DEBUG_START(IDROID840);
++   device->idroid_a840_readable_scanout = a840 &&
++      (device->idroid_a840 || debug_get_bool_option("IDROID_READABLE_SCANOUT", false));
+    if (device->idroid_a840)
+       mesa_logi("iDroid A840 compositor profile active");
+ 
+diff --git a/src/freedreno/vulkan/tu_device.h b/src/freedreno/vulkan/tu_device.h
+index c3b06ba433eee975ec42dbdbba8a416a8968b6d4..d484561e4b13421eae6218764bb7966da4199d5c 100644
+--- a/src/freedreno/vulkan/tu_device.h
++++ b/src/freedreno/vulkan/tu_device.h
+@@ -177,6 +177,7 @@ struct tu_physical_device
+ 
+    struct fd_dev_id dev_id;
+    bool idroid_a840;
++   bool idroid_a840_readable_scanout;
+    struct fd_dev_info dev_info;
+    const struct fd_dev_info *info;
+ 
+diff --git a/src/freedreno/vulkan/tu_image.cc b/src/freedreno/vulkan/tu_image.cc
+index 9279bdb62d17866ae9649eaf5795557f4a5cba84..310b69781cbf09d7e7e34dbeb5f176c963911b69 100644
+--- a/src/freedreno/vulkan/tu_image.cc
++++ b/src/freedreno/vulkan/tu_image.cc
+@@ -1056,7 +1056,7 @@ tu_CreateImage(VkDevice _device,
+       plane_layouts = a_plane_layouts;
+       modifier = eci.drmFormatModifier;
+ #ifdef VK_USE_PLATFORM_ANDROID_KHR
+-      if (device->physical_device->idroid_a840) {
++      if (device->physical_device->idroid_a840_readable_scanout) {
+          const VkNativeBufferANDROID *anb = vk_find_struct_const(pCreateInfo->pNext, NATIVE_BUFFER_ANDROID);
+          /* A fallback mapper can report a stride but no modifier. Never
+           * guess a pitch-linear layout for an arbitrary GPU-only handle. */
+diff --git a/src/freedreno/vulkan/tu_knl_kgsl.cc b/src/freedreno/vulkan/tu_knl_kgsl.cc
+index 0820779591fb42ae1f96861c69ad9d5173713aab..3ad5dff1504809a9bb14add10e7e14be76a6cc06 100644
+--- a/src/freedreno/vulkan/tu_knl_kgsl.cc
++++ b/src/freedreno/vulkan/tu_knl_kgsl.cc
+@@ -2299,7 +2299,7 @@ tu_knl_kgsl_load(struct tu_instance *instance, int fd)
+    if (result != VK_SUCCESS)
+       goto fail;
+ 
+-   if (device->idroid_a840)
++   if (device->idroid_a840_readable_scanout)
+       device->timeline_type.sync.wait_many = vk_sync_timeline_wait_many_fd;
+ 
+    list_addtail(&device->vk.link, &instance->vk.physical_devices.list);

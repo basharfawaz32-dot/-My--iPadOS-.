@@ -109,7 +109,7 @@ final class Kernel {
             cmd.add("--touch-rotate");
             cmd.add("0");
         }
-        java.util.List<String> gpu = Gpu.start(c, home, display);
+        java.util.List<String> gpu = Gpu.start(c, home, display, extra);
         cmd.addAll(gpu);
         if (gpu.isEmpty()) {
             // Drawn on the CPU there are no GPU options, --refresh included: Settings' refresh
