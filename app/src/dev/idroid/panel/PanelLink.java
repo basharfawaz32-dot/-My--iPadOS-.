@@ -31,6 +31,9 @@ final class PanelLink {
     private static final int SENSOR_RATE = 0x52534449;  // 'IDSR'
     private static final int SENSOR = 0x4E534449;       // 'IDSN'
     private static final int DEVICE_MOTION = 0x4D444449;  // 'IDDM'
+    private static final int CURSOR_OPT_IN = 0x55434449;  // 'IDCU'
+    private static final int CURSOR_IMAGE = 0x42434449;   // 'IDCB'
+    private static final int CURSOR_POS = 0x50434449;     // 'IDCP'
 
     static final int DOWN = 0, MOVE = 1, UP = 2, CANCEL = 3;
     static final int POINTER_ABSOLUTE = 1;
@@ -51,6 +54,8 @@ final class PanelLink {
         /** How often iOS draws at most, a second: what this screen should refresh at. */
         void onRefreshRate(int hz);
         void onConnection(PanelLink source, boolean connected);
+        default void onCursorImage(int width, int height, ByteBuffer pixels) {}
+        default void onCursorPos(int x, int y, int w, int h, int panelW, int panelH, boolean visible) {}
     }
 
     private final Listener listener;
@@ -193,6 +198,7 @@ final class PanelLink {
 
     private void readLoop() {
         ByteBuffer pixels = null;
+        ByteBuffer cursorPixels = null;
         byte[] header = new byte[16];
         while (running) {
             boolean notified = false;
@@ -208,6 +214,7 @@ final class PanelLink {
                 }
                 // The pictures the GPU's host shows come as its buffers (DisplayLink), not here.
                 if (DisplayLink.LOADED) send(packet(NO_PICTURES).putInt(1).putInt(0).putInt(0).putInt(0));
+                send(packet(CURSOR_OPT_IN).putInt(1).putInt(0).putInt(0).putInt(0));
                 sendRinger();
                 listener.onConnection(this, true);
                 notified = true;
@@ -215,7 +222,7 @@ final class PanelLink {
                 while (running) {
                     in.readFully(header);
                     ByteBuffer h = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN);
-                    int magic = h.getInt(), a = h.getInt(), b = h.getInt();
+                    int magic = h.getInt(), a = h.getInt(), b = h.getInt(), c = h.getInt();
                     if (magic == POWER) {
                         if (b > 0) listener.onRefreshRate(b);
                         listener.onPower(a != 0);
@@ -227,6 +234,23 @@ final class PanelLink {
                         in.readFully(pixels.array(), 0, size);
                         pixels.rewind();
                         listener.onFrame(a, b, pixels);
+                    } else if (magic == CURSOR_IMAGE && a > 0 && b > 0 && a <= 1024 && b <= 1024) {
+                        int size = a * b * 4;
+                        if (cursorPixels == null || cursorPixels.capacity() != size) {
+                            cursorPixels = ByteBuffer.allocate(size);
+                        }
+                        in.readFully(cursorPixels.array(), 0, size);
+                        cursorPixels.rewind();
+                        listener.onCursorImage(a, b, cursorPixels);
+                    } else if (magic == CURSOR_POS) {
+                        int x = (short) (a & 0xFFFF);
+                        int y = (short) ((a >>> 16) & 0xFFFF);
+                        int w = b & 0xFFFF;
+                        int hPx = (b >>> 16) & 0xFFFF;
+                        int panelW = c & 0xFFFF;
+                        int panelH = (c >>> 16) & 0x7FFF;
+                        boolean visible = (c & 0x80000000) != 0;
+                        listener.onCursorPos(x, y, w, hPx, panelW, panelH, visible);
                     } else {
                         throw new IOException("unexpected message " + Integer.toHexString(magic));
                     }
