@@ -17,7 +17,7 @@ services:
       # iPhone14,7 (iOS, default) or MacBookAir10,1 (macOS 27.2.1, experimental). The two keep
       # separate roots in the one idroid-data volume (/data and /data/mac), so switching is free.
       IDROID_DEVICE: "${IDROID_DEVICE:-iPhone14,7}"
-      IDROID_MAC_PANEL: "${IDROID_MAC_PANEL:-1920x1080@166}"
+      IDROID_MAC_PANEL: "${IDROID_MAC_PANEL:-}"
       IDROID_GPU: "${IDROID_GPU:-1}"   # macOS: start gpu-host (Metal on Vulkan); 0 for none
       IDROID_PANEL_BIND: "0.0.0.0"
       IDROID_WEB_PORT: "8080"

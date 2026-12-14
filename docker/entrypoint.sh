@@ -94,7 +94,14 @@ fi
 DEVICE_ARGS=()
 WEB_MODE=ios
 if [ "$DEVICE" = "$MAC_DEVICE" ]; then
-  MAC_PANEL="${IDROID_MAC_PANEL:-1920x1080@166}"
+  # Without a GPU (no /dev/dri render node) Vulkan is Mesa's llvmpipe, which draws every pixel on
+  # the CPU: a smaller desktop there is 2.25x fewer pixels. IDROID_MAC_PANEL overrides either.
+  if ls /dev/dri/renderD* >/dev/null 2>&1; then
+    MAC_PANEL="${IDROID_MAC_PANEL:-1920x1080@166}"
+  else
+    MAC_PANEL="${IDROID_MAC_PANEL:-1280x720@166}"
+    echo "[idroid] no GPU device (/dev/dri): Vulkan runs on the CPU (llvmpipe), desktop ${MAC_PANEL%@*}" >&2
+  fi
   DEVICE_ARGS=(--panel "$MAC_PANEL" --touch-rotate 0)
   WEB_MODE=mac
 

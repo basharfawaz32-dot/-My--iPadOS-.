@@ -22,7 +22,7 @@
 # Xcode: the Docker workflow's macOS job builds it into docker/gpu-bundle-mac/ before the image
 # is built. A local `docker build` has none: mount one at /opt/idroid/guest/reims-graphics.bundle.
 # The web viewer shows a landscape desktop with a real mouse, the keyboard and scrolling.
-# IDROID_MAC_PANEL=WxH[@PPI] sets its size (default 1920x1080@166); IDROID_GPU=0 starts no GPU host.
+# IDROID_MAC_PANEL=WxH[@PPI] sets its size (default 1920x1080@166 with a GPU, 1280x720@166 without); IDROID_GPU=0 starts no GPU host.
 #
 # Optional macOS/Xcode-built guest components (mounted read-only under /opt/idroid/guest/):
 #   -v ./build/guest-dns/idroid-dns:/opt/idroid/guest/idroid-dns:ro               (Network.framework DNS)
@@ -107,7 +107,6 @@ RUN chmod +x /opt/idroid/docker/entrypoint.sh /opt/idroid/docker/fetch-firmware.
 
 ENV IDROID_DATA=/data \
     IDROID_DEVICE=iPhone14,7 \
-    IDROID_MAC_PANEL=1920x1080@166 \
     IDROID_GPU=1 \
     IDROID_PANEL_BIND=0.0.0.0 \
     IDROID_PANEL_PORT=27042 \
