@@ -97,6 +97,9 @@ The in-app setup guide checks your device automatically. See
 
 1. Download the latest `iDroid-*.apk` from
    [Releases](https://github.com/tiann/iDroid/releases/latest), install it, and open it.
+   Untested builds of the latest code, made at every change, are the
+   [beta](https://github.com/tiann/iDroid/releases/tag/beta) pre-release; turn on
+   **Settings → Beta builds** to be offered them in the app.
 2. Follow the first-run setup guide:
    - **Check device:** checks processor, kernel, memory, storage, and GPU.
    - **Allow processes:** lifts Android's child-process ("phantom process") limit

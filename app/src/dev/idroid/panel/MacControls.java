@@ -3,6 +3,7 @@
 package dev.idroid.panel;
 
 import android.content.Context;
+import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
 import android.text.InputType;
@@ -53,7 +54,7 @@ final class MacControls extends FrameLayout {
     private static final int ALT_GUI_MASK =
             (1 << (HID_LALT - HID_LCTRL)) | (1 << (HID_LGUI - HID_LCTRL))
             | (1 << (HID_RALT - HID_LCTRL)) | (1 << (HID_RGUI - HID_LCTRL));
-    private static final String PREFS = "mac-controls", PREF_SWAP_ALT_CMD = "swap-alt-cmd";
+    static final String PREFS = "mac-controls", PREF_SWAP_ALT_CMD = "swap-alt-cmd";
 
     private final Supplier<PanelLink> linkSupplier;
     private final InputSink inputSink;
@@ -64,6 +65,7 @@ final class MacControls extends FrameLayout {
     private boolean ctrlLatched, altLatched, cmdLatched, swapAltCmd;
     private boolean keyboardOpen;
     private int pressedModifiers;
+    private boolean hideOverlay, hardwareKeyboard;
     private Runnable onExternalToggle;
 
     MacControls(Context context, Supplier<PanelLink> linkSupplier) {
@@ -71,6 +73,7 @@ final class MacControls extends FrameLayout {
         this.linkSupplier = linkSupplier;
         this.swapAltCmd = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .getBoolean(PREF_SWAP_ALT_CMD, false);
+        this.hideOverlay = MacDesktop.effectiveHideOverlay(MacDesktopPrefs.load(context));
 
         inputSink = new InputSink(context);
         addView(inputSink, new LayoutParams(1, 1, Gravity.TOP | Gravity.START));
@@ -172,7 +175,7 @@ final class MacControls extends FrameLayout {
     void setKeyboardOpen(boolean open) {
         keyboardOpen = open;
         keyBar.setVisibility(open ? VISIBLE : GONE);
-        toggleBtn.setVisibility(open ? GONE : VISIBLE);
+        updateToggleVisibility();
         InputMethodManager imm = getContext().getSystemService(InputMethodManager.class);
         if (open) {
             inputSink.requestFocus();
@@ -192,6 +195,26 @@ final class MacControls extends FrameLayout {
         for (int i = 0; i < 8; i++) {
             if ((mask & (1 << i)) != 0) sendHid(HID_LCTRL + i, false);
         }
+    }
+
+    void reloadPrefs() {
+        swapAltCmd = getContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getBoolean(PREF_SWAP_ALT_CMD, false);
+        hideOverlay = MacDesktop.effectiveHideOverlay(MacDesktopPrefs.load(getContext()));
+        styleChip(swapAltCmdBtn, swapAltCmd);
+        updateToggleVisibility();
+    }
+
+    void updateHardwareKeyboard(Configuration cfg) {
+        hardwareKeyboard = cfg != null
+                && cfg.keyboard == Configuration.KEYBOARD_QWERTY
+                && cfg.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO;
+        updateToggleVisibility();
+    }
+
+    private void updateToggleVisibility() {
+        boolean hide = keyboardOpen || (hideOverlay && hardwareKeyboard);
+        toggleBtn.setVisibility(hide ? GONE : VISIBLE);
     }
 
     /** Handles physical USB/Bluetooth keyboard KeyEvents. Returns true if consumed. */

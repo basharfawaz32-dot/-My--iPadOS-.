@@ -111,7 +111,9 @@ int map_anon(uint64_t* addr, uint64_t len, uint64_t, uint32_t flags, int prot) {
   if (!addr || !*addr || (flags & 1)) return 3;
   void* r = mmap(reinterpret_cast<void*>(*addr), round_up(len), prot,
                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-  return r == MAP_FAILED ? 3 : 0;
+  if (r == MAP_FAILED) return 3;
+  memobj::bump_maps_gen();
+  return 0;
 }
 void mark(uint64_t, uint64_t, bool) {}
 void note_ro_cache_write(uint64_t, uint64_t) {}
@@ -120,6 +122,7 @@ void release(uint64_t addr, uint64_t len) {
   memobj::on_unmap(addr, len);
   mmap(reinterpret_cast<void*>(addr), len, PROT_NONE,
        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+  memobj::bump_maps_gen();
 }
 bool share_at(uint64_t, uint64_t, uint64_t) { return false; }
 bool write_held(uint64_t) { return false; }
@@ -979,6 +982,105 @@ int main() {
     check(reinterpret_cast<Fn>(mix_base)() == (mix_kr == 0 ? 79 : 21),
           "multi-VMA make_entry: failed multi-VMA call leaves page 0 intact and executable");
     vm::release(mix_base, vm::kPage);
+  }
+
+  // 12. Cached host_region snapshot walks & immediate invalidation on protect / unmap / CoW fault.
+  {
+    constexpr int kBlocks = 128;
+    const uint64_t base = 0x400600000ull;
+    const uint64_t stride = 2 * vm::kPage;  // leave a 1-page PROT_NONE gap between blocks
+    for (int i = 0; i < kBlocks; ++i) {
+      uint64_t va = base + static_cast<uint64_t>(i) * stride;
+      int prot = (i & 1) ? (PROT_READ | PROT_WRITE) : PROT_READ;
+      vm::map_anon(&va, vm::kPage, 0, 0, prot);
+    }
+
+    int walked = 0;
+    bool walk_ok = true;
+    uint64_t cur = base;
+    while (cur < base + static_cast<uint64_t>(kBlocks) * stride) {
+      memobj::Region reg{};
+      if (!memobj::region(cur, &reg) || reg.lo >= base + static_cast<uint64_t>(kBlocks) * stride) break;
+      int idx = static_cast<int>((reg.lo - base) / stride);
+      int want_prot = (idx & 1) ? (PROT_READ | PROT_WRITE) : PROT_READ;
+      if (idx != walked || reg.lo != base + static_cast<uint64_t>(idx) * stride ||
+          reg.hi != reg.lo + vm::kPage || reg.prot != want_prot) {
+        walk_ok = false;
+        break;
+      }
+      ++walked;
+      cur = reg.hi;
+    }
+    check(walk_ok && walked == kBlocks, "region snapshot: full walk across 128 separated VMAs");
+
+    // Mutate protection on an interior block and verify immediate cache invalidation.
+    const uint64_t mid = base + 37 * stride;
+    memobj::on_protect(mid, vm::kPage, PROT_READ);
+    mprotect(reinterpret_cast<void*>(mid), vm::kPage, PROT_READ);
+    memobj::bump_maps_gen();
+    memobj::Region r_mid{};
+    check(memobj::region(mid, &r_mid) && r_mid.lo == mid && r_mid.prot == PROT_READ,
+          "region snapshot: mprotect invalidates cached VMA permissions immediately");
+
+    // Release an interior block and verify region(mid) advances to the next block (38).
+    vm::release(mid, vm::kPage);
+    check(memobj::region(mid, &r_mid) && r_mid.lo == base + 38 * stride,
+          "region snapshot: release invalidates cached VMA immediately");
+
+    for (int i = 0; i < kBlocks; ++i) {
+      if (i != 37) vm::release(base + static_cast<uint64_t>(i) * stride, vm::kPage);
+    }
+
+    // Two-thread copied remap invalidation: a reader refreshing its snapshot across remap(copy=true)
+    // must observe the final destination mapping and protection once remap returns.
+    const uint64_t rsrc = 0x400700000ull, rdst = 0x400710000ull;
+    uint64_t sva = rsrc;
+    vm::map_anon(&sva, vm::kPage, 0, 0, PROT_READ | PROT_WRITE);
+    *reinterpret_cast<volatile uint32_t*>(rsrc) = 0x12345678u;
+    mprotect(reinterpret_cast<void*>(rsrc), vm::kPage, PROT_READ);
+    memobj::on_protect(rsrc, vm::kPage, PROT_READ);
+
+    struct RemapSync {
+      pthread_barrier_t bar;
+      uint64_t dst;
+      bool ok;
+    } rs{};
+    pthread_barrier_init(&rs.bar, nullptr, 2);
+    rs.dst = rdst;
+    rs.ok = false;
+
+    pthread_t reader_th;
+    pthread_create(
+        &reader_th, nullptr,
+        +[](void* arg) -> void* {
+          auto* s = static_cast<RemapSync*>(arg);
+          memobj::Region warm{};
+          (void)memobj::region(s->dst, &warm);
+          pthread_barrier_wait(&s->bar);
+          // Spin-query while remap runs; once barrier 2 finishes, final query must match PROT_READ.
+          for (int k = 0; k < 200; ++k) {
+            memobj::Region tmp{};
+            (void)memobj::region(s->dst, &tmp);
+          }
+          pthread_barrier_wait(&s->bar);
+          memobj::Region fin{};
+          s->ok = memobj::region(s->dst, &fin) && fin.lo == s->dst && fin.prot == PROT_READ;
+          return nullptr;
+        },
+        &rs);
+
+    pthread_barrier_wait(&rs.bar);
+    uint64_t out_dst = rdst;
+    int cur_p = 0, max_p = 0;
+    int rkr = memobj::remap(&out_dst, vm::kPage, 0, 0, rsrc, /*copy=*/true, &cur_p, &max_p);
+    pthread_barrier_wait(&rs.bar);
+    pthread_join(reader_th, nullptr);
+    pthread_barrier_destroy(&rs.bar);
+
+    check(rkr == 0 && out_dst == rdst && cur_p == PROT_READ && rs.ok,
+          "region snapshot: concurrent reader sees final protection after copied remap");
+    vm::release(rdst, vm::kPage);
+    vm::release(rsrc, vm::kPage);
   }
 
   cleanup_dir(path::g_shm_dir);
