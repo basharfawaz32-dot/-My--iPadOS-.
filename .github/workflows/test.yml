@@ -11,6 +11,9 @@
 # says whether the runner's kernel and processor let it get as far as loading a guest
 # program (the shared arena, the address space's reservation, seccomp).
 #
+# `scripts` runs the tests of the bots' scripts in .github/scripts (the PR review and the issue
+# triage) with the runner's Node.
+#
 # `guest` runs the guest tests (scripts/test-guest.sh) on the firmware, which the runner
 # makes itself as a phone does: the IPSW from Apple's servers (the app's FirmwareDownload.java
 # has the same address), then `fwprep install`, three minutes together. Nothing of the
@@ -147,6 +150,14 @@ jobs:
             build/host/torchtest
             build/host/iokittest
           if-no-files-found: error
+
+  scripts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: node --test
+        run: node --test .github/scripts/*.test.cjs
 
   fwprep:
     runs-on: ubuntu-24.04-arm

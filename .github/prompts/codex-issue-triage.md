@@ -137,7 +137,9 @@ Choose one. Closing categories close only when your confidence is `high`, so res
 - `fixed`: fixed in a release newer than the reporter's version (`fixed_in` is the
   release tag, exactly as in `releases`; `reported_version` the reporter's). `high` only
   when a release note, a commit in that release, or a maintainer's comment on the same
-  problem names this symptom, and nothing in the report is left unexplained by it.
+  problem names this symptom, and nothing in the report is left unexplained by it. The
+  workflow closes it only when the form's version is readable, older than the release and
+  the same as your `reported_version`; otherwise it asks the reporter to try that release.
 - `fixed_on_main`: fixed on `main` after the latest release (`fixed_in` is `main`); name
   the change in `references`. It stays open until a release carries it.
 - `unsupported`: the device is below a documented requirement, and that is what the

@@ -92,16 +92,20 @@ function authorComments(issue, comments) {
     return comments.filter(comment => !isBot(comment.user) && comment.user?.login === issue.user?.login);
 }
 
-// The title is left out: a maintainer tidying it asks the bot nothing new.
-function inputId(issue, comments) {
+// The title counts as its author last wrote it (timeline.authorTitle): the author correcting
+// it asks for a new triage, a maintainer tidying it does not.
+function inputId(issue, comments, title = issue.title) {
     return hash([
-        VERSION, issue.body ?? '',
+        VERSION, title ?? '', issue.body ?? '',
         authorComments(issue, comments).map(comment => [comment.id, comment.body ?? '']),
     ]);
 }
 
-function marker(id, closed = false) {
-    return `<!-- ${MARKER}:v${VERSION}:${id}${closed ? ':closed' : ''} -->`;
+// A triage comment is "pending" while the closing it announces has not happened yet; it is
+// rewritten as "closed" once it has. A pending one does not count as a published triage: a
+// run by hand finishes it, in the same comment.
+function marker(id, state = 'done') {
+    return `<!-- ${MARKER}:v${VERSION}:${id}${state === 'done' ? '' : `:${state}`} -->`;
 }
 
 function triageComments(comments, env) {
@@ -115,11 +119,12 @@ function triageComments(comments, env) {
 }
 
 function hasTriage(comments, id, env) {
-    return triageComments(comments, env).some(comment => comment.body.includes(`<!-- ${MARKER}:v${VERSION}:${id}`));
+    return triageComments(comments, env).some(comment =>
+        comment.body.includes(marker(id)) || comment.body.includes(marker(id, 'closed')));
 }
 
-function closedByTriage(comment) {
-    return /<!-- idroid-issue-triage:v\d+:[a-f0-9]+:closed -->/.test(comment?.body || '');
+function pendingTriage(comments, id, env) {
+    return triageComments(comments, env).find(comment => comment.body.includes(marker(id, 'pending')));
 }
 
 function hasLogs(issue, comments) {
@@ -154,7 +159,7 @@ function reopenable(issue, comments, env) {
     return authorComments(issue, comments).some(comment => Date.parse(comment.created_at || 0) > closedAt);
 }
 
-function skipReason(issue, comments, { skipError = false, env = process.env } = {}) {
+function skipReason(issue, comments, { skipError = false, env = process.env, timeline } = {}) {
     if (issue.pull_request) return 'it is a pull request';
     if (isBot(issue.user)) return 'a bot opened it';
     if (PROJECT.includes(issue.author_association)) return 'the project opened it';
@@ -165,17 +170,12 @@ function skipReason(issue, comments, { skipError = false, env = process.env } = 
     if (comments.some(comment => !isBot(comment.user) && PROJECT.includes(comment.author_association))) {
         return 'the project has answered in the thread';
     }
-    const triages = triageComments(comments, env);
-    if (triages.length >= MAX_ROUNDS) return `it was triaged ${MAX_ROUNDS} times already`;
+    if (timeline?.tracking) return TRACKING;
+    if (triageComments(comments, env).length >= MAX_ROUNDS) return `it was triaged ${MAX_ROUNDS} times already`;
     if (issue.state !== 'open') return reopenable(issue, comments, env) ? null : 'it is closed';
     // Only a person can reopen what the bot closed (its author cannot): leave that to them.
-    if (closedByTriage(triages[0])) return 'it was reopened after the bot closed it';
+    if (timeline?.reopenedByPerson) return 'a person reopened it after the bot closed it';
     return null;
-}
-
-function mode(issue, comments, env) {
-    if (issue.state !== 'open') return 'after_close';
-    return triageComments(comments, env).length ? 'follow_up' : 'initial';
 }
 
 function parseNumber(value) {
@@ -213,27 +213,64 @@ async function listComments(github, repo, number) {
     return github.paginate(github.rest.issues.listComments, { ...repo, issue_number: number, per_page: 100 });
 }
 
-// Other issues were closed as duplicates of this one: it tracks a problem for all of them,
-// and only a person may decide what happens to it.
-async function tracksDuplicates(github, request) {
+// GraphQL names a bot without the "[bot]" REST adds to its login.
+function sameLogin(left, right) {
+    const plain = login => String(login ?? '').replace(/\[bot\]$/, '');
+    return Boolean(left) && plain(left) === plain(right);
+}
+
+// What only the issue's timeline tells, in one query:
+// - tracking: other issues were closed as duplicates of this one. It tracks a problem for
+//   all of them, and only a person may decide what happens to it.
+// - reopenedByPerson: the last closing was the bot's (a triage, or the week without logs),
+//   and someone other than the bot reopened it since.
+// - authorTitle: the title as its author last wrote it, through any renaming by others.
+async function readTimeline(github, request, issue, env) {
     const data = await github.graphql(`query($owner: String!, $repo: String!, $number: Int!) {
         repository(owner: $owner, name: $repo) {
             issue(number: $number) {
-                timelineItems(first: 100, itemTypes: [MARKED_AS_DUPLICATE_EVENT]) {
-                    nodes { ... on MarkedAsDuplicateEvent { canonical { ... on Issue { number } } } }
+                timelineItems(last: 100, itemTypes: [MARKED_AS_DUPLICATE_EVENT, CLOSED_EVENT, REOPENED_EVENT, RENAMED_TITLE_EVENT]) {
+                    nodes {
+                        __typename
+                        ... on MarkedAsDuplicateEvent { canonical { ... on Issue { number } } }
+                        ... on ClosedEvent { actor { login } }
+                        ... on ReopenedEvent { actor { login } }
+                        ... on RenamedTitleEvent { actor { login } previousTitle currentTitle }
+                    }
                 }
             }
         }
     }`, { owner: request.owner, repo: request.repo, number: request.issue_number });
     const nodes = data?.repository?.issue?.timelineItems?.nodes ?? [];
-    return nodes.some(node => node?.canonical?.number === request.issue_number);
+    const bot = login => botLogins(env).some(name => sameLogin(name, login));
+    let tracking = false;
+    let closedByBotLast = false;
+    let reopenedByPerson = false;
+    let authorTitle = null;
+    for (const node of nodes) {
+        if (node?.__typename === 'MarkedAsDuplicateEvent') {
+            tracking ||= node.canonical?.number === request.issue_number;
+        } else if (node?.__typename === 'ClosedEvent') {
+            closedByBotLast = bot(node.actor?.login);
+            reopenedByPerson = false;
+        } else if (node?.__typename === 'ReopenedEvent') {
+            reopenedByPerson = closedByBotLast && !bot(node.actor?.login);
+        } else if (node?.__typename === 'RenamedTitleEvent') {
+            authorTitle ??= node.previousTitle;
+            if (sameLogin(node.actor?.login, issue.user?.login)) authorTitle = node.currentTitle;
+        }
+    }
+    return { tracking, reopenedByPerson, authorTitle: authorTitle ?? issue.title };
 }
 
-
-async function loadIssue(github, request) {
+async function loadIssue(github, request, env) {
     const { data: issue } = await github.rest.issues.get(request);
     const comments = await listComments(github, { owner: request.owner, repo: request.repo }, request.issue_number);
-    return { issue, comments, tracking: await tracksDuplicates(github, request) };
+    return { issue, comments, timeline: await readTimeline(github, request, issue, env) };
+}
+
+function threadId(thread) {
+    return inputId(thread.issue, thread.comments, thread.timeline.authorTitle);
 }
 
 async function needsTriage(github, repo, issue, env, options = {}) {
@@ -245,11 +282,9 @@ async function needsTriage(github, repo, issue, env, options = {}) {
     }
     if (live.state !== 'open' && !closedByBot(live, env)) return { eligible: false, reason: 'it is closed' };
     const comments = await listComments(github, repo, live.number);
-    const reason = skipReason(live, comments, { ...options, env });
-    if (reason) return { eligible: false, reason };
-    if (hasTriage(comments, inputId(live, comments), env)) {
-        return { eligible: false, reason: 'these inputs have already been triaged' };
-    }
+    // What the issue and its comments settle is checked before the timeline is asked.
+    const early = skipReason(live, comments, { ...options, env });
+    if (early) return { eligible: false, reason: early };
     // The sweep answers reporters. An issue it never triaged (one older than the triage, or
     // whose event was missed) is taken up when it is new or its author wrote in the window,
     // not because someone else commented on it.
@@ -258,7 +293,12 @@ async function needsTriage(github, repo, issue, env, options = {}) {
         && !authorComments(live, comments).some(comment => Date.parse(comment.created_at || 0) >= Date.parse(options.since))) {
         return { eligible: false, reason: 'nothing new from its author' };
     }
-    if (await tracksDuplicates(github, { ...repo, issue_number: live.number })) return { eligible: false, reason: TRACKING };
+    const timeline = await readTimeline(github, { ...repo, issue_number: live.number }, live, env);
+    const reason = skipReason(live, comments, { ...options, env, timeline });
+    if (reason) return { eligible: false, reason };
+    if (hasTriage(comments, threadId({ issue: live, comments, timeline }), env)) {
+        return { eligible: false, reason: 'these inputs have already been triaged' };
+    }
     return { eligible: true };
 }
 
@@ -338,20 +378,22 @@ async function listReleases(github, repo) {
 async function prepareTriage({ github, context, core, env = process.env }) {
     core.setOutput('should_triage', 'false');
     const request = issueRequest(context, env);
-    const { issue, comments, tracking } = await loadIssue(github, request);
+    const thread = await loadIssue(github, request, env);
+    const { issue, comments, timeline } = thread;
     // Another run may have triaged this issue, or failed at it, since the discovery.
-    const reason = skipReason(issue, comments, { skipError: env.RETRY_ERROR !== 'true', env })
-        ?? (tracking ? TRACKING : null);
+    const reason = skipReason(issue, comments, { skipError: env.RETRY_ERROR !== 'true', env, timeline });
     if (reason) return skip(core, reason);
-    const id = inputId(issue, comments);
+    const id = threadId(thread);
     if (hasTriage(comments, id, env)) return skip(core, 'these inputs have already been triaged');
 
-    const previous = triageComments(comments, env)[0];
+    // A pending triage of these same inputs is this one's failed attempt, not an earlier answer.
+    const earlier = triageComments(comments, env).filter(comment => !comment.body.includes(marker(id, 'pending')));
+    const previous = earlier[0];
     const snapshot = {
         version: VERSION,
         repository: `${request.owner}/${request.repo}`,
         input_id: id,
-        mode: mode(issue, comments, env),
+        mode: issue.state !== 'open' ? 'after_close' : earlier.length ? 'follow_up' : 'initial',
         issue: {
             number: issue.number,
             title: issue.title,
@@ -458,28 +500,48 @@ function parseVersion(value) {
     return match ? match[1].split('.').map(Number) : null;
 }
 
-function olderThan(reported, release) {
-    const left = parseVersion(reported);
-    const right = parseVersion(release);
-    if (!left || !right) return false;
-    for (let index = 0; index < Math.max(left.length, right.length); index++) {
-        const difference = (left[index] ?? 0) - (right[index] ?? 0);
-        if (difference) return difference < 0;
+function compareVersions(left, right) {
+    const a = parseVersion(left);
+    const b = parseVersion(right);
+    if (!a || !b) return null;
+    for (let index = 0; index < Math.max(a.length, b.length); index++) {
+        const difference = (a[index] ?? 0) - (b[index] ?? 0);
+        if (difference) return Math.sign(difference);
     }
-    return false;
+    return 0;
+}
+
+function olderThan(reported, release) {
+    return compareVersions(reported, release) === -1;
+}
+
+// The version the form gives, read the way a person would only where it is unambiguous:
+// "0.6", "v0.7.1", "V.0.7.1", "iDroid 0.6". Anything else ("0.71", "0,5", "latest") is null.
+function formVersion(body) {
+    const text = (parseFields(body).version ?? '').replace(/^idroid\s+/i, '').replace(/^v\.?\s*/i, '');
+    return parseVersion(text) ? text : null;
+}
+
+// "fixed" closes only what the report itself shows to be older than the release: the form's
+// version, readable, older than the fix, and the same as the one the model went by. A model
+// that misread the version, or a report that gives none, leaves the issue open.
+function fixedForReport(result, issue) {
+    const reported = formVersion(issue.body);
+    return reported !== null && olderThan(reported, result.fixed_in)
+        && compareVersions(reported, result.reported_version) === 0;
 }
 
 // What the answer does to the live issue. Everything here is checked again, whatever the
 // model said: a medium or low confidence, a category ISSUE_TRIAGE_CLOSE leaves out, a
-// duplicate of an issue that is not tracking anything, or a fix no newer than the report
-// only comments and labels.
+// duplicate of an issue that is not tracking anything, or a fix the report does not show to
+// be newer than its version only comments and labels.
 function decide(result, live, target, env) {
     let close = Boolean(CLOSE_REASONS[result.category]) && result.confidence === 'high'
         && closableCategories(env).includes(result.category);
     if (close && result.category === 'duplicate' && !(target.state === 'open' || target.state_reason === 'completed')) {
         close = false;
     }
-    if (close && result.category === 'fixed' && !olderThan(result.reported_version, result.fixed_in)) close = false;
+    if (close && result.category === 'fixed' && !fixedForReport(result, live.issue)) close = false;
     const wasClosed = live.issue.state !== 'open';
     const logs = close || hasLogs(live.issue, live.comments) || !result.needs_logs ? 'remove' : 'add';
     return {
@@ -499,7 +561,7 @@ function sanitize(text, repository) {
         // No raw HTML: no hidden markers, no images loaded from elsewhere.
         .replace(/</g, '&lt;')
         // No notifications: GitHub notifies whoever an @name names.
-        .replace(/(^|[^\w`])@(?=[A-Za-z0-9])/g, '$1@​')
+        .replace(/(^|[^\w`])@(?=[A-Za-z0-9])/g, '$1@\u200b')
         // Links go to this repository only; anything else stays visible but not clickable.
         .replace(/\b(?:https?:\/\/|www\.)[^\s)\]>`]+/g, url => url === allowed || url.startsWith(`${allowed}/`)
             || url.startsWith(`${allowed}#`) ? url : `\`\`${url}\`\``);
@@ -546,10 +608,12 @@ const TEXT = {
     },
 };
 
-function renderComment(result, decision, { id, repository, releases }) {
+// A pending comment goes up before the closing it would announce, so it says nothing of it.
+function renderComment(result, decision, { id, repository, releases }, { pending = false } = {}) {
     const text = TEXT[result.language];
     const parts = [sanitize(result.comment.trim(), repository)];
-    if (decision.close || decision.keepClosed) {
+    const closes = !pending && (decision.close || decision.keepClosed);
+    if (closes) {
         const release = releases.find(item => item.tag === result.fixed_in);
         parts.push(text.close[result.category]({
             verb: text.verb(decision.keepClosed),
@@ -563,7 +627,7 @@ function renderComment(result, decision, { id, repository, releases }) {
         }));
     }
     parts.push(text.footer(text.categories[result.category], text.confidence[result.confidence]));
-    parts.push(`${marker(id, decision.close || decision.keepClosed)}\n${SIGNATURE}`);
+    parts.push(`${marker(id, pending ? 'pending' : closes ? 'closed' : 'done')}\n${SIGNATURE}`);
     return parts.join('\n\n');
 }
 
@@ -640,10 +704,12 @@ function readSnapshot(request, env) {
     return snapshot;
 }
 
+// The title the model read counts too: whoever changed it, the answer may rest on the old one.
+// (A changed snapshot title only makes the answer stale, never publishes anything.)
 function staleReason(live, snapshot, env) {
-    return skipReason(live.issue, live.comments, { env })
-        ?? (live.tracking ? TRACKING : null)
-        ?? (inputId(live.issue, live.comments) !== snapshot.input_id ? 'the issue changed during triage' : null)
+    return skipReason(live.issue, live.comments, { env, timeline: live.timeline })
+        ?? (threadId(live) !== snapshot.input_id || live.issue.title !== snapshot.issue.title
+            ? 'the issue changed during triage' : null)
         ?? (hasTriage(live.comments, snapshot.input_id, env) ? 'these inputs have already been triaged' : null);
 }
 
@@ -652,7 +718,7 @@ async function publishTriage({ github, context, core, env = process.env }) {
     const request = issueRequest(context, env);
     const snapshot = readSnapshot(request, env);
     if (!snapshot) return skip(core, 'nothing was triaged');
-    const live = await loadIssue(github, request);
+    const live = await loadIssue(github, request, env);
     const reason = staleReason(live, snapshot, env);
     if (reason) return skip(core, reason);
 
@@ -663,20 +729,36 @@ async function publishTriage({ github, context, core, env = process.env }) {
     const result = validateResult(raw, { number: request.issue_number, releases });
     const target = result.category === 'duplicate' ? await loadTarget(github, context.repo, result.duplicate_of) : null;
     const decision = decide(result, live, target, env);
-    const body = renderComment(result, decision, {
-        id: snapshot.input_id, repository: `${request.owner}/${request.repo}`, releases,
-    });
+    const parts = { id: snapshot.input_id, repository: `${request.owner}/${request.repo}`, releases };
+    const body = renderComment(result, decision, parts);
 
     // The last freshness check stays next to the writes.
-    const latest = await loadIssue(github, request);
+    const latest = await loadIssue(github, request, env);
     const latestReason = staleReason(latest, snapshot, env);
     if (latestReason) return skip(core, latestReason);
+    // A pending comment of these inputs is an earlier attempt whose closing failed: it is
+    // finished in place rather than answered again.
+    const pending = pendingTriage(latest.comments, snapshot.input_id, env);
+    const repo = { owner: request.owner, repo: request.repo };
+    const write = async (text, existing) => existing
+        ? (await github.rest.issues.updateComment({ ...repo, comment_id: existing.id, body: text })).data
+        : (await github.rest.issues.createComment({ ...request, body: text })).data;
     if (decision.reopen) await github.rest.issues.update({ ...request, state: 'open' });
-    const { data: comment } = await github.rest.issues.createComment({ ...request, body });
+    let comment;
+    if (decision.close) {
+        // The comment announces the closing only once it has happened. If closing fails, the
+        // comment stays pending (it says nothing of closing), the run fails and is marked
+        // triage:error, and a run by hand finishes it.
+        comment = await write(renderComment(result, decision, parts, { pending: true }), pending);
+        await syncLabels(github, request, core, latest.issue, decision);
+        await closeIssue(github, latest.issue, decision.stateReason, target);
+        comment = await write(body, comment);
+    } else {
+        comment = await write(body, pending);
+        await syncLabels(github, request, core, latest.issue, decision);
+    }
     core.setOutput('published', 'true');
     core.setOutput('comment_url', comment.html_url);
-    await syncLabels(github, request, core, latest.issue, decision);
-    if (decision.close) await closeIssue(github, latest.issue, decision.stateReason, target);
     const outcome = decision.close ? 'closed' : decision.keepClosed ? 'kept closed' : decision.reopen ? 'reopened' : 'left open';
     core.setOutput('category', result.category);
     core.setOutput('outcome', outcome);
@@ -688,7 +770,7 @@ async function publishTriage({ github, context, core, env = process.env }) {
 // project has answered, belongs to another run or to a person.
 async function markTriageError({ github, context, core, env = process.env }) {
     const request = issueRequest(context, env);
-    const live = await loadIssue(github, request);
+    const live = await loadIssue(github, request, env);
     // A snapshot the model broke must not keep the error label off, or the sweeps retry forever.
     let snapshot = null;
     try {
@@ -696,9 +778,8 @@ async function markTriageError({ github, context, core, env = process.env }) {
     } catch (error) {
         core.warning(`Ignoring the triage context: ${error.message}`);
     }
-    const reason = skipReason(live.issue, live.comments, { env })
-        ?? (live.tracking ? TRACKING : null)
-        ?? (snapshot && inputId(live.issue, live.comments) !== snapshot.input_id ? 'the issue changed since the failed triage' : null);
+    const reason = skipReason(live.issue, live.comments, { env, timeline: live.timeline })
+        ?? (snapshot && threadId(live) !== snapshot.input_id ? 'the issue changed since the failed triage' : null);
     if (reason) return skip(core, reason);
     const ask = live.issue.state === 'open' && !hasLogs(live.issue, live.comments)
         && !live.comments.some(comment => isOurBot(comment.user, env) && (comment.body || '').includes(LOGS_REQUEST_MARKER));

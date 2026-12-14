@@ -10,13 +10,13 @@ const {
 } = require('./issue-triage.cjs');
 
 const LOG_URL = 'https://github.com/user-attachments/files/36300000/idroid-logs-20261214-010203.zip';
-const FORM = (logs = `[idroid-logs-20261214-010203.zip](${LOG_URL})`) => `### Checks
+const FORM = (logs = `[idroid-logs-20261214-010203.zip](${LOG_URL})`, version = '0.7.1') => `### Checks
 
 - [X] I use the latest release.
 
 ### App version
 
-0.7.1
+${version}
 
 ### Phone, processor, Android version
 
@@ -82,7 +82,11 @@ function harness(t, { number = 1700, issueOverrides = {}, comments = [], event }
         comments: new Map([[number, comments], [1601, []]]),
         releases: structuredClone(RELEASES), outputs: {}, posts: [], updates: [], closes: [], warnings: [],
         createdLabels: [], listing: null, listParams: null, onComments: null,
-        tracking: new Set(), duplicateOf: new Map(),
+        tracking: new Set(), duplicateOf: new Map(), events: new Map(), edits: [], closeError: null,
+    };
+    const events = issueNumber => {
+        if (!state.events.has(issueNumber)) state.events.set(issueNumber, []);
+        return state.events.get(issueNumber);
     };
     const live = () => state.issues.get(number);
     const env = { RUNNER_TEMP: temporary };
@@ -112,11 +116,20 @@ function harness(t, { number = 1700, issueOverrides = {}, comments = [], event }
                     const posted = comment('github-actions[bot]', body, { created_at: '2026-12-14T02:00:00Z' });
                     state.comments.get(issue_number).push(posted);
                     state.posts.push({ issue_number, body });
-                    return { data: { html_url: posted.html_url } };
+                    return { data: { id: posted.id, html_url: posted.html_url } };
+                },
+                updateComment: async ({ owner, repo, comment_id, body }) => {
+                    assert.deepEqual([owner, repo], ['tiann', 'iDroid']);
+                    const edited = [...state.comments.values()].flat().find(item => item.id === comment_id);
+                    if (!edited) throw notFound();
+                    edited.body = body;
+                    state.edits.push({ comment_id, body });
+                    return { data: { id: edited.id, html_url: edited.html_url } };
                 },
                 update: async ({ issue_number, state: value }) => {
                     state.updates.push({ issue_number, state: value });
                     state.issues.get(issue_number).state = value;
+                    events(issue_number).push({ __typename: 'ReopenedEvent', actor: { login: 'github-actions' } });
                 },
                 createLabel: async label => {
                     if (state.createdLabels.some(item => item.name === label.name)) {
@@ -151,25 +164,29 @@ function harness(t, { number = 1700, issueOverrides = {}, comments = [], event }
             throw new Error('Unexpected paginate');
         },
         graphql: async (query, variables) => {
-            if (/MARKED_AS_DUPLICATE_EVENT/.test(query)) {
+            if (/timelineItems/.test(query)) {
                 assert.deepEqual([variables.owner, variables.repo], ['tiann', 'iDroid']);
                 const canonical = state.duplicateOf.get(variables.number);
                 const nodes = [
-                    ...(state.tracking.has(variables.number) ? [{ canonical: { number: variables.number } }] : []),
-                    ...(canonical ? [{ canonical: { number: canonical } }] : []),
+                    ...events(variables.number),
+                    ...(state.tracking.has(variables.number) ? [{ __typename: 'MarkedAsDuplicateEvent', canonical: { number: variables.number } }] : []),
+                    ...(canonical ? [{ __typename: 'MarkedAsDuplicateEvent', canonical: { number: canonical } }] : []),
                 ];
                 return { repository: { issue: { timelineItems: { nodes } } } };
             }
             assert.match(query, /closeIssue/);
+            if (state.closeError) throw state.closeError;
             state.closes.push(variables);
             const target = [...state.issues.values()].find(item => item.node_id === variables.issue);
             target.state = 'closed';
             target.state_reason = variables.reason.toLowerCase();
+            events(target.number).push({ __typename: 'ClosedEvent', actor: { login: 'github-actions' } });
         },
     };
     return {
         state, env, context, live,
         labels: () => live().labels.map(label => label.name),
+        triage: () => state.comments.get(number).filter(item => item.user.type === 'Bot').at(-1)?.body,
         discover: (extra = {}) => discoverTriage({ github, context, core, env: { ...env, ...extra }, now: Date.parse('2026-12-14T03:00:00Z') }),
         prepare: async (extra = {}) => {
             const snapshot = await prepareTriage({ github, context, core, env: { ...env, ISSUE_NUMBER: String(number), ...extra } });
@@ -184,8 +201,8 @@ function harness(t, { number = 1700, issueOverrides = {}, comments = [], event }
     };
 }
 
-function triageComment(id, { closed = false, created_at = '2026-12-14T00:30:00Z' } = {}) {
-    return comment('github-actions[bot]', `Earlier triage.\n\n${marker(id, closed)}\n*iDroid Bot*`, { created_at });
+function triageComment(id, { state = 'done', created_at = '2026-12-14T00:30:00Z' } = {}) {
+    return comment('github-actions[bot]', `Earlier triage.\n\n${marker(id, state)}\n*iDroid Bot*`, { created_at });
 }
 
 test('reads the issue form, with "_No response_" as no answer', () => {
@@ -207,10 +224,12 @@ test('takes attachments from the reporter only', () => {
     assert.deepEqual(attachments(reported, comments), [LOG_URL]);
 });
 
-test('a new triage answers the reporter, not a title change or others\' comments', () => {
+test('a new triage answers the reporter: their title, body and comments, not others\'', () => {
     const reported = issue(1700);
     const base = inputId(reported, []);
-    assert.equal(inputId({ ...reported, title: 'Retitled by a maintainer' }, []), base);
+    // A maintainer's retitling leaves the title its author wrote where it was.
+    assert.equal(inputId({ ...reported, title: 'Retitled by a maintainer' }, [], reported.title), base);
+    assert.notEqual(inputId(reported, [], 'Freezes on v0.7.1, not on v0.6'), base);
     assert.equal(inputId(reported, [comment('someone', 'same here')]), base);
     assert.notEqual(inputId(reported, [comment('reporter', 'still on v0.7.1')]), base);
     assert.notEqual(inputId({ ...reported, body: 'edited' }, []), base);
@@ -254,7 +273,7 @@ test('an issue others were closed as duplicates of is left to a person', async t
     // Being a duplicate of another is not tracking: a reply to it is still triaged.
     const duplicate = harness(t, {
         issueOverrides: { state: 'closed', closed_at: '2026-12-14T00:40:00Z', closed_by: { login: 'github-actions[bot]', type: 'Bot' } },
-        comments: [triageComment('a', { closed: true }), comment('reporter', 'Not the same.', { created_at: '2026-12-14T01:30:00Z' })],
+        comments: [triageComment('a', { state: 'closed' }), comment('reporter', 'Not the same.', { created_at: '2026-12-14T01:30:00Z' })],
         event: { action: 'opened' },
     });
     duplicate.state.duplicateOf.set(1700, 1601);
@@ -321,7 +340,7 @@ test('a reply to what the bot closed is triaged again; what a maintainer closed 
     const closed = { state: 'closed', closed_at: '2026-12-14T00:40:00Z' };
     const byBot = harness(t, {
         issueOverrides: { ...closed, closed_by: { login: 'github-actions[bot]', type: 'Bot' } },
-        comments: [triageComment('a', { closed: true }), comment('reporter', `Still there: ${LOG_URL}`, { created_at: '2026-12-14T01:30:00Z' })],
+        comments: [triageComment('a', { state: 'closed' }), comment('reporter', `Still there: ${LOG_URL}`, { created_at: '2026-12-14T01:30:00Z' })],
     });
     byBot.state.listing = [{ ...byBot.live(), closed_by: undefined }];
     assert.deepEqual((await byBot.discover()).issues, [1700]);
@@ -335,15 +354,59 @@ test('a reply to what the bot closed is triaged again; what a maintainer closed 
 
     const quiet = harness(t, {
         issueOverrides: { ...closed, closed_by: { login: 'github-actions[bot]', type: 'Bot' } },
-        comments: [triageComment('a', { closed: true })],
+        comments: [triageComment('a', { state: 'closed' })],
     });
     assert.deepEqual((await quiet.discover({ ISSUE_NUMBER: '1700' })).issues, []);
 });
 
-test('an issue a person reopened after the bot closed it is theirs', async t => {
-    const h = harness(t, { comments: [triageComment('a', { closed: true })], event: { action: 'opened' } });
-    const { skipped } = await h.discover();
-    assert.match(skipped[0].reason, /reopened after the bot closed it/);
+const CLOSED_BY = login => ({ __typename: 'ClosedEvent', actor: { login } });
+const REOPENED_BY = login => ({ __typename: 'ReopenedEvent', actor: { login } });
+const RENAMED_BY = (login, previousTitle, currentTitle) => ({ __typename: 'RenamedTitleEvent', actor: { login }, previousTitle, currentTitle });
+
+test('an issue a person reopened after the bot closed it is theirs, whichever bot run closed it', async t => {
+    // Closed by a triage, or by the week without logs (which leaves no triage comment).
+    for (const earlier of [[triageComment('a', { state: 'closed' })], []]) {
+        const h = harness(t, {
+            comments: [...earlier, comment('reporter', `Logs: ${LOG_URL}`, { created_at: '2026-12-14T02:00:00Z' })],
+            event: { action: 'opened' },
+        });
+        h.state.events.set(1700, [CLOSED_BY('github-actions'), REOPENED_BY('tiann')]);
+        const { skipped } = await h.discover();
+        assert.equal(skipped[0].reason, 'a person reopened it after the bot closed it');
+    }
+    // The bot reopening it after its author replied is not a person's decision; neither is a
+    // closing by a person that was later undone.
+    for (const events of [
+        [CLOSED_BY('github-actions'), REOPENED_BY('github-actions')],
+        [CLOSED_BY('tiann'), REOPENED_BY('tiann')],
+        [CLOSED_BY('github-actions'), REOPENED_BY('tiann'), CLOSED_BY('github-actions'), REOPENED_BY('github-actions')],
+    ]) {
+        const h = harness(t, { event: { action: 'opened' } });
+        h.state.events.set(1700, events);
+        assert.deepEqual((await h.discover()).issues, [1700]);
+    }
+});
+
+test('the author correcting the title asks for a new triage; a maintainer retitling it does not', async t => {
+    const byAuthor = harness(t, { issueOverrides: { title: 'Freezes on v0.7.1' }, event: { action: 'edited' } });
+    byAuthor.state.events.set(1700, [RENAMED_BY('reporter', 'iOS freezes', 'Freezes on v0.7.1')]);
+    byAuthor.state.comments.set(1700, [triageComment(inputId(byAuthor.live(), [], 'iOS freezes'))]);
+    assert.deepEqual((await byAuthor.discover()).issues, [1700]);
+
+    const byMaintainer = harness(t, { issueOverrides: { title: 'Mali-G615: freeze 20 s after boot' } });
+    byMaintainer.state.events.set(1700, [RENAMED_BY('tiann', 'iOS freezes', 'Mali-G615: freeze 20 s after boot')]);
+    byMaintainer.state.comments.set(1700, [triageComment(inputId(byMaintainer.live(), [], 'iOS freezes'))]);
+    const { skipped } = await byMaintainer.discover({ ISSUE_NUMBER: '1700' });
+    assert.match(skipped[0].reason, /already been triaged/);
+
+    // A title changed while the model ran makes its answer stale, whoever changed it.
+    const late = harness(t);
+    await late.prepare();
+    late.live().title = 'Retitled by a maintainer';
+    late.state.events.set(1700, [RENAMED_BY('tiann', 'iOS freezes', 'Retitled by a maintainer')]);
+    await late.publish(answer());
+    assert.equal(late.state.outputs.skip_reason, 'the issue changed during triage');
+    assert.deepEqual(late.state.posts, []);
 });
 
 test('prepares a snapshot of the form, the logs, the thread and the releases', async t => {
@@ -372,11 +435,15 @@ test('a high-confidence duplicate is closed as one, with the closing sentence an
     assert.equal(h.state.outputs.published, 'true');
     assert.equal(h.state.outputs.outcome, 'closed');
     assert.deepEqual(h.state.closes, [{ issue: 'I_1700', reason: 'DUPLICATE', duplicate: 'I_1601' }]);
-    const [{ body }] = h.state.posts;
+    // One comment: posted pending before the closing, finished after it.
+    assert.equal(h.state.posts.length, 1);
+    assert.doesNotMatch(h.state.posts[0].body, /Closing/);
+    assert.ok(h.state.posts[0].body.endsWith(`${marker(inputId(h.live(), []), 'pending')}\n*iDroid Bot*`));
+    const body = h.triage();
     assert.match(body, /^The log shows the GPU device lost/);
     assert.match(body, /Closing as a duplicate of #1601/);
     assert.match(body, /duplicate, high confidence/);
-    assert.ok(body.endsWith(`${marker(inputId(h.live(), []), true)}\n*iDroid Bot*`));
+    assert.ok(body.endsWith(`${marker(inputId(h.live(), []), 'closed')}\n*iDroid Bot*`));
     assert.deepEqual(h.labels(), ['bug', 'triage:duplicate']);
 });
 
@@ -408,20 +475,33 @@ test('ISSUE_TRIAGE_CLOSE limits what closes', async t => {
     assert.deepEqual(wrong.state.posts, []);
 });
 
-test('"fixed" closes only a report older than the release', async t => {
+test('"fixed" closes only what the form shows to be older than the release', async t => {
     const fixed = answer({ category: 'fixed', duplicate_of: null, fixed_in: 'v0.7.1', reported_version: '0.6', references: [1047] });
-    const old = harness(t);
-    await old.prepare();
-    await old.publish(fixed);
-    assert.equal(old.state.closes[0].reason, 'COMPLETED');
-    assert.equal(old.state.closes[0].duplicate, null);
-    assert.match(old.state.posts[0].body, /Closing as fixed in \[v0\.7\.1\]\(https:\/\/github\.com\/tiann\/iDroid\/releases\/tag\/v0\.7\.1\)/);
+    for (const form of ['0.6', 'v0.6', 'V.0.6', 'iDroid 0.6', '0.6.0']) {
+        const old = harness(t, { issueOverrides: { body: FORM(undefined, form) } });
+        await old.prepare();
+        await old.publish(fixed);
+        assert.equal(old.state.closes[0]?.reason, 'COMPLETED', `form ${form}`);
+        assert.equal(old.state.closes[0].duplicate, null);
+        assert.match(old.triage(), /Closing as fixed in \[v0\.7\.1\]\(https:\/\/github\.com\/tiann\/iDroid\/releases\/tag\/v0\.7\.1\)/);
+    }
 
-    for (const reported of ['0.7.1', null, 'latest']) {
-        const current = harness(t);
+    for (const [form, reported, why] of [
+        ['0.7.1', '0.6', 'the model misread the version: the form names the release itself'],
+        ['0.6', '0.7.1', 'the logs say otherwise than the form'],
+        ['0.6', null, 'the model gave no version'],
+        ['0.71', '0.7.1', 'the form is ambiguous'],
+        ['0,6', '0.6', 'the form is ambiguous'],
+        ['latest', '0.6', 'the form gives no version'],
+        ['_No response_', '0.6', 'the form gives no version'],
+        ['0.8', '0.8', 'the form is newer than the release'],
+    ]) {
+        const current = harness(t, { issueOverrides: { body: FORM(undefined, form) } });
         await current.prepare();
         await current.publish({ ...fixed, reported_version: reported });
-        assert.deepEqual(current.state.closes, [], `reported ${reported}`);
+        assert.deepEqual(current.state.closes, [], why);
+        assert.doesNotMatch(current.triage(), /Closing/, why);
+        assert.ok(current.labels().includes('triage:fixed'), why);
     }
     assert.equal(olderThan('0.6', 'v0.7.1'), true);
     assert.equal(olderThan('0.7', 'v0.7.1'), true);
@@ -536,7 +616,7 @@ test('the reply cannot ping, hide markers, sign, or link elsewhere', () => {
         'See https://github.com/tiann/iDroid/issues/1601 and [this](https://evil.example/a) and www.evil.example.',
         'Not https://github.com/tiann/iDroid-fork/issues/1.',
     ].join('\n'), 'tiann/iDroid');
-    assert.match(text, /@​tiann and @​org\/team/);
+    assert.match(text, /@\u200btiann and @\u200borg\/team/);
     assert.match(text, /a@b\.com/);
     assert.doesNotMatch(text, /<!--|<img/);
     assert.doesNotMatch(text, /\*iDroid Bot\*/);
@@ -550,7 +630,7 @@ test('a reply to a closed report reopens it, unless the new answer closes it aga
     const closed = {
         state: 'closed', closed_at: '2026-12-14T00:40:00Z', closed_by: { login: 'github-actions[bot]', type: 'Bot' },
     };
-    const thread = () => [triageComment('a', { closed: true }), comment('reporter', `Still on v0.7.1: ${LOG_URL}`, { created_at: '2026-12-14T01:30:00Z' })];
+    const thread = () => [triageComment('a', { state: 'closed' }), comment('reporter', `Still on v0.7.1: ${LOG_URL}`, { created_at: '2026-12-14T01:30:00Z' })];
 
     const reopened = harness(t, { issueOverrides: closed, comments: thread() });
     const snapshot = await reopened.prepare();
@@ -574,7 +654,7 @@ test('writes the closing sentence and footer in Chinese', async t => {
     const h = harness(t);
     await h.prepare();
     await h.publish(answer({ language: 'zh', comment: '日志显示 GPU 设备丢失，与 #1601 相同。' }));
-    const [{ body }] = h.state.posts;
+    const body = h.triage();
     assert.match(body, /关闭：与 #1601 是同一个问题/);
     assert.match(body, /iDroid Bot 自动分流：重复，置信度高/);
 });
@@ -653,6 +733,37 @@ test('a snapshot the model broke still gets the error label', async t => {
     await h.markError();
     assert.ok(h.labels().includes('triage:error'));
     assert.match(h.state.warnings[0], /Ignoring the triage context/);
+});
+
+test('a closing that fails leaves a pending comment that announces nothing, for a run by hand to finish', async t => {
+    const h = harness(t);
+    await h.prepare();
+    h.state.closeError = Object.assign(new Error('GraphQL is down'), { status: 502 });
+    await assert.rejects(h.publish(answer()), /GraphQL is down/);
+    assert.equal(h.live().state, 'open');
+    assert.equal(h.state.posts.length, 1);
+    assert.doesNotMatch(h.triage(), /Closing/);
+    assert.ok(h.triage().endsWith(`${marker(inputId(h.live(), []), 'pending')}\n*iDroid Bot*`));
+
+    // The publisher's failure step marks it, and the sweeps leave it alone.
+    await h.markError();
+    assert.deepEqual(h.labels(), ['bug', 'triage:error']);
+    assert.ok(!(await h.discover()).issues.includes(1700));
+
+    // A run by hand triages it again and finishes the same comment.
+    assert.deepEqual((await h.discover({ ISSUE_NUMBER: '1700' })).issues, [1700]);
+    h.state.closeError = null;
+    const snapshot = await h.prepare({ RETRY_ERROR: 'true' });
+    assert.equal(snapshot.mode, 'initial');
+    assert.equal(snapshot.previous_triage, null);
+    await h.publish(answer());
+    assert.equal(h.state.posts.length, 1);
+    assert.equal(h.state.closes.length, 1);
+    assert.match(h.triage(), /Closing as a duplicate of #1601/);
+    assert.ok(h.triage().endsWith(`${marker(inputId(h.live(), []), 'closed')}\n*iDroid Bot*`));
+    assert.deepEqual(h.labels(), ['bug', 'triage:duplicate']);
+    // Closed by the bot and never reopened by a person: nothing more to do.
+    assert.deepEqual((await h.discover({ ISSUE_NUMBER: '1700' })).issues, []);
 });
 
 test('a published triage replaces triage:error', async t => {

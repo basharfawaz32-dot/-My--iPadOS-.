@@ -9,8 +9,11 @@
 # It closes only a high-confidence answer in a category ISSUE_TRIAGE_CLOSE allows (by default
 # all that close: invalid, duplicate, fixed, unsupported, feature_request and question;
 # "none" turns closing off). A duplicate closes only against an open issue or one closed as
-# fixed, and "fixed" only for a report older than the release. Anything else comments and
-# labels, and needs-logs goes on a report that needs logs it does not have.
+# fixed, and "fixed" only when the form's version is readable, older than the release, and
+# the one the model went by. Anything else comments and labels, and needs-logs goes on a
+# report that needs logs it does not have. The comment announces a closing only once it has
+# happened: until then it is "pending", and a closing that fails leaves it so, for a run by
+# hand to finish in the same comment.
 #
 # Issues are anyone's text, and an instruction hidden in one must not reach a token that
 # writes: the model runs in a job whose token can only read, and its answer reaches the
@@ -22,7 +25,9 @@
 # ISSUE_TRIAGE_SWEEP_HOURS; an issue it never triaged only when it is new or its author wrote
 # in that window). The bot stays out of a thread once the project has answered in it, of
 # issues the project opened, of those labelled bot-skip, of one other issues were closed as
-# duplicates of, of one a person reopened after the bot closed it, and after three rounds. When the author replies to an issue the
+# duplicates of, of one a person reopened after the bot closed it (the timeline's closing and
+# reopening events say who), and after three rounds. A title counts as its author last wrote
+# it: the author correcting it asks for a new triage, a maintainer retitling it does not. When the author replies to an issue the
 # bot closed (a triage, or the week without logs below), it is triaged again and reopened
 # unless the new answer closes it again. After triage:error nothing retries by itself: run
 # this workflow by hand with the number. A failed triage still asks a report without logs
@@ -127,9 +132,12 @@ jobs:
             const { prepareTriage } = require('./.github/scripts/issue-triage.cjs');
             await prepareTriage({ github, context, core });
 
+      # Shorter than the job, so a model that runs out of time still leaves its (empty)
+      # answer for the publisher to mark as failed.
       - name: Triage the issue
         id: run_codex
         if: steps.prepare.outputs.should_triage == 'true'
+        timeout-minutes: 20
         uses: openai/codex-action@v1.11
         env:
           GH_TOKEN: ${{ github.token }}
