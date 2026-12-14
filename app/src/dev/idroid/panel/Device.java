@@ -151,9 +151,23 @@ enum Device {
         android.hardware.display.DisplayManager dman = c.getSystemService(android.hardware.display.DisplayManager.class);
         android.view.Display disp = MacExternalDisplay.pickBootDisplay(c);
         if (disp == null && dman != null) disp = dman.getDisplay(android.view.Display.DEFAULT_DISPLAY);
-        if (disp != null) disp.getRealMetrics(dm);
-        else dm = c.getResources().getDisplayMetrics();
-        return new int[] {dm.widthPixels, dm.heightPixels, dm.densityDpi};
+        int rawW, rawH;
+        if (disp != null) {
+            disp.getRealMetrics(dm);
+            android.view.Display.Mode mode = disp.getMode();
+            if (mode != null && mode.getPhysicalWidth() > 0 && mode.getPhysicalHeight() > 0) {
+                rawW = mode.getPhysicalWidth();
+                rawH = mode.getPhysicalHeight();
+            } else {
+                rawW = dm.widthPixels;
+                rawH = dm.heightPixels;
+            }
+        } else {
+            dm = c.getResources().getDisplayMetrics();
+            rawW = dm.widthPixels;
+            rawH = dm.heightPixels;
+        }
+        return new int[] {rawW, rawH, dm.densityDpi};
     }
 
     /** Landscape display geometry (w, h, ppi) for macOS matching this Android screen's aspect ratio. */
