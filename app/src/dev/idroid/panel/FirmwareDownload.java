@@ -636,10 +636,13 @@ final class FirmwareDownload {
         c.setRequestProperty("Accept-Encoding", "identity");
         c.setRequestProperty("Range", from < 0 ? "bytes=" + from : "bytes=" + from + "-" + to);
         if (etag != null) c.setRequestProperty("If-Range", etag);
+        int code = -1;
         try {
-            int code = c.getResponseCode();
+            code = c.getResponseCode();
             if (code == 200) throw new Failed("the firmware on Apple's server has changed", false);
             if (code == 404 || code == 410) throw new Failed("the firmware is no longer on Apple's server (" + code + ")", false);
+            if (code == 501)
+                throw new Failed("HTTP 501: the server does not support this request. Try another network or a local IPSW.", false);
             if (code != 206) throw new IOException("HTTP " + code);
             if (!FirmwareRange.sameArchive(c.getHeaderField("Content-Range"), device.ipswSize, from, to))
                 throw new Failed("the firmware on Apple's server is not the expected one", false);
@@ -648,6 +651,8 @@ final class FirmwareDownload {
         } catch (IOException e) {
             connections.remove(c);
             c.disconnect();
+            if (code == 501 && from < 0 && device.ipswSize >= -from)
+                return open(device.ipswSize + from, device.ipswSize - 1);
             throw e;
         }
     }
