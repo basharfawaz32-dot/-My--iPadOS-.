@@ -2,6 +2,8 @@
 #pragma once
 
 #include "avc_client.h"
+#include "gpu.h"
+#include "iosurface.h"
 #include "log.h"
 #include "vm.h"
 #include <algorithm>
@@ -24,6 +26,18 @@ struct Frame {
 static_assert(sizeof(Frame) == 2144);
 
 struct Stream {
+  // A failed request closes the channel. Allow one fresh encoder per
+  // established session before handing persistent failures to software.
+  bool retried = false;
+  template <class Encode>
+  bool submit(bool first, bool force, Encode encode) {
+    if (first) retried = false;
+    if (encode(first || force)) return true;
+    if (first || retried) return false;
+    retried = true;
+    return encode(true);
+  }
+
   uint64_t session = 0, width = 0, height = 0;
   int64_t last_pts = 0;
   bool disabled = false;
@@ -83,9 +97,14 @@ inline int64_t bridge(const uint64_t* a) {
       strcmp(g_exe_path, "/usr/sbin/airplayd")) return 1;
   static std::mutex lock;
   static Stream stream;
+  // Never combine parameter sets from two different encoders.
+  static Stream surface_stream;
+  static bool last_surface = false;
+  static std::vector<uint8_t> annex;
   // The second syscall is on the same thread, even if another frame
   // arrives on a different thread during CoreMedia allocation.
   static thread_local std::vector<uint8_t> packet;
+  if (a[0] == 3) return iosurface::carplay_scope(a[2]) ? 0 : 1;
   if (a[0] == 1) {
     if (packet.empty() || a[2] != packet.size() || !vm::range_in_guest(a[1], a[2])) return 1;
     memcpy(reinterpret_cast<void*>(a[1]), packet.data(), packet.size());
@@ -118,6 +137,7 @@ inline int64_t bridge(const uint64_t* a) {
     stream.disabled = false;
     stream.sps.clear();
     stream.pps.clear();
+    last_surface = false;
   }
   if (stream.disabled) return 1;
   auto fail = [&](const char* stage) {
@@ -128,13 +148,47 @@ inline int64_t bridge(const uint64_t* a) {
   };
   if (stream.last_pts == std::numeric_limits<int64_t>::max()) return fail("timestamp");
   stream.last_pts = std::max(f.pts_us, stream.last_pts + 1);
+  const uint64_t token = f.width == 1920 && f.height == 1080 && gpu::carplay_enabled()
+      ? iosurface::carplay_token(f.y, f.uv, f.y_stride, f.uv_stride) : 0;
+  if (token) {
+    const bool sync = !last_surface || f.force;
+    if (!last_surface) {
+      surface_stream.sps.clear();
+      surface_stream.pps.clear();
+    }
+    if (gpu::carplay_encode(token, stream.last_pts, sync, f.session, avc::kOutput, annex) &&
+        surface_stream.convert(annex, f, packet) && (!sync || f.idr)) {
+      if (!last_surface) logf("vt: GPU surface IDR %u bytes", unsigned(f.bytes));
+      iosurface::carplay_encoded(token);
+      last_surface = true;
+      memcpy(guest, &f, sizeof(f));
+      return 0;
+    }
+    packet.clear();
+    static unsigned failures = 0;
+    if (++failures <= 3) logf("vt: GPU surface encode failed, retrying same frame as NV12");
+  }
+  const bool switching = last_surface;
+  last_surface = false;
+  if (!iosurface::carplay_fallback(f.y)) return fail("snapshot readback");
   bool converted = false;
-  if (!avc::with_encoded(f.width, f.height, reinterpret_cast<const uint8_t*>(f.y), f.y_stride,
-                         reinterpret_cast<const uint8_t*>(f.uv), f.uv_stride, stream.last_pts,
-                         first || f.force, [&](std::span<const uint8_t> annex) {
-                           converted = stream.convert(annex, f, packet);
-                         })) return fail("MediaCodec");
-  if (!converted || (first && !f.idr)) return fail("access unit");
+  bool require_idr = false;
+  avc::PlaneSource planes;
+  if (!iosurface::ram_planes(f.y, (f.height - 1) * f.y_stride + f.width,
+                             f.uv, (f.height / 2 - 1) * f.uv_stride + f.width,
+                             &planes.fd, &planes.y_at, &planes.uv_at))
+    planes.fd = -1;
+  // Only a delivered Surface picture breaks the NV12 reference chain.
+  // A rejected snapshot alone is not a reason to request another IDR.
+  if (!stream.submit(first, switching || f.force, [&](bool sync) {
+        require_idr = sync;
+        return avc::with_encoded(f.width, f.height, reinterpret_cast<const uint8_t*>(f.y), f.y_stride,
+                                 reinterpret_cast<const uint8_t*>(f.uv), f.uv_stride, stream.last_pts,
+                                 sync, [&](std::span<const uint8_t> annex) {
+                                   converted = stream.convert(annex, f, packet);
+                                 }, planes);
+      })) return fail("MediaCodec");
+  if (!converted || (require_idr && !f.idr)) return fail("access unit");
   memcpy(guest, &f, sizeof(f));
   if (first) logf("vt: initial AVC IDR %u bytes, SPS %u PPS %u",
                   unsigned(f.bytes), unsigned(f.sps_len), unsigned(f.pps_len));

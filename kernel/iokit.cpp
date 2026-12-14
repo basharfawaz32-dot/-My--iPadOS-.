@@ -1350,7 +1350,11 @@ bool front_lock(hostlink::Picture* out) {
   }
   t_front_read = id;
   // (Where the GPU works on the surface in place, its pixels are made current first.)
-  iosurface::cpu_reads(id);
+  if (!iosurface::cpu_reads(id)) {
+    iosurface::unhold(id);
+    t_front_read = 0;
+    return false;
+  }
   return true;
 }
 void front_unlock() {
@@ -3220,18 +3224,28 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             logf("screen fence %llu ready %llu release %llu", (unsigned long long)event,
                  (unsigned long long)ready, (unsigned long long)release);
         }
-        const bool acquired = fenced
+        // Only a retained, CPU-readable snapshot can substitute for the
+        // download. The producer can then reuse its original immediately.
+        bool defer = false;
+        const uint64_t token = fenced && gpu::carplay_enabled() && iosurface::carplay_pair(ids[0], ids[1], defer)
+            ? gpu::carplay_export(ids[0], event, ready, release, kSwapWaitMs, ids[1], defer) : 0;
+        const bool acquired = defer || (fenced
             ? gpu::scaler_surface_lock(ids[0], event, ready, release, kSwapWaitMs)
-            : !port || (event && gpu::scaler_event_wait(event, ready, kSwapWaitMs));
+            : !port || (event && gpu::scaler_event_wait(event, ready, kSwapWaitMs)));
         if (!acquired) {
+          if (token) gpu::scaler_event_signal(event, release);
+          gpu::carplay_forget(token);
           out.ret = kIOReturnBadArgument;
           return true;
         }
         const uint64_t t1 = measure ? frames_now_ns() : 0;
-        const bool converted = iosurface::scale_display(ids[0], ids[1], fenced);
+        uint64_t retired = 0;
+        const bool converted = iosurface::scale_display(ids[0], ids[1], fenced, token, defer, &retired);
         const uint64_t t2 = measure ? frames_now_ns() : 0;
         // Return the acquired source to its producer even on a bad destination.
-        if ((event && release && !gpu::scaler_event_signal(event, release)) || !converted) {
+        const bool released = !event || !release || gpu::scaler_event_signal(event, release);
+        gpu::carplay_forget(converted ? retired : token);
+        if (!released || !converted) {
           out.ret = kIOReturnBadArgument;
           return true;
         }

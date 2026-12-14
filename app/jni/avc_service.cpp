@@ -8,6 +8,7 @@
 #include <jni.h>
 #include <pthread.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <vector>
 
 namespace {
@@ -36,18 +37,78 @@ int64_t micros() {
   return ts.tv_sec * 1000000LL + ts.tv_nsec / 1000;
 }
 
+struct SurfaceRam {
+  uint8_t* data = nullptr;
+  size_t length = 0;
+  ~SurfaceRam() {
+    if (data) munmap(data, length);
+  }
+  void attach(int fd) {
+    struct stat st{};
+    if (data || fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+        uint64_t(st.st_size) > SIZE_MAX) return;
+    auto* p = mmap(nullptr, st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+    if (p == MAP_FAILED) return;
+    data = static_cast<uint8_t*>(p);
+    length = st.st_size;
+  }
+};
+
 void serve(int sock, uint8_t* base) {
+  SurfaceRam ram;
+  bool noted = false;
   HwAvc codec;
   std::vector<uint8_t> bytes;
   uint32_t width = 0, height = 0;
   int64_t last = 0, start = 0, total = 0, worst = 0, maxGap = 0;
+  int64_t beforeAtMax = 0, encodeAtMax = 0;
   HwAvc::Timing sums{};
   int count = 0, gaps = 0, forced = 0;
   for (;;) {
-    Frame f{};
-    ssize_t n = recv(sock, &f, sizeof(f), MSG_TRUNC);
+    PlaneFrame request{};
+    auto& f = request.frame;
+    iovec io{&request, sizeof(request)};
+    alignas(cmsghdr) char buf[CMSG_SPACE(sizeof(int))]{};
+    msghdr msg{};
+    msg.msg_iov = &io;
+    msg.msg_iovlen = 1;
+    msg.msg_control = buf;
+    msg.msg_controllen = sizeof(buf);
+    ssize_t n = recvmsg(sock, &msg, MSG_TRUNC | MSG_CMSG_CLOEXEC);
     if (n < 0 && errno == EINTR) continue;
-    if (n != sizeof(f) || !valid(f.width, f.height)) break;
+    if (n <= 0) break;
+    for (auto* c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+      if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
+      for (size_t i = 0; CMSG_LEN(i + sizeof(int)) <= c->cmsg_len; i += sizeof(int)) {
+        int fd;
+        memcpy(&fd, CMSG_DATA(c) + i, sizeof(fd));
+        if (n == sizeof(request) && c->cmsg_len == CMSG_LEN(sizeof(int)) &&
+            !(msg.msg_flags & MSG_CTRUNC)) ram.attach(fd);
+        close(fd);
+      }
+    }
+    if (!valid(f.width, f.height)) break;
+    const uint8_t* y = base;
+    const uint8_t* uv = base + f.width * f.height;
+    uint32_t ys = f.width, uvs = f.width;
+    if (n == sizeof(request)) {
+      if (!ram.data ||
+          !plane_fits(ram.length, request.y_at, request.y_stride, f.width, f.height) ||
+          !plane_fits(ram.length, request.uv_at, request.uv_stride, f.width, f.height / 2)) {
+        // Reject before opening or queuing so a packed retry is always safe.
+        Reply retry{kCopyInstead, f.sequence};
+        if (send(sock, &retry, sizeof(retry), MSG_NOSIGNAL) != sizeof(retry)) break;
+        continue;
+      }
+      y = ram.data + request.y_at;
+      uv = ram.data + request.uv_at;
+      ys = request.y_stride;
+      uvs = request.uv_stride;
+      if (!noted) {
+        AVC_LOG("direct IOSurface NV12 %ux%u strides %u/%u", f.width, f.height, ys, uvs);
+        noted = true;
+      }
+    } else if (n != sizeof(f)) break;
     bool reset = width != f.width || height != f.height;
     if (reset) {
       codec.close();
@@ -61,13 +122,14 @@ void serve(int sock, uint8_t* base) {
     }
     if (reset) {
       last = start = total = worst = maxGap = 0;
+      beforeAtMax = encodeAtMax = 0;
       sums = {};
       count = gaps = forced = 0;
     }
     const auto t = micros();
     HwAvc::Timing timing{};
-    if (!codec.encode(base, width, base + width * height, width, f.pts, reset || f.idr,
-                      bytes, reset ? 500 : 80, &timing)
+    if (!codec.encode(y, ys, uv, uvs, f.pts, reset || f.idr,
+                      bytes, reset ? 500 : 160, &timing)
         || bytes.empty() || bytes.size() > kOutput) {
       AVC_LOG("failed frame %u", f.sequence);
       break;
@@ -76,13 +138,20 @@ void serve(int sock, uint8_t* base) {
     Reply r{static_cast<uint32_t>(bytes.size()), f.sequence};
     if (send(sock, &r, sizeof(r), MSG_NOSIGNAL) != sizeof(r)) break;
     const auto now = micros();
+    codec.prefetchInput();
     if (!last) {
       AVC_LOG("first frame %u bytes in %lld us", r.bytes, (long long)(now-t));
       start = last = now;
       continue;
     }
     if (now - last > 25000) ++gaps;
-    if (now - last > maxGap) maxGap = now - last;
+    // Attribute both parts of the same longest interval. Waiting for the
+    // next request includes upstream pacing (and idle time on still screens).
+    if (now - last > maxGap) {
+      maxGap = now - last;
+      beforeAtMax = t - last;
+      encodeAtMax = now - t;
+    }
     last = now;
     total += now - t;
     sums.acquireUs += timing.acquireUs;
@@ -93,14 +162,17 @@ void serve(int sock, uint8_t* base) {
     if (f.idr) ++forced;
     if (++count == 60) {
       AVC_LOG("60 intervals span=%lldms mean=%lldus max=%lldus gaps>25ms=%d maxGap=%lldus idrRequests=%d"
-              " meanUs acquire=%lld nv12=%lld queue=%lld output=%lld",
+              " meanUs acquire=%lld nv12=%lld queue=%lld output=%lld"
+              " maxGapUs before=%lld encodeReply=%lld",
               (long long)((now-start)/1000), (long long)(total/count), (long long)worst,
               gaps, (long long)maxGap, forced, (long long)(sums.acquireUs/count),
-              (long long)(sums.copyUs/count), (long long)(sums.queueUs/count), (long long)(sums.outputUs/count));
+              (long long)(sums.copyUs/count), (long long)(sums.queueUs/count), (long long)(sums.outputUs/count),
+              (long long)beforeAtMax, (long long)encodeAtMax);
       start = now;
       sums = {};
       count = gaps = forced = 0;
       total = worst = maxGap = 0;
+      beforeAtMax = encodeAtMax = 0;
     }
   }
 }
@@ -117,6 +189,7 @@ void* accept_loop(void* arg) {
       if (fd >= 0) {
         void* p = mmap(nullptr, kSize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         if (p != MAP_FAILED) {
+          memcpy(static_cast<uint8_t*>(p) + kInput, &kPlaneSupport, sizeof(kPlaneSupport));
           if (offer(sock, fd)) serve(sock, static_cast<uint8_t*>(p));
           munmap(p, kSize);
         }

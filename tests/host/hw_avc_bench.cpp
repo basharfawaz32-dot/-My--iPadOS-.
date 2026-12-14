@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Build with app/hw_avc.cpp, -Iapp -lmediandk -llog -ldl -static-libstdc++ (Android 29).
-// Usage: hw_avc_bench [output.h264] [paced] [codecName]
+// Usage: hw_avc_bench [output.h264] [paced] [codecName] [prefetch]
 #include "hw_avc.h"
 
 #include <algorithm>
@@ -44,6 +44,7 @@ int main(int argc, char** argv) {
   }
   HwAvc codec;
   const bool paced = argc > 2 && !strcmp(argv[2], "paced");
+  const bool prefetch = argc > 4 && !strcmp(argv[4], "prefetch");
   if (!codec.open(width, height, 60, 0, argc > 3 ? argv[3] : nullptr)) return 1;
   printf("component=%s %dx%d paced=%d\n", codec.name(), width, height, paced);
   std::vector<uint8_t> image(pitch * height * 3 / 2, 0xcc), output;
@@ -64,6 +65,7 @@ int main(int argc, char** argv) {
       return 3;
     }
     auto after = Clock::now();
+    if (prefetch) codec.prefetchInput();
     double ms = std::chrono::duration<double, std::milli>(after - before).count();
     if (!i) printf("first %.3f ms\n", ms);
     else {

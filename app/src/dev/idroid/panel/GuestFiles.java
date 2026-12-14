@@ -64,7 +64,7 @@ final class GuestFiles {
     // stamp with the cache so a replacement firmware is checked again.
     private static void refreshScreenCache(Context c, File root) {
         File dir = new File(root, "private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld");
-        File stamp = new File(dir, "idroid-screen-v6");
+        File stamp = new File(dir, "idroid-screen-v7");
         File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
         if (stamp.isFile() || !fwprep.isFile() || !new File(dir, "dyld_shared_cache_arm64e").isFile()) return;
         boolean interrupted = false;

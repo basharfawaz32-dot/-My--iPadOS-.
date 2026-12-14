@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <thread>
 
 // Compare both planes, including untouched padding bytes, with the scalar path.
 static void compare_scale(unsigned width, unsigned height, unsigned output_width,
@@ -43,12 +44,25 @@ static void compare_scale(unsigned width, unsigned height, unsigned output_width
   scale_bgra_420f(s, src.data(), d, actual.data());
   assert(actual == expected);
   std::fill(actual.begin(), actual.end(), 42);
+  const ScaleColumns columns(s, d, true);
   for (uint32_t end = d.height; end;) {
     const uint32_t first = end > 48 ? end - 48 : 0;
-    scale_rows<true>(s, src.data(), d, actual.data(), first, end);
+    scale_rows<true>(s, src.data(), d, actual.data(), first, end, columns);
     end = first;
   }
   assert(actual == expected);
+  if (output_width * output_height >= 1280 * 720) {
+    std::fill(actual.begin(), actual.end(), 42);
+    auto stripes = [&](uint32_t start) {
+      for (uint32_t row = start; row < output_height; row += 96)
+        scale_rows<true>(s, src.data(), d, actual.data(), row,
+                         std::min(row + 48, output_height), columns);
+    };
+    std::thread worker(stripes, 48);
+    stripes(0);
+    worker.join();
+    assert(actual == expected);
+  }
   if (benchmark) {
     auto measure = [&](auto fn) {
       using namespace std::chrono;

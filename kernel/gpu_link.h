@@ -87,6 +87,17 @@ enum Op : uint32_t {
   // Success includes a download to the surface's CPU-visible pages. The
   // caller signals release only after its last read of those pages.
   kScalerSurfaceLock = 15,
+  // As above, plus destination IOSurface in[5] and defer permission in[6].
+  // out[0] snapshot token, out[1] = 1 if CPU conversion may be deferred.
+  // The caller still signals the producer release.
+  kCarplayExport = 16,
+  // Snapshot token, PTS in microseconds, IDR request, VT session.
+  // out[0] bytes of Annex B in the attached file, beginning at offset 0.
+  kCarplayEncode = 17,
+  // Snapshot token, Y and UV offsets and strides in surface RAM.
+  kCarplayMaterialize = 18,
+  // Drop a retained snapshot after final consumption or overwrite.
+  kCarplayForget = 19,
 };
 
 struct Request {

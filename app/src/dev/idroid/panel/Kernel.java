@@ -172,7 +172,10 @@ final class Kernel {
                     .redirectOutput(new File(home, "ikernel.log"));
             if (device == Device.PHONE && cmd.contains("--android-bluetooth"))
                 BluetoothLink.configure(c, builder);
-            if (device == Device.PHONE) configureAvc(builder);
+            if (device == Device.PHONE) {
+                configureAvc(builder);
+                builder.environment().put("IDROID_CARPLAY_GPU", "1");
+            }
             process = builder.start();
             synchronized (boot) {
                 boot.launched = android.os.SystemClock.elapsedRealtime();

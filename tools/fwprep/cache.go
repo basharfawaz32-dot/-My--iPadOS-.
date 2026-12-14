@@ -72,6 +72,7 @@ var screenPatchDigests = map[uint64][]string{
 		"ad7facb2586fc6e966c004d7d1d16b024f5805ff7cb47c7a85dabd8b48892ca7", // clean padding
 		"2a269742ab5b16c7506ed147cdcbffc688b2b79531097d93beee4f619ed158a9", // screen v3
 		"0b15a7d47caf6371b6aa88dec2d0cecdd4bf01bbd24cf653b4f642a123932c74", // screen v4
+		"ae03ca65502134b23111e4eaa6081a312411def2f8df18d17d9a2a4249aec46a", // screen v5
 	},
 }
 

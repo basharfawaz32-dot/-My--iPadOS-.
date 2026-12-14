@@ -5,6 +5,15 @@
 
 int main() {
   idroid::vt::Stream stream;
+  int attempts = 0;
+  auto unavailable = [&](bool) { ++attempts; return false; };
+  assert(!stream.submit(true, false, unavailable) && attempts == 1);
+  assert(stream.submit(true, false, [](bool sync) { return sync; }));
+  assert(stream.submit(false, false, [&](bool sync) { ++attempts; return sync; }));
+  assert(attempts == 3);
+  assert(!stream.submit(false, false, unavailable) && attempts == 4);
+  assert(stream.submit(true, false, [](bool sync) { return sync; }));
+  assert(stream.submit(false, false, [](bool sync) { return sync; }));
   idroid::vt::Frame frame{};
   std::vector<uint8_t> packet, annex;
   // Synthetic NAL units. Mixed start codes, parameter sets and two slices.

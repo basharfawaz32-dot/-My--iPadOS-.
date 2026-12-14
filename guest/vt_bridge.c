@@ -43,12 +43,19 @@ int vt_screen_encode(Ref session, Ref image, Time pts, Time duration, Ref option
     f.force = options && API(unsigned char, 0x180644f44, Ref, Ref)(options, KEY(0x1e0a16970));
     f.pts_us = pts.scale > 0 ? (pts.value / pts.scale) * 1000000 +
         (pts.value % pts.scale) * 1000000 / pts.scale : 0;
-    if (API(int, 0x1b0f320e0, Ref, Size)(image, 1)) goto software;
+    // Scope the optional snapshot read to this lock on this thread. Older
+    // kernels reject op 3 and still provide an ordinary CPU-readable image.
+    int special = !bridge(3, image, 1);
+    if (API(int, 0x1b0f320e0, Ref, Size)(image, 1)) {
+        if (special) bridge(3, image, 0);
+        goto software;
+    }
     f.y = API(Ref, 0x1b0f31e30, Ref, Size)(image, 0);
     f.uv = API(Ref, 0x1b0f31e30, Ref, Size)(image, 1);
     f.y_stride = API(Size, 0x1b0f3281c, Ref, Size)(image, 0);
     f.uv_stride = API(Size, 0x1b0f3281c, Ref, Size)(image, 1);
     long result = bridge(0, &f, sizeof(f));
+    if (special) bridge(3, image, result ? 0 : 2);
     API(int, 0x1b0f32164, Ref, Size)(image, 1);
     if (result) goto software;
 

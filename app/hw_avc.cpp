@@ -7,6 +7,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
 #include <climits>
 #include <cstdio>
 #include <cstring>
@@ -66,9 +69,66 @@ void copyPlane(uint8_t* dst, int pitch, int lines, const uint8_t* src, int strid
 }
 }  // namespace
 
+// Callbacks only transfer ownership of indices. Keep codec calls and all
+// guest-visible replies on the stream owner, preserving the VT source lifetime.
+struct HwAvc::Events {
+  struct Event { int32_t index; AMediaCodecBufferInfo info; };
+  std::mutex lock;
+  std::condition_variable ready;
+  std::deque<Event> inputs, outputs;
+  bool failed = false;
+  void push(bool input, int32_t index, AMediaCodecBufferInfo info = {}) {
+    std::lock_guard guard(lock);
+    auto& q = input ? inputs : outputs;
+    if (q.size() >= 128) failed = true;
+    else q.push_back({index, info});
+    ready.notify_one();
+  }
+  int take(int64_t us, AMediaCodecBufferInfo* info = nullptr) {
+    std::unique_lock guard(lock);
+    auto& q = info ? outputs : inputs;
+    if (!failed && q.empty() && us > 0)
+      ready.wait_for(guard, std::chrono::microseconds(us), [&]{ return failed || !q.empty(); });
+    if (failed) return AMEDIA_ERROR_UNKNOWN;
+    if (q.empty()) return AMEDIACODEC_INFO_TRY_AGAIN_LATER;
+    auto event = q.front();
+    q.pop_front();
+    if (info) *info = event.info;
+    return event.index;
+  }
+  bool attach(AMediaCodec* codec) {
+    AMediaCodecOnAsyncNotifyCallback cb{};
+    cb.onAsyncInputAvailable = [](AMediaCodec*, void* ctx, int32_t i) {
+      static_cast<Events*>(ctx)->push(true, i);
+    };
+    cb.onAsyncOutputAvailable = [](AMediaCodec*, void* ctx, int32_t i, AMediaCodecBufferInfo* info) {
+      static_cast<Events*>(ctx)->push(false, i, *info);
+    };
+    cb.onAsyncFormatChanged = [](AMediaCodec*, void* ctx, AMediaFormat*) {
+      static_cast<Events*>(ctx)->push(false, AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED);
+    };
+    cb.onAsyncError = [](AMediaCodec*, void* ctx, media_status_t, int32_t, const char*) {
+      auto& e = *static_cast<Events*>(ctx);
+      std::lock_guard guard(e.lock);
+      e.failed = true;
+      e.ready.notify_one();
+    };
+    return AMediaCodec_setAsyncNotifyCallback(codec, cb, this) == AMEDIA_OK;
+  }
+};
+
+HwAvc::HwAvc() = default;
+HwAvc::~HwAvc() { close(); }
+
 void HwAvc::close() {
+  // Stopping the codec reclaims all client-owned indices, including any
+  // unused reservation from the final frame of this session.
+  nextInput_ = -1;
+  nextData_ = nullptr;
+  nextCapacity_ = 0;
   if (started_) AMediaCodec_stop(codec_);
   if (codec_) AMediaCodec_delete(codec_);
+  events_.reset();
   started_ = false;
   codec_ = nullptr;
   first_ = true;
@@ -90,10 +150,12 @@ bool HwAvc::open(int width, int height, int fps, int bitrate, const char* codecN
   width_ = width;
   height_ = height;
   if (!bitrate) bitrate = std::clamp(width * height * fps / 8, 2000000, 40000000);
-  return configure(fps, bitrate, codecName, true) || configure(fps, bitrate, codecName, false);
+  return configure(fps, bitrate, codecName, true, true) ||
+         configure(fps, bitrate, codecName, true, false) ||
+         configure(fps, bitrate, codecName, false, false);
 }
 
-bool HwAvc::configure(int fps, int bitrate, const char* codecName, bool hints) {
+bool HwAvc::configure(int fps, int bitrate, const char* codecName, bool hints, bool async) {
   codec_ = codecName && *codecName ? AMediaCodec_createCodecByName(codecName)
                                    : AMediaCodec_createEncoderByType("video/avc");
   if (!codec_) return fail("create");
@@ -127,6 +189,10 @@ bool HwAvc::configure(int fps, int bitrate, const char* codecName, bool hints) {
     set("bitrate-mode", 2); // CBR
     set("profile", 1);      // AVCProfileBaseline, no frame reordering
   }
+  if (async) {
+    events_ = std::make_unique<Events>();
+    if (!events_->attach(codec_)) return fail("callbacks");
+  }
   auto status = AMediaCodec_configure(codec_, config.get(), nullptr, nullptr,
                                       AMEDIACODEC_CONFIGURE_FLAG_ENCODE);
   if (status != AMEDIA_OK) return fail("configure", status);
@@ -144,9 +210,20 @@ bool HwAvc::configure(int fps, int bitrate, const char* codecName, bool hints) {
   if (!slice_) slice_ = height_;
   if (color != kNV12 || stride_ < width_ || slice_ < height_ || stride_ > 8192 ||
       slice_ > 8192 || slice_ % 2) return fail("unsupported input layout", color);
-  __android_log_print(ANDROID_LOG_INFO, "HwAvc", "%s %dx%d @%d %d bps stride=%d slice=%d hints=%d",
-                      name_, width_, height_, fps, bitrate, stride_, slice_, hints);
+  __android_log_print(ANDROID_LOG_INFO, "HwAvc", "%s %dx%d @%d %d bps stride=%d slice=%d hints=%d async=%d",
+                      name_, width_, height_, fps, bitrate, stride_, slice_, hints, async);
   return true;
+}
+
+void HwAvc::prefetchInput() {
+  // The synchronous producer has no outstanding frames after its reply.
+  // Reserve at most one existing slot, never wait or queue a dummy frame.
+  if (!started_ || first_ || nextInput_ >= 0) return;
+  const auto index = events_ ? events_->take(0) : AMediaCodec_dequeueInputBuffer(codec_, 0);
+  if (index < 0) return;
+  nextInput_ = index;
+  // The mapping belongs to this dequeued index until queue or stop.
+  nextData_ = AMediaCodec_getInputBuffer(codec_, index, &nextCapacity_);
 }
 
 bool HwAvc::encode(const uint8_t* y, int yStride, const uint8_t* uv, int uvStride, int64_t ptsUs,
@@ -167,10 +244,15 @@ bool HwAvc::encode(const uint8_t* y, int yStride, const uint8_t* uv, int uvStrid
     auto status = AMediaCodec_setParameters(codec_, params.get());
     if (status != AMEDIA_OK) return fail("sync request", status);
   }
-  ssize_t index = AMediaCodec_dequeueInputBuffer(codec_, remaining());
+  ssize_t index = nextInput_;
+  nextInput_ = -1;
+  if (index < 0) index = events_ ? events_->take(remaining()) : AMediaCodec_dequeueInputBuffer(codec_, remaining());
   if (index < 0) return fail("dequeue input", index);
-  size_t capacity = 0;
-  auto* dst = AMediaCodec_getInputBuffer(codec_, index, &capacity);
+  size_t capacity = nextCapacity_;
+  auto* dst = nextData_;
+  nextData_ = nullptr;
+  nextCapacity_ = 0;
+  if (!dst) dst = AMediaCodec_getInputBuffer(codec_, index, &capacity);
   size_t ySize = size_t(stride_) * slice_;
   size_t size = ySize + ySize / 2;
   if (!dst || size > capacity) return fail("short input buffer", capacity);
@@ -189,7 +271,10 @@ bool HwAvc::encode(const uint8_t* y, int yStride, const uint8_t* uv, int uvStrid
   picture.swap(annexB);
   while (remaining()) {
     AMediaCodecBufferInfo info{};
-    index = AMediaCodec_dequeueOutputBuffer(codec_, &info, remaining());
+    index = events_ ? events_->take(remaining(), &info) : AMediaCodec_dequeueOutputBuffer(codec_, &info, remaining());
+    // TRY_AGAIN_LATER is not a codec failure. Keep waiting for this PTS
+    // within the original deadline, without submitting the input twice.
+    if (index == AMEDIACODEC_INFO_TRY_AGAIN_LATER) continue;
     if (index == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED) continue;
     if (index == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
       Format output(AMediaCodec_getOutputFormat(codec_), AMediaFormat_delete);

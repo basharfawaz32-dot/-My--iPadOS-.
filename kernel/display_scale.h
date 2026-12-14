@@ -25,31 +25,24 @@ inline bool can_scale(const Props& s, const Props& d) {
          fits(d.alloc_size, uv.offset, uv.bytes_per_row, d.width, d.height / 2);
 }
 
-// Nearest-neighbour scaling with one averaged chroma pair per 2x2 block.
-// Call only with validated layouts and distinct backing buffers.
-template <bool vectorize>
-inline void scale_rows(const Props& s, const uint8_t* pixels, const Props& d, uint8_t* out,
-                       uint32_t first, uint32_t end) {
-  const Plane& y = d.planes[0];
-  const Plane& uv = d.planes[1];
-  auto byte = [](int v) { return static_cast<uint8_t>(v < 0 ? 0 : v > 255 ? 255 : v); };
-  const bool same_width = vectorize && s.width == d.width;
+// Build once per picture. Both workers read the same horizontal coordinates
+// and NEON lookup tables, even when they take disjoint pairs of rows.
+struct ScaleColumns {
   std::vector<uint32_t> xmap;
-  if (!same_width) {
-    xmap.resize(d.width);
-    for (uint32_t x = 0; x < d.width; ++x) xmap[x] = 4 * (((2 * x + 1) * s.width) / (2 * d.width));
-  }
 #if defined(__ARM_NEON) && defined(__aarch64__)
-  // When enlarging, 16 adjacent destinations span at most 16 source pixels.
-  // Gather each deinterleaved channel with one table lookup. Slide the last
-  // window left if needed so a full load stays inside the visible scanline.
-  const bool enlarge = vectorize && s.width >= 16 && s.width < d.width;
   struct Window {
     uint32_t base;
     uint8_t lanes[16];
   };
   std::vector<Window> windows;
-  if (enlarge) {
+#endif
+  ScaleColumns(const Props& s, const Props& d, bool vectorize) {
+    if (vectorize && s.width == d.width) return;
+    xmap.resize(d.width);
+    for (uint32_t x = 0; x < d.width; ++x) xmap[x] = 4 * (((2 * x + 1) * s.width) / (2 * d.width));
+#if defined(__ARM_NEON) && defined(__aarch64__)
+    if (!vectorize || s.width < 16 || s.width >= d.width) return;
+    // Enlarging spans at most 16 source pixels. Keep the final load in bounds.
     windows.resize(d.width / 16);
     for (uint32_t x = 0; x + 16 <= d.width; x += 16) {
       auto& window = windows[x / 16];
@@ -57,7 +50,23 @@ inline void scale_rows(const Props& s, const uint8_t* pixels, const Props& d, ui
       for (unsigned i = 0; i < 16; ++i)
         window.lanes[i] = (xmap[x + i] - window.base) / 4;
     }
+#endif
   }
+};
+
+// Nearest-neighbour scaling with one averaged chroma pair per 2x2 block.
+// Call only with validated layouts and distinct backing buffers.
+template <bool vectorize>
+inline void scale_rows(const Props& s, const uint8_t* pixels, const Props& d, uint8_t* out,
+                       uint32_t first, uint32_t end, const ScaleColumns& columns) {
+  const Plane& y = d.planes[0];
+  const Plane& uv = d.planes[1];
+  auto byte = [](int v) { return static_cast<uint8_t>(v < 0 ? 0 : v > 255 ? 255 : v); };
+  const auto& xmap = columns.xmap;
+  const bool same_width = xmap.empty();
+#if defined(__ARM_NEON) && defined(__aarch64__)
+  const auto& windows = columns.windows;
+  const bool enlarge = !windows.empty();
 #endif
   for (uint32_t j = first; j < end; j += 2) {
     auto* chroma = out + uv.offset + (j / 2) * uv.bytes_per_row;
@@ -138,7 +147,7 @@ inline void scale_rows(const Props& s, const uint8_t* pixels, const Props& d, ui
 
 template <bool vectorize>
 inline void scale_bgra_420f_impl(const Props& s, const uint8_t* pixels, const Props& d, uint8_t* out) {
-  scale_rows<vectorize>(s, pixels, d, out, 0, d.height);
+  scale_rows<vectorize>(s, pixels, d, out, 0, d.height, ScaleColumns(s, d, vectorize));
 }
 
 inline void scale_bgra_420f(const Props& s, const uint8_t* pixels, const Props& d, uint8_t* out) {

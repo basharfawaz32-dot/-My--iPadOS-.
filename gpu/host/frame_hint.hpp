@@ -106,11 +106,20 @@ class FrameHint {
   // `period_ns`. Nothing for a time of none, or a frame that took a second or more (a guest
   // that stood still, not a frame).
   void report(int64_t actual_ns, int64_t period_ns, int64_t start_ns = 0, int64_t cpu_ns = 0,
-              int64_t gpu_ns = 0) {
+              int64_t gpu_ns = 0, bool scaler = false) {
     if (actual_ns <= 0 || period_ns <= 0 || actual_ns >= kSecondNs) return;
     std::lock_guard<std::mutex> hold(lock_);
     if (!load()) return;
     const int64_t now = seams_.now();
+    // The scaler and the phone share one hint session. Interleaving 60 Hz
+    // readbacks with 120 Hz presents would change its target twice per readback.
+    // Give the window priority for two scaler periods, then let a standalone
+    // external display drive the session even if the phone panel is visible.
+    if (scaler) {
+      if (window_at_ >= 0 && now - window_at_ < 2 * period_ns) return;
+    } else {
+      window_at_ = now;
+    }
     if (threads_at_ < 0 || now - threads_at_ >= kThreadRefreshNs) update_threads(now);
     if (!session_) return;
     const int64_t effective_target = (period_ns * 3) / 4;
@@ -289,6 +298,15 @@ class FrameHint {
   // A refused setThreads leaves the previous session in place.
   bool try_threads(const std::vector<int32_t>& want, size_t count) {
     if (session_) {
+      // Worker churn can change all_ without changing the selected frame threads.
+      // Avoid a synchronous hint-service call on the present path in that case.
+      if (count == tids_.size() &&
+          std::all_of(want.begin(), want.begin() + count, [&](int32_t tid) {
+            return std::binary_search(tids_.begin(), tids_.end(), tid);
+          })) {
+        refused_ = false;
+        return true;
+      }
       if (seams_.set_threads(session_, want.data(), count) != 0) return false;
     } else {
       session_ = seams_.create(manager_, want.data(), count, target_ns_ ? target_ns_ : kSecondNs / 60);
@@ -364,6 +382,7 @@ class FrameHint {
   std::vector<int32_t> all_;   // this process's, as last read
   int64_t threads_at_ = -1;     // when they were last read
   int64_t last_report_at_ = -1;
+  int64_t window_at_ = -1;
   int64_t target_ns_ = 0;
   uint64_t components_ = 0;
   int64_t since_ = 0;

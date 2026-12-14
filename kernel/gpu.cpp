@@ -9,15 +9,18 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <initializer_list>
 #include <map>
 #include <mutex>
 #include <new>
+#include <utility>
 
 #include "gpu_link.h"
 #include "iosurface.h"
@@ -344,18 +347,22 @@ struct GonePorts {
   uint64_t names[512];
 };
 GonePorts* g_gone = nullptr;
+// Shared by the scaler and the VT caller, which live in different processes.
+std::atomic<bool>* g_carplay_disabled = nullptr;
 
 // A request of no client's, on `fd`: the reply's result, kIOReturnNotReady where the host is
 // gone.
-int32_t plain_call(int fd, gpulink::Op op, std::initializer_list<uint64_t> in, uint64_t* out0 = nullptr) {
+int32_t plain_call(int fd, gpulink::Op op, std::initializer_list<uint64_t> in,
+                   uint64_t* out0 = nullptr, int* passed = nullptr, uint64_t* out1 = nullptr) {
   gpulink::Request rq{};
   rq.magic = gpulink::kMagic;
   rq.op = op;
   for (uint64_t v : in) rq.in[rq.scalars_in++] = v;
   gpulink::Reply rp{};
   std::vector<uint8_t> bytes;
-  if (!exchange(fd, rq, nullptr, rp, bytes)) return kIOReturnNotReady;
+  if (!exchange(fd, rq, nullptr, rp, bytes, passed)) return kIOReturnNotReady;
   if (out0) *out0 = rp.out[0];
+  if (out1) *out1 = rp.out[1];
   return rp.result;
 }
 
@@ -493,7 +500,10 @@ bool use_host(const char* socket_path) {
     logf("ikernel: --gpu %s: the host gave no device", socket_path);
     g_host.clear();
   }
-  if (ok) g_gone = shm::make<GonePorts>();
+  if (ok) {
+    g_gone = shm::make<GonePorts>();
+    g_carplay_disabled = new (shm::alloc(sizeof(*g_carplay_disabled))) std::atomic<bool>(false);
+  }
   return ok;
 }
 
@@ -781,7 +791,8 @@ bool present_surface(uint32_t surface, bool* copied, uint64_t since_ns, uint64_t
 }
 
 namespace {
-int32_t any_call(gpulink::Op op, std::initializer_list<uint64_t> in) {
+int32_t any_call(gpulink::Op op, std::initializer_list<uint64_t> in,
+                 uint64_t* out0 = nullptr, int* passed = nullptr, uint64_t* out1 = nullptr) {
   if (g_host.empty()) return kIOReturnUnsupported;
   int fd = -1;
   {
@@ -798,7 +809,7 @@ int32_t any_call(gpulink::Op op, std::initializer_list<uint64_t> in) {
   }
   if (fd < 0) fd = dial();
   if (fd < 0) return kIOReturnNotReady;
-  const int32_t r = plain_call(fd, op, in);
+  const int32_t r = plain_call(fd, op, in, out0, passed, out1);
   if (r == kIOReturnNotReady) {
     ::close(fd);
     return r;
@@ -824,6 +835,60 @@ bool scaler_event_signal(uint64_t name, uint64_t value) {
 
 bool scaler_surface_lock(uint32_t surface, uint64_t event, uint64_t ready, uint64_t release, uint32_t timeout_ms) {
   return any_call(gpulink::kScalerSurfaceLock, {surface, event, ready, release, timeout_ms}) == 0;
+}
+
+bool carplay_enabled() {
+  if (!g_carplay_disabled || g_carplay_disabled->load()) return false;
+  const char* mode = getenv("IDROID_CARPLAY_GPU");
+  return mode && !strcmp(mode, "1");
+}
+
+uint64_t carplay_export(uint32_t src, uint64_t event, uint64_t ready, uint64_t release,
+                        uint32_t timeout_ms, uint32_t dst, bool& defer) {
+  const bool requested = std::exchange(defer, false);
+  if (!carplay_enabled()) return 0;
+  uint64_t token = 0;
+  uint64_t granted = 0;
+  auto r = any_call(gpulink::kCarplayExport, {src, event, ready, release, timeout_ms, dst, requested},
+                    &token, nullptr, &granted);
+  defer = requested && !r && token && granted == 1;
+  if (r == kIOReturnUnsupported && !g_carplay_disabled->exchange(true))
+    logf("CarPlay GPU export unsupported, keeping CPU conversion");
+  return r == 0 ? token : 0;
+}
+
+// A disabled path may still own a snapshot from before the failure.
+bool carplay_materialize(uint64_t token, uint64_t y, uint64_t ys, uint64_t uv, uint64_t uvs) {
+  return any_call(gpulink::kCarplayMaterialize, {token, y, ys, uv, uvs}) == 0;
+}
+
+void carplay_forget(uint64_t token) {
+  if (token) any_call(gpulink::kCarplayForget, {token});
+}
+
+bool carplay_encode(uint64_t token, int64_t pts, bool idr, uint64_t session,
+                    uint64_t limit, std::vector<uint8_t>& annex) {
+  if (!token || !carplay_enabled()) return false;
+  int file = -1;
+  uint64_t n = 0;
+  auto r = any_call(gpulink::kCarplayEncode, {token, uint64_t(pts), idr, session}, &n, &file);
+  if (r == kIOReturnUnsupported && !g_carplay_disabled->exchange(true))
+    logf("CarPlay GPU encode unsupported, keeping NV12 encoder");
+  if (file < 0) return false;
+  struct stat st{};
+  bool ok = !r && n && n <= limit && !fstat(file, &st) && S_ISREG(st.st_mode) &&
+            st.st_size > 0 && n <= uint64_t(st.st_size);
+  if (ok) {
+    annex.resize(n);
+    for (size_t at = 0; at < n;) {
+      ssize_t got = pread(file, annex.data() + at, n - at, at);
+      if (got < 0 && errno == EINTR) continue;
+      if (got <= 0) { ok = false; break; }
+      at += got;
+    }
+  }
+  ::close(file);
+  return ok;
 }
 
 bool surface_ram(int* fd, uint64_t* size) {

@@ -95,6 +95,9 @@
 #include "gpu_link.h"
 
 #include "display_out.hpp"
+#include "carplay_reader.hpp"
+#include "carplay_encoder.hpp"
+#include <set>
 #include "frame_hint.hpp"
 
 // SIGUSR2: every thread's frames (module + offset), for a call that never comes back from the
@@ -500,6 +503,7 @@ class Host {
         ram_fd_ = -1;
       } else {
         ram_size_ = surface_ram_bytes;
+        car_ram_ = static_cast<uint8_t*>(at);
         ram_range.physical_address = kSurfaceRamBase;
         ram_range.physical_length = surface_ram_bytes;
         ram_range.host_address = at;
@@ -515,12 +519,27 @@ class Host {
     config.guest_arch = RVG_GUEST_ARCH_ARM64;
     // The display's window, the image reader's: the library draws what is presented into it.
     RvgWindowConfig window = {};
+    RvgWindowConfig car_window = {};
+    const RvgWindowConfig* extra_windows[] = {&car_window};
     window.struct_size = sizeof window;
     if (display) {
       window.mode_width = static_cast<uint16_t>(display->width());
       window.mode_height = static_cast<uint16_t>(display->height());
       rvg_android_set_native_window(display->window());
       config.window = &window;
+      // Older backends have a single Android window. Never replace the
+      // phone's window with an encoder, even transiently.
+      using GiveWindow = void (*)(void*);
+      auto give = reinterpret_cast<GiveWindow>(dlsym(RTLD_DEFAULT, "rvg_android_set_secondary_window"));
+      const char* opt = getenv("IDROID_CARPLAY_GPU");
+      if (give && opt && !strcmp(opt, "1") && car_reader_.open(true)) {
+        car_window.struct_size = sizeof car_window;
+        car_window.mode_width = CarplayReader::kWidth;
+        car_window.mode_height = CarplayReader::kHeight;
+        give(car_reader_.window());
+        config.display_count = 2;
+        config.display_windows = extra_windows;
+      }
     }
     if (ram_size_) config.memory_map = &ram_map;
     RvgStatus status = rvg_graphics_device_create(&config, &device_);
@@ -549,7 +568,8 @@ class Host {
     // The one feature from bit 3 this driver carries out (RgfxFeatures.hpp).
     write_reg(RGFX_REG_DRIVER_FEATURES_LO,
               static_cast<uint32_t>(features_ & RGFX_FEATURE_SHARED_EVENT_NAMES));
-    write_reg(RGFX_REG_DRIVER_FEATURES_HI, 0);
+    write_reg(RGFX_REG_DRIVER_FEATURES_HI, config.display_count == 2
+              ? static_cast<uint32_t>((features_ & RGFX_FEATURE_MULTI_DISPLAY) >> 32) : 0);
     produced_ = load64(ring0_submit() + kProducer);
     consumed_ = load64(ring0_complete() + kConsumer);
     write_reg(RGFX_REG_STATUS, RGFX_STATUS_DRIVER_READY);
@@ -559,6 +579,8 @@ class Host {
     }
     taken_ = (static_cast<uint64_t>(read_reg(RGFX_REG_DRIVER_FEATURES_HI)) << 32) |
              read_reg(RGFX_REG_DRIVER_FEATURES_LO);
+    car_active_ = config.display_count == 2 && (taken_ & RGFX_FEATURE_MULTI_DISPLAY);
+    if (car_active_) say("CarPlay: separate GPU window ready");
     arm_control();
     region_fd_ = find_region_file();
     if (region_fd_ < 0) {
@@ -677,6 +699,57 @@ class Host {
         case gpulink::kSurfaceLock:
           rp.result = surface_lock(fd, static_cast<uint32_t>(rq.in[0]), rq.in[1] != 0);
           break;
+        case gpulink::kCarplayExport:
+          rp.result = kIOReturnUnsupported;
+          if ((rq.scalars_in == 6 || rq.scalars_in == 7) && rq.in[0] && rq.in[0] <= UINT32_MAX && rq.in[1] &&
+              rq.in[2] && rq.in[3] > rq.in[2] && rq.in[4] <= UINT32_MAX && rq.in[5]) {
+            uint64_t token = car_export(fd, rq, &rp);
+            if (token) {
+              rp.result = kIOReturnSuccess;
+              rp.scalars_out = 2;
+              rp.out[0] = token;
+            }
+          }
+          break;
+        case gpulink::kCarplayForget: {
+          std::lock_guard<std::mutex> guard(car_lock_);
+          if (rq.scalars_in == 1) car_frames_.erase(rq.in[0]);
+          break;
+        }
+        case gpulink::kCarplayMaterialize: {
+          rp.result = kIOReturnBadArgument;
+          if (!car_ram_ || rq.scalars_in != 5 ||
+              !idroid::avc::plane_fits(ram_size_, rq.in[1], rq.in[2], 1920, 1080) ||
+              !idroid::avc::plane_fits(ram_size_, rq.in[3], rq.in[4], 1920, 540) ||
+              rq.in[2] > 65536 || rq.in[4] > 65536) break;
+          auto image = car_frame(rq.in[0]);
+          if (!image) break;
+          std::lock_guard<std::mutex> read(image->lock);
+          if (CarplayReader::materialize(image->picture, car_ram_ + rq.in[1], ram_size_ - rq.in[1], rq.in[2],
+                                         car_ram_ + rq.in[3], ram_size_ - rq.in[3], rq.in[4]))
+            rp.result = kIOReturnSuccess;
+          break;
+        }
+        case gpulink::kCarplayEncode: {
+          rp.result = kIOReturnUnsupported;
+          if (rq.scalars_in != 4 || !rq.in[0] || !rq.in[3]) break;
+          auto image = car_frame(rq.in[0]);
+          if (!image) { rp.result = kIOReturnAborted; break; }
+          std::lock_guard<std::mutex> read(image->lock);
+          uint32_t length = 0;
+          pass_fd = car_encoder_.encode(image->picture, static_cast<int64_t>(rq.in[1]), rq.in[2] != 0, rq.in[3], &length);
+          if (pass_fd >= 0) {
+            car_encode_failures_ = 0;
+            rp.result = kIOReturnSuccess;
+            rp.scalars_out = 1;
+            rp.out[0] = length;
+          } else if (++car_encode_failures_ < 3) {
+            // A codec restart forces an IDR. Allow recovery before the
+            // kernel disables this path for the lifetime of the guest.
+            rp.result = kIOReturnAborted;
+          }
+          break;
+        }
         case gpulink::kScalerSurfaceLock:
           if (rq.scalars_in != 5 || !rq.in[0] || rq.in[0] > UINT32_MAX || !rq.in[1] ||
               !rq.in[2] || rq.in[3] <= rq.in[2] || rq.in[4] > UINT32_MAX) {
@@ -706,11 +779,14 @@ class Host {
           rp.result = kIOReturnUnsupported;
       }
       rp.struct_out_size = static_cast<uint32_t>(struct_out.size());
-      if (!send_packet(fd, rp, struct_out, pass_fd)) break;
+      const bool sent = send_packet(fd, rp, struct_out, pass_fd);
+      if (rq.op == gpulink::kCarplayEncode && pass_fd >= 0) close(pass_fd);
+      if (!sent) break;
       // Start the guest's pixel conversion before the hint service's Binder
       // calls and periodic thread scan. Keep the sample on this same thread.
       if (timing.elapsed > 0 && rp.result == kIOReturnSuccess)
-        frame_hint_.report(timing.elapsed, 1000000000LL / 60, timing.start, timing.cpu, timing.gpu);
+        frame_hint_.report(timing.elapsed, 1000000000LL / 60, timing.start, timing.cpu, timing.gpu,
+                           /*scaler=*/true);
     }
     if (client) detach(client);
     close(fd);
@@ -832,6 +908,10 @@ class Host {
     std::vector<uint8_t> reply;
     bool done;
     uint32_t sent_type = 0;  // the message's, for the dump
+    // Exactly one posting thread owns each sequence. Keep waiters asleep
+    // through unrelated control replies, including other surfaces' downloads.
+    std::condition_variable changed;
+    int64_t answered_ns = 0;
   };
 
   using SizeDescKey = std::array<uint8_t, sizeof(RgfxTextureDescriptor)>;
@@ -995,14 +1075,21 @@ class Host {
             }
             continue;
           }
-          if (h.type == RGFX_EVT_COMPLETE && present_answered(h.seqno, status_of(bytes))) continue;
-          std::lock_guard<std::mutex> hold(lock_);
-          auto it = waiters_.find(h.seqno);
-          if (it != waiters_.end() && it->second.type == h.type) {
-            it->second.reply = std::move(bytes);
-            it->second.done = true;
-            replies_changed_.notify_all();
+          // Control sequence numbers are unique. Synchronous replies need
+          // not wait for a concurrent phone present to finish posting.
+          {
+            std::lock_guard<std::mutex> hold(lock_);
+            auto it = waiters_.find(h.seqno);
+            if (it != waiters_.end() && it->second.type == h.type) {
+              auto& w = it->second;
+              w.reply = std::move(bytes);
+              w.done = true;
+              if (w.sent_type == RGFX_CMD_SURFACE_DOWNLOAD) w.answered_ns = clock_ns(CLOCK_MONOTONIC);
+              w.changed.notify_one();
+              continue;
+            }
           }
+          if (h.type == RGFX_EVT_COMPLETE) present_answered(h.seqno, status_of(bytes));
         }
         arm_control();
         if (load64(ring0_complete() + kProducer) == consumed_) break;
@@ -1077,7 +1164,7 @@ class Host {
   // posted all the same).
   template <typename Gone>
   int32_t post(std::vector<uint8_t> message, uint32_t reply_type, std::vector<uint8_t>* reply,
-               uint64_t* out_seqno, Gone gone) {
+               uint64_t* out_seqno, Gone gone, int64_t* answered_ns = nullptr) {
     const uint64_t data = RGFX_CONTROL_RING_DATA_SIZE;
     uint64_t seqno;
     {
@@ -1106,7 +1193,10 @@ class Host {
       produced_ += message.size();
       if (reply_type != 0) {
         std::lock_guard<std::mutex> hold(lock_);
-        waiters_[seqno] = Waiter{reply_type, {}, false, h.type};
+        auto& w = waiters_.try_emplace(seqno).first->second;
+        w.type = reply_type;
+        w.sent_type = h.type;
+        w.done = false;
       }
       store64(ring0_submit() + kProducer, produced_);
       __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -1116,19 +1206,23 @@ class Host {
     if (reply_type == 0) return kIOReturnSuccess;
     std::unique_lock<std::mutex> hold(lock_);
     int32_t r = kIOReturnSuccess;
-    while (!waiters_[seqno].done) {
-      replies_changed_.wait_for(hold, std::chrono::milliseconds(200));
-      if (waiters_[seqno].done) break;
+    // Only this thread erases its map entry, even when gone() drops lock_.
+    auto it = waiters_.find(seqno);
+    auto& w = it->second;
+    while (!w.done) {
+      w.changed.wait_for(hold, std::chrono::milliseconds(200));
+      if (w.done) break;
       hold.unlock();  // (the caller's question may post)
       const bool is_gone = gone();
       hold.lock();
-      if (is_gone && !waiters_[seqno].done) {
+      if (is_gone && !w.done) {
         r = kIOReturnAborted;
         break;
       }
     }
-    if (r == kIOReturnSuccess && reply) *reply = std::move(waiters_[seqno].reply);
-    waiters_.erase(seqno);
+    if (r == kIOReturnSuccess && reply) *reply = std::move(w.reply);
+    if (answered_ns) *answered_ns = w.answered_ns;
+    waiters_.erase(it);
     return r;
   }
   int32_t post(std::vector<uint8_t> message, uint32_t reply_type = 0, std::vector<uint8_t>* reply = nullptr) {
@@ -1296,7 +1390,7 @@ class Host {
         c->closed = true;
         closer = true;
         c->wakes_changed.notify_all();
-        replies_changed_.notify_all();
+        for (auto& entry : waiters_) entry.second.changed.notify_one();
         // Its calls in flight leave first: each sees the close at its next look.
         c->wakes_changed.wait(hold, [&] { return c->calls == 0; });
       }
@@ -2917,7 +3011,9 @@ class Host {
     if (wait != kIOReturnSuccess) return wait;
     if (value >= release) return kIOReturnAborted;
     const auto ready_at = std::chrono::steady_clock::now();
-    const int32_t result = surface_lock(fd, surface, true, true);
+    int64_t answered = 0;
+    const int32_t result = surface_lock(fd, surface, true, true, &answered);
+    const int64_t resumed = answered ? clock_ns(CLOCK_MONOTONIC) : 0;
     const auto copied_at = std::chrono::steady_clock::now();
     if (result != kIOReturnSuccess) return result;
     // End the sample at readback, excluding logging, the reply and the
@@ -2931,13 +3027,15 @@ class Host {
         timing.elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(copied_at - begin).count();
     }
     {
-      static thread_local uint64_t wait_us = 0, copy_us = 0, samples = 0;
+      static thread_local uint64_t wait_us = 0, copy_us = 0, wake_us = 0, samples = 0;
+      if (resumed > answered) wake_us += (resumed - answered) / 1000;
       wait_us += std::chrono::duration_cast<std::chrono::microseconds>(ready_at - begin).count();
       copy_us += std::chrono::duration_cast<std::chrono::microseconds>(copied_at - ready_at).count();
       if (++samples == 120) {
-        say("scaler: mean ready %llu us readback %llu us over 120 frames",
-            (unsigned long long)(wait_us / samples), (unsigned long long)(copy_us / samples));
-        samples = wait_us = copy_us = 0;
+        say("scaler: mean ready %llu us readback %llu us over 120 frames (includes %llu us after reply)",
+            (unsigned long long)(wait_us / samples), (unsigned long long)(copy_us / samples),
+            (unsigned long long)(wake_us / samples));
+        samples = wait_us = copy_us = wake_us = 0;
       }
     }
     std::lock_guard<std::mutex> hold(lock_);
@@ -2950,7 +3048,8 @@ class Host {
   // of it): the command buffers that write the surface are waited for, the device's copy is
   // written to the pages where one of them wrote it since, and a lock to write moves the
   // surface's CPU generation, which has the device read the pages again at their next use.
-  int32_t surface_lock(int fd, uint32_t surface, bool read_only, bool fenced = false) {
+  int32_t surface_lock(int fd, uint32_t surface, bool read_only, bool fenced = false,
+                       int64_t* answered_ns = nullptr) {
     std::unique_lock<std::mutex> hold(surface_lock_);
     constexpr auto kSurfacePeerCheck = std::chrono::milliseconds(200);
     auto next_check = std::chrono::steady_clock::now() + kSurfacePeerCheck;
@@ -3010,7 +3109,8 @@ class Host {
       download.header.type = RGFX_CMD_SURFACE_DOWNLOAD;
       download.block_offset = offset;
       std::vector<uint8_t> reply;
-      result = post(bytes_of(download), RGFX_EVT_COMPLETE, &reply, nullptr, [&] { return peer_gone(fd); });
+      result = post(bytes_of(download), RGFX_EVT_COMPLETE, &reply, nullptr, [&] { return peer_gone(fd); },
+                    answered_ns);
       if (result == kIOReturnSuccess && status_of(reply) != RGFX_STATUS_OK) {
         if (++surface_downloads_refused_ <= 8)
           say("surface %u: the device's copy was not written to its pages (status %u)", surface, status_of(reply));
@@ -3238,6 +3338,10 @@ class Host {
   // The display shows no surface, where it showed one. `why` for the log, null for none.
   bool present_none(const char* why, uint64_t releasing = 0) {
     std::lock_guard<std::mutex> hold(present_lock_);
+    if (releasing && car_shown_block_ == releasing) {
+      post_present(0, true);
+      return true;
+    }
     if (!shown_surface_) return false;
     // A release can wait on other GPU work. Clearing an unrelated surface
     // before its window copy would lose the last frame until the next swap.
@@ -3247,7 +3351,93 @@ class Host {
     return true;
   }
 
-  uint64_t post_present(uint32_t surface) {  // present_lock_ held
+  struct CarFrame {
+    explicit CarFrame(AImage* p) : picture(p) {}
+    ~CarFrame() { AImage_delete(picture); }
+    AImage* picture;
+    std::mutex lock;
+  };
+
+  std::shared_ptr<CarFrame> car_frame(uint64_t token) {
+    std::lock_guard<std::mutex> guard(car_lock_);
+    auto it = car_frames_.find(token);
+    return it == car_frames_.end() ? nullptr : it->second;
+  }
+
+  uint64_t car_export(int fd, const gpulink::Request& rq, gpulink::Reply* rp) {
+    // A VT client may still consume the previous snapshot while the
+    // display thread waits for this frame's producer.
+    std::lock_guard<std::mutex> serial(car_export_lock_);
+    if (!car_active_) return 0;
+    {
+      std::lock_guard<std::mutex> guard(car_lock_);
+      if (car_frames_.size() >= 6) { rp->result = kIOReturnAborted; return 0; }
+    }
+    const auto begin = clock_ns(CLOCK_MONOTONIC);
+    uint64_t observed = 0;
+    if (display_wait(fd, rq.in[1], rq.in[2], rq.in[4], &observed) != kIOReturnSuccess ||
+        observed >= rq.in[3]) {
+      // A missed producer deadline invalidates this picture only.
+      rp->result = kIOReturnAborted;
+      return 0;
+    }
+    const auto ready = clock_ns(CLOCK_MONOTONIC);
+    const int skipped = car_reader_.drainPending();
+    if (skipped) say("CarPlay: discarded %d unrequested image(s)", skipped);
+    std::unique_lock<std::mutex> hold(present_lock_);
+    const auto seq = post_present(static_cast<uint32_t>(rq.in[0]), true);
+    auto entry = copies_.emplace(seq, CopyState::kPending).first;
+    copy_changed_.wait_for(hold, std::chrono::milliseconds(250),
+                           [&] { return entry->second != CopyState::kPending; });
+    const bool copied = entry->second == CopyState::kDrawn;
+    copies_.erase(entry);
+    hold.unlock();
+    const auto posted = clock_ns(CLOCK_MONOTONIC);
+    AImage* image = copied ? car_reader_.acquire(250) : nullptr;
+    if (!image) {
+      say("CarPlay: retiring GPU window after missing picture (copy=%d)", copied);
+      car_active_ = false;
+      hold.lock();
+      post_present(0, true);
+      return 0;
+    }
+    // Prove the fallback is readable before the guest can defer conversion.
+    // Test each backing allocation once. The reader retains its buffer pool.
+    AHardwareBuffer* buffer = nullptr;
+    if (rq.scalars_in == 7 && rq.in[6] && car_ram_ &&
+        AImage_getHardwareBuffer(image, &buffer) == AMEDIA_OK && buffer) {
+      AHardwareBuffer_Desc d{};
+      AHardwareBuffer_describe(buffer, &d);
+      if (d.width == 1920 && d.height == 1080 && d.layers == 1 && d.stride >= 1920 &&
+          d.format == AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM && (d.usage & AHARDWAREBUFFER_USAGE_CPU_READ_MASK)) {
+        void* pixels = nullptr;
+        if (car_checked_.count(buffer)) rp->out[1] = 1;
+        else if (AHardwareBuffer_lock(buffer, AHARDWAREBUFFER_USAGE_CPU_READ_RARELY, -1, nullptr, &pixels) == 0) {
+          if (AHardwareBuffer_unlock(buffer, nullptr) == 0 && pixels && car_checked_.size() < 16) {
+            AHardwareBuffer_acquire(buffer);
+            car_checked_.insert(buffer);
+            rp->out[1] = 1;
+          }
+        }
+      }
+    }
+    static uint64_t waits = 0, posts = 0, acquires = 0, direct = 0, count = 0;
+    waits += ready - begin;
+    posts += posted - ready;
+    acquires += clock_ns(CLOCK_MONOTONIC) - posted;
+    direct += rp->out[1] != 0;
+    if (++count == 120) {
+      say("CarPlay: 120 frames ready=%llu us present=%llu us acquire=%llu us deferred=%llu",
+          (unsigned long long)(waits/120000), (unsigned long long)(posts/120000),
+          (unsigned long long)(acquires/120000), (unsigned long long)direct);
+      waits = posts = acquires = direct = count = 0;
+    }
+    std::lock_guard<std::mutex> guard(car_lock_);
+    car_frames_.emplace(seq, std::make_shared<CarFrame>(image));
+    return seq;
+  }
+
+  uint64_t post_present(uint32_t surface, bool car = false) {  // present_lock_ held
     struct {
       RgfxPresentSurface show;
       RgfxPresentSurfaceGen gen;
@@ -3255,17 +3445,19 @@ class Host {
     static_assert(offsetof(decltype(message), gen) == RGFX_PRESENT_SURFACE_GEN_OFFSET, "the generation follows");
     message.show.header.type = RGFX_CMD_PRESENT_SURFACE;
     message.show.iosurface_id = surface;
+    message.show.display = car ? 1 : 0;
     message.show.transaction_id = ++present_ids_;
     // A surface in place is shown as of its CPU generation: the device reads its pages first
     // where a CPU wrote them since it last did.
     bool cached = false;
-    shown_block_ = 0;
+    auto& held_block = car ? car_shown_block_ : shown_block_;
+    held_block = 0;
     if (surface) {
       std::lock_guard<std::mutex> hold(surface_lock_);
       auto it = surfaces_.find(surface);
       if (it != surfaces_.end() && !it->second.making && !it->second.releasing) {
         cached = true;
-        shown_block_ = it->second.offset;
+        held_block = it->second.offset;
         message.gen.cpu_gen = it->second.cpu_gen;
       }
     }
@@ -3273,6 +3465,10 @@ class Host {
     memcpy(bytes.data(), &message, bytes.size());
     uint64_t seqno = 0;
     post(std::move(bytes), 0, nullptr, &seqno, [] { return false; });
+    if (car) {
+      car_presents_.insert(seqno);
+      return seqno;
+    }
     presents_[seqno] = surface;
     shown_surface_ = surface;
     shown_seqno_ = seqno;
@@ -3282,6 +3478,14 @@ class Host {
   // The control ring's answer `seqno`, where it is a present's (the service thread).
   bool present_answered(uint64_t seqno, uint32_t status) {
     std::lock_guard<std::mutex> hold(present_lock_);
+    if (car_presents_.erase(seqno)) {
+      auto it = copies_.find(seqno);
+      if (status != RGFX_STATUS_OK && it != copies_.end()) {
+        it->second = CopyState::kRefused;
+        copy_changed_.notify_all();
+      }
+      return true;
+    }
     auto it = presents_.find(seqno);
     if (it == presents_.end()) return false;
     if (status == RGFX_STATUS_OK) {
@@ -3376,7 +3580,6 @@ class Host {
   std::array<CompletionTime, 128> completed_times_{};
   size_t next_time_ = 0;
   bool scaler_timing_ = false;
-  std::condition_variable replies_changed_;  // waiters_
   std::condition_variable queues_changed_;   // Queue completion / teardown (surface_lock)
   std::condition_variable events_changed_;   // events_ (display_wait)
   std::map<uint64_t, Waiter> waiters_;
@@ -3417,6 +3620,17 @@ class Host {
   uint32_t surfaces_refused_ = 0, surface_downloads_refused_ = 0, surface_waits_out_ = 0;
 
   DisplayOut* display_out_ = nullptr;  // --display: where presented surfaces go
+  std::mutex car_lock_, car_export_lock_;
+  CarplayReader car_reader_;
+  CarplayEncoder car_encoder_;
+  bool car_active_ = false;
+  std::atomic<unsigned> car_encode_failures_{0};
+  uint8_t* car_ram_ = nullptr;
+  std::map<uint64_t, std::shared_ptr<CarFrame>> car_frames_;
+  struct CheckedBuffers : std::set<AHardwareBuffer*> {
+    ~CheckedBuffers() { for (auto* buffer : *this) AHardwareBuffer_release(buffer); }
+  } car_checked_;
+  std::set<uint64_t> car_presents_;  // present_lock_
   static constexpr uint32_t kPresentCopied = 0x49444350;  // IDCP, CompleteAnswer::android_copy_notice
   static constexpr int kPresentDrawnMs = 50;  // how long a present waits for its picture
   std::atomic<uint64_t> presents_not_drawn_{0};
@@ -3431,6 +3645,7 @@ class Host {
   uint32_t shown_surface_ = 0;  // the last asked for, 0 for none
   uint64_t shown_seqno_ = 0;
   uint64_t shown_block_ = 0;    // its in-place block's offset, 0 if unknown
+  uint64_t car_shown_block_ = 0;
   uint32_t presents_refused_ = 0;
 
   std::mutex size_cache_lock_;
