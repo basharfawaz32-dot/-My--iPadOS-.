@@ -2,6 +2,7 @@
 
 #include "identity.h"
 #include "iokit.h"
+#include "hid_digitizer.h"
 
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -15,6 +16,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -466,6 +468,7 @@ struct Node {
 
 std::vector<Node> g_nodes;
 int g_dt_root = -1;
+int g_carplay_touch = -1;
 int g_battery = -1;  // the power source (kernel/battery.h)
 bool g_loaded = false;
 
@@ -520,14 +523,42 @@ void add_virtual_services() {
     publish(std::move(disk));
   }
 
-  // Metal looks up the guest driver bundle on an IOAcceleratorES service.
-  if (!gpu::present()) return;
   auto str = [](const char* s) {
     Value v;
     v.t = Value::kString;
     v.s = s;
     return v;
   };
+  // Matching notifications currently enumerate only at startup. Reserve a
+  // distinct digitizer for the configured display before backboardd enumerates
+  // HID services. No receiver can submit input until its UUID matches Create.
+  g_carplay_touch = -1;
+  const char* display = getenv("IDROID_CARPLAY_DISPLAY_UUID");
+  if (display && strlen(display) == 36) {
+    for (const auto& entry : g_nodes) {
+      if (entry.name != "touchscreen" || entry.cls != "IOHIDEventDriver") continue;
+      Node screen = entry;
+      screen.name = "external-touchscreen";
+      screen.children.clear();
+      for (auto& [key, v] : screen.props.dict) {
+        if (key == "Built-In") v.b = false;
+        if (key == "Transport") v = str("CarPlay");
+        if (key == "Product") v = str("External Touchscreen");
+        if (key == "Manufacturer") v = str("iDroid");
+        if (key == "VendorID" || key == "ProductID") v.num = 0;
+      }
+      Value yes;
+      yes.t = Value::kBool;
+      yes.b = true;
+      screen.props.dict.emplace_back("displayUUID", str(display));
+      screen.props.dict.emplace_back("isCarPlayDevice", yes);
+      g_carplay_touch = static_cast<int>(g_nodes.size());
+      publish(std::move(screen));
+      break;
+    }
+  }
+  // Metal looks up the guest driver bundle on an IOAcceleratorES service.
+  if (!gpu::present()) return;
   Node n;
   n.name = n.cls = "RgfxAccelerator";
   n.chain = {"RgfxAccelerator", "IOGPU", gpu::kServiceClass, "IOGraphicsAccelerator2",
@@ -1104,6 +1135,7 @@ struct Connection {
   int node;
   uint32_t type;
   bool home_button = false;
+  digitizer::Screen screen{};
   uint64_t report_queue = 0;
   uint32_t* fast_path = nullptr;  // a FastPath client's mapping: u32 size, then the latest event
 };
@@ -1243,7 +1275,11 @@ bool front_lock(hostlink::Picture* out) {
   }
   t_front_read = id;
   // (Where the GPU works on the surface in place, its pixels are made current first.)
-  iosurface::cpu_reads(id);
+  if (!iosurface::cpu_reads(id)) {
+    iosurface::unhold(id);
+    t_front_read = 0;
+    return false;
+  }
   return true;
 }
 void front_unlock() {
@@ -1530,7 +1566,8 @@ struct HidService {
 std::mutex g_hid_lock;
 std::vector<HidService> g_hid;   // the services with a client
 bool g_ringer_on = true;         // the switch's position: at ring until the host says otherwise
-struct { bool down, from_edge; int source; float x, y; } g_fingers[5];
+struct Finger { bool down, from_edge; int source; float x, y; };
+Finger g_fingers[5], g_external_fingers[5];
 struct {
   bool down[2];
   bool moved, two_finger, dragging;
@@ -1555,7 +1592,7 @@ HidService* hid_service(int node) {
 
 HidService* hid_service_for(uint32_t page, uint32_t usage) {
   for (auto& h : g_hid)
-    if (h.usage_page == page && h.usage == usage) return &h;
+    if (h.node != g_carplay_touch && h.usage_page == page && h.usage == usage) return &h;
   return nullptr;
 }
 
@@ -1587,8 +1624,10 @@ uint64_t mach_time_of(uint64_t& floor, uint64_t host_ns) {
 // --log frames: once a second while a finger moves, how its samples were spaced as they
 // arrived and as the times they carry say (the link's 'IDTM'): how many came within a
 // millisecond of the one before, and the longest gap. Lock held.
-void touches_note(uint64_t arrived, uint64_t stamped) {
-  static uint64_t since = 0, moves = 0, last[2], close[2], longest[2];
+void touches_note(uint64_t arrived, uint64_t stamped, bool external) {
+  struct Stats { uint64_t since, moves, last[2], close[2], longest[2]; };
+  static Stats stats[2]{};
+  auto& [since, moves, last, close, longest] = stats[external];
   constexpr uint64_t rate = commpage::kFrequency;
   const uint64_t at[2] = {arrived, stamped};
   if (moves && arrived - last[0] > rate / 4) moves = 0;  // another touch: its first sample has no gap
@@ -1601,11 +1640,30 @@ void touches_note(uint64_t arrived, uint64_t stamped) {
   }
   ++moves;
   if (arrived - since < rate) return;
-  logf("touches: %llu moves in %llu ms; as they arrived %llu within 1 ms of the one before, longest gap %.1f ms; "
+  logf("%stouches: %llu moves in %llu ms; as they arrived %llu within 1 ms of the one before, longest gap %.1f ms; "
        "by their times %llu, %.1f ms",
-       (unsigned long long)moves, (unsigned long long)((arrived - since) * 1000 / rate), (unsigned long long)close[0],
+       external ? "external " : "", (unsigned long long)moves, (unsigned long long)((arrived - since) * 1000 / rate),
+       (unsigned long long)close[0],
        longest[0] / 1000.0, (unsigned long long)close[1], longest[1] / 1000.0);
   moves = 0;
+}
+
+// A quick drag can finish before touches_note prints its first sample.
+// Measure through HID delivery only, excluding screen rendering and encoding.
+void external_touch_note(unsigned finger, unsigned phase, uint64_t arrived, uint64_t stamped) {
+  struct Gesture { uint64_t start, max_age; unsigned moves; };
+  static Gesture fingers[5]{};
+  auto& g = fingers[finger];
+  if (!phase) g = {stamped, 0, 0};
+  if (!g.start) return;
+  if (arrived >= stamped && arrived - stamped > g.max_age) g.max_age = arrived - stamped;
+  if (phase == 1) ++g.moves;
+  if (phase >= 2) {
+    constexpr double per_ms = commpage::kFrequency / 1000.0;
+    logf("external touch: %u moves over %.1f ms, max report age %.1f ms, %s",
+         g.moves, (stamped - g.start) / per_ms, g.max_age / per_ms, phase == 2 ? "lift" : "cancel");
+    g = {};
+  }
 }
 
 // IOSharedDataQueue::enqueue. Lock held. Nothing before the client has given its port: the
@@ -1692,9 +1750,12 @@ constexpr uint32_t kHidOptAbsolute = 1;
 
 // A touch becomes what a digitizer driver reports: a hand event (the collection) with one
 // finger event per contact.
-void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, float y, uint64_t time_ns) {
+void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, float y, uint64_t time_ns,
+                     uint64_t report_time = 0) {
   if (finger >= 5 || phase > 3) return;
-  auto& f = g_fingers[finger];
+  const bool external = d.node == g_carplay_touch;
+  auto& fingers = external ? g_external_fingers : g_fingers;
+  auto& f = fingers[finger];
   if ((phase == 0) == f.down) return;  // a second down, or a move or up with no contact
   f.x = x < 0 ? 0 : x > 1 ? 1 : x;
   f.y = y < 0 ? 0 : y > 1 ? 1 : y;
@@ -1710,11 +1771,11 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   // The sensor keeps saying so for every report of that contact, to its lift: UIKit's edge pan
   // recognizers read the flag from each sample, and one that needs some travel before it
   // begins (the Home gesture from the bottom edge) fails on moves without it.
-  if (phase == 0) f.from_edge = f.x < kRimX || f.x > 1 - kRimX || f.y < kRimY || f.y > 1 - kRimY;
+  if (!external && phase == 0) f.from_edge = f.x < kRimX || f.x > 1 - kRimX || f.y < kRimY || f.y > 1 - kRimY;
   if (phase == 3) change |= kCancel;
   if (f.from_edge) change |= kFromEdgeTip;
   bool any = false;
-  for (auto& g : g_fingers) any |= g.down;
+  for (auto& g : fingers) any |= g.down;
 
   struct Element {
     HidEventHeader h;
@@ -1723,8 +1784,18 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   Element q[6] = {};
   HidEventHeader head{};
   const uint64_t arrived = commpage::absolute_time();
-  head.timestamp = mach_time_of(d.input_time, time_ns);
-  if (phase == 1 && log_on(Log::kFrames)) touches_note(arrived, head.timestamp);
+  if (report_time) {
+    // External reports already carry Mach ticks. Keep both contacts on
+    // the same sample time even if the reader was held up by rendering.
+    if (report_time > d.input_time) d.input_time = report_time;
+    head.timestamp = d.input_time;
+  } else {
+    head.timestamp = mach_time_of(d.input_time, time_ns);
+  }
+  if (log_on(Log::kFrames)) {
+    if (phase == 1) touches_note(arrived, head.timestamp, external);
+    if (external) external_touch_note(finger, phase, arrived, head.timestamp);
+  }
   head.sender = g_nodes[d.node].id;
   head.options = kHidOptAbsolute | (any ? kOptRange | kOptTouch : 0);
   HidDigitizerEventData hand{};
@@ -1737,7 +1808,7 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   hand.event_mask = change & ~kFromEdgeTip;
   uint32_t n = 1;
   for (uint32_t k = 0; k < 5; ++k) {
-    auto& g = g_fingers[k];
+    auto& g = fingers[k];
     bool changed = k == finger;
     if (!g.down && !changed) continue;
     HidDigitizerEventData e{};
@@ -2204,55 +2275,69 @@ void input_from_host(const hostlink::Input& in) {
 }
 
 // User devices and the event system live in different guest processes. Deliver reports
-// in order to the process that owns the consumer service's IODataQueue and Mach port.
-struct ButtonReport { uint64_t timestamp; bool down; };
-struct ButtonReports {
+// in order to the process that owns the HID services' IODataQueues and Mach ports.
+using UserReport = digitizer::Report;
+struct UserReports {
   shm::Lock lock;
   std::atomic<uint32_t> changed;
-  uint32_t head, count;
-  ButtonReport pending[32];
+  digitizer::ReportQueue queue;
 };
-ButtonReports* g_buttons;
-pid_t g_button_reader;
+UserReports* g_user_reports;
+pid_t g_report_reader;
 
-int32_t submit_button(ButtonReport report) {
-  shm::Hold hold(g_buttons->lock);
-  const size_t capacity = std::size(g_buttons->pending);
-  if (g_buttons->count == capacity) return kIOReturnNoSpace;
-  g_buttons->pending[(g_buttons->head + g_buttons->count) % capacity] = report;
-  ++g_buttons->count;
-  shm::wake_all(&g_buttons->changed);
+int32_t submit_report(UserReport report) {
+  if (report.screen.count)
+    report.timestamp = digitizer::sample_time(report.timestamp, commpage::absolute_time(), commpage::kFrequency);
+  {
+    shm::Hold hold(g_user_reports->lock);
+    auto& q = g_user_reports->queue;
+    const bool empty = !q.count;
+    if (!q.push(report, g_carplay_touch >= 0)) return kIOReturnNoSpace;
+    if (!empty) return 0;  // the reader drains until empty
+    ++g_user_reports->changed;
+  }
+  shm::futex_wake_one(&g_user_reports->changed);
   return 0;
 }
 
-void* deliver_buttons(void*) {
+void* deliver_reports(void*) {
   for (;;) {
-    ButtonReport report;
-    const uint32_t seen = g_buttons->changed.load();
+    UserReport report;
+    const uint32_t seen = g_user_reports->changed.load();
     bool have;
     {
-      shm::Hold hold(g_buttons->lock);
-      have = g_buttons->count != 0;
-      if (have) {
-        report = g_buttons->pending[g_buttons->head];
-        g_buttons->head = (g_buttons->head + 1) % std::size(g_buttons->pending);
-        --g_buttons->count;
-      }
+      shm::Hold hold(g_user_reports->lock);
+      have = g_user_reports->queue.pop(report);
     }
     if (!have) {
-      shm::wait(&g_buttons->changed, seen, -1);
+      shm::wait(&g_user_reports->changed, seen, -1);
       continue;
     }
     std::lock_guard<std::mutex> hold(g_hid_lock);
-    if (auto* d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl))
+    if (report.screen.count) {
+      HidService* d = hid_service(g_carplay_touch);
+      if (!d->queue || !d->notify_port) continue;
+      for (unsigned i = 0; i < report.screen.count; ++i) {
+        const auto& f = g_external_fingers[i];
+        const auto& c = report.contacts[i];
+        if (!c.down && !f.down) continue;
+        const float x = c.down ? float(c.x) / report.screen.xmax : f.x;
+        const float y = c.down ? float(c.y) / report.screen.ymax : f.y;
+        if (c.down && f.down && f.x == x && f.y == y) continue;
+        const unsigned phase = c.down ? (f.down ? 1 : 0) : (report.cancel ? 3 : 2);
+        touch_from_host(*d, i, phase, x, y, 0, report.timestamp);
+      }
+    } else if (auto* d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl))
       enqueue_key(*d, kUsagePageConsumer, 0x40, report.down, report.timestamp);
   }
 }
 
-int32_t button_method(Connection& cn, uint32_t selector, const std::vector<uint64_t>& scalars,
-                      const std::string& input) {
+int32_t user_device_method(Connection& cn, uint32_t selector, const std::vector<uint64_t>& scalars,
+                           const std::string& input) {
   switch (selector) {
-    case 0: {  // Create: consumer control, one Menu bit followed by seven padding bits.
+    case 0: {  // Create
+      if (cn.screen.count || cn.home_button) return kIOReturnBadArgument;
+      // Consumer control, one Menu bit followed by seven padding bits.
       constexpr uint8_t descriptor[] = {
         0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x09, 0x40, 0x15, 0x00, 0x25, 0x01, 0x75,
         0x01, 0x95, 0x01, 0x81, 0x02, 0x75, 0x07, 0x95, 0x01, 0x81, 0x01, 0xc0,
@@ -2260,17 +2345,37 @@ int32_t button_method(Connection& cn, uint32_t selector, const std::vector<uint6
       Value props;
       if (!parse_matching(input, &props)) return kIOReturnBadArgument;
       const Value* d = props.get("ReportDescriptor");
+      if (d && d->t == Value::kData && g_carplay_touch >= 0 && d->s.size() <= 512) {
+        auto screen = digitizer::parse(d->s);
+        const Value* id = props.get("displayUUID");
+        const Value* car = props.get("isCarPlayDevice");
+        if (screen.count && id && car && (car->b || car->num) && id->t == Value::kString &&
+            id->s.size() == 36 && !strcasecmp(id->s.c_str(), g_nodes[g_carplay_touch].props.get("displayUUID")->s.c_str())) {
+          cn.screen = screen;
+          return 0;
+        }
+      }
       if (!d || d->t != Value::kData || d->s.size() != sizeof descriptor ||
           memcmp(d->s.data(), descriptor, sizeof descriptor)) return kIOReturnUnsupported;
       cn.home_button = true;
       return 0;
     }
-    case 1: cn.home_button = false; return 0;  // Terminate
+    case 1:  // Terminate
+      if (cn.screen.count) submit_report({0, false, cn.screen, {}, true});
+      cn.screen = {};
+      cn.home_button = false;
+      return 0;
     case 2:  // HandleReport
+      if (cn.screen.count) {
+        if (scalars.size() != 1) return kIOReturnBadArgument;
+        UserReport report{scalars[0], false, cn.screen};
+        if (!cn.screen.decode(input, report.contacts)) return kIOReturnBadArgument;
+        return submit_report(report);
+      }
       if (!cn.home_button) return kIOReturnNoDevice;
       if (input.size() != 1 || scalars.size() != 1) return kIOReturnBadArgument;
-      return submit_button({scalars[0], (input[0] & 1) != 0});
-    case 4: return cn.home_button ? 0 : kIOReturnNoDevice;  // RegisterService
+      return submit_report({scalars[0], (input[0] & 1) != 0});
+    case 4: return (cn.home_button || cn.screen.count) ? 0 : kIOReturnNoDevice;  // RegisterService
     default: return kIOReturnUnsupported;
   }
 }
@@ -2328,7 +2433,7 @@ bool surface_props(const std::string& ser, iosurface::Props* p) {
 }  // namespace
 
 void init_input() {
-  g_buttons = shm::make<ButtonReports>();
+  g_user_reports = shm::make<UserReports>();
 }
 
 bool disk_node(const char* name, bool* raw, uint32_t* rdev) {
@@ -2680,7 +2785,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         out.ret = kIOReturnUnsupported;
         return true;
       }
-      if (c.home_button) {
+      if (c.home_button || c.screen.count) {
         // An input-only user device never receives get/set-report requests.
         if (!c.report_queue) {
           if (vm::map_anon(&c.report_queue, kHidQueueBytes, 0, 1, PROT_READ | PROT_WRITE) != 0) {
@@ -2731,6 +2836,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         Connection& cn = g_conns[rq.kobj_data];
         if (cn.report_queue) vm::deallocate(cn.report_queue, kHidQueueBytes);
         cn.report_queue = 0;
+        if (cn.screen.count) submit_report({0, false, cn.screen, {}, true});
+        cn.screen = {};
         cn.home_button = false;
       }
       if (rq.id == 2816 && kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size()) {
@@ -2777,11 +2884,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         if (type != kHidEventServiceClientType) { out.ret = kIOReturnUnsupported; return true; }
         std::lock_guard<std::mutex> hold(g_hid_lock);
         HidService* h = hid_service(node);
-        if (h->usage_page == kUsagePageConsumer && g_button_reader != getpid()) {
+        if (h->usage_page == kUsagePageConsumer && g_report_reader != getpid()) {
           pthread_t reader;
-          if (create_host_thread(&reader, nullptr, deliver_buttons, nullptr) == 0) {
+          if (create_host_thread(&reader, nullptr, deliver_reports, nullptr) == 0) {
             pthread_detach(reader);
-            g_button_reader = getpid();
+            g_report_reader = getpid();
           }
         }
         hostlink::set_input_sink(input_from_host);
@@ -2875,7 +2982,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       std::vector<uint8_t> obytes(inband_out);
       std::vector<uint64_t> oscal(scalar_out);
       if (cls == "IOHIDResource") {
-        out.ret = async ? kIOReturnUnsupported : button_method(g_conns[rq.kobj_data], selector, scalars, inband);
+        out.ret = async ? kIOReturnUnsupported : user_device_method(g_conns[rq.kobj_data], selector, scalars, inband);
         if (out.ret) return true;
       } else if (cls == "AppleAPFSContainer" && selector == 9 && inband.size() >= 4 && inband_out >= 2) {
         // volume role (APFS_VOL_ROLE_*, u16) by 0-based volume index, in the volumes' order
@@ -2939,6 +3046,61 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           obytes = so;
           inband_out = static_cast<uint32_t>(so.size());
         }
+      } else if (cls == "AppleM2ScalerCSCDriver") {
+        // 24B156 IOSurfaceAcceleratorTransformSurface trace: source and
+        // destination IDs precede the transform options in the inline request.
+        if (cn.type || async || selector != 1 || inband.size() != 432) {
+          out.ret = kIOReturnUnsupported;
+          return true;
+        }
+        uint32_t ids[2];
+        memcpy(ids, inband.data(), sizeof ids);
+        // As in the framebuffer swap, the producer publishes a ready
+        // value, then waits for release before reusing the assembly buffer.
+        uint32_t port;
+        uint64_t ready, release;
+        memcpy(&port, inband.data() + 120, sizeof port);
+        memcpy(&ready, inband.data() + 128, sizeof ready);
+        memcpy(&release, inband.data() + 136, sizeof release);
+        const bool measure = log_on(Log::kFrames);
+        const uint64_t t0 = measure ? frames_now_ns() : 0;
+        const uint64_t event = swap_event_name(port);
+        const bool fenced = event && ready && release > ready;
+        if (measure) {
+          static std::atomic<unsigned> details{};
+          if (details++ < 4)
+            logf("screen fence %llu ready %llu release %llu", (unsigned long long)event,
+                 (unsigned long long)ready, (unsigned long long)release);
+        }
+        // Only a retained, CPU-readable snapshot can substitute for the
+        // download. The producer can then reuse its original immediately.
+        bool defer = false;
+        const uint64_t token = fenced && gpu::carplay_enabled() && iosurface::carplay_pair(ids[0], ids[1], defer)
+            ? gpu::carplay_export(ids[0], event, ready, release, kSwapWaitMs, ids[1], defer) : 0;
+        const bool acquired = defer || (fenced
+            ? gpu::scaler_surface_lock(ids[0], event, ready, release, kSwapWaitMs)
+            : !port || (event && gpu::scaler_event_wait(event, ready, kSwapWaitMs)));
+        if (!acquired) {
+          if (token) gpu::scaler_event_signal(event, release);
+          gpu::carplay_forget(token);
+          out.ret = kIOReturnBadArgument;
+          return true;
+        }
+        const uint64_t t1 = measure ? frames_now_ns() : 0;
+        uint64_t retired = 0;
+        const bool converted = iosurface::scale_display(ids[0], ids[1], fenced, token, defer, &retired);
+        const uint64_t t2 = measure ? frames_now_ns() : 0;
+        // Return the acquired source to its producer even on a bad destination.
+        const bool released = !event || !release || gpu::scaler_event_signal(event, release);
+        gpu::carplay_forget(converted ? retired : token);
+        if (!released || !converted) {
+          out.ret = kIOReturnBadArgument;
+          return true;
+        }
+        if (measure) logf("screen scale us %llu %llu %llu %llu", (unsigned long long)(t0/1000),
+                          (unsigned long long)((t1-t0)/1000), (unsigned long long)((t2-t1)/1000),
+                          (unsigned long long)((frames_now_ns()-t2)/1000));
+
       } else if (cls == "IOMobileFramebufferShim") {
         // The panel geometry (CLI --panel override or identity::get()). Everything else answers
         // success with zeros.

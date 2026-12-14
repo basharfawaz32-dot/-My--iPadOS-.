@@ -29,7 +29,8 @@ import java.util.List;
 final class Gpu {
     private static final String TAG = "iDroid";
     /** The host's socket, in the abstract namespace: this app's processes alone may connect. */
-    private static final String SOCKET = "@dev.idroid.panel.gpu";
+    // Abstract sockets are shared by all installations on the device.
+    private static String socket(Context c) { return "@" + c.getPackageName() + ".gpu"; }
     /** The Metal bundle: the phone's, the watch's, and macOS's (Contents/MacOS layout). */
     private static final String BUNDLE = "assets/gpu/reims-graphics.bundle/";
     private static final String WATCH_BUNDLE = "assets/gpu-watch/reims-graphics.bundle/";
@@ -120,13 +121,15 @@ final class Gpu {
                 // The frames go to this app's window through the relay the package carries for a
                 // host of another user (the development boot's): for this one it only connects.
                 // For debugging, a file gpu-host.args beside the root, one argument a line: the
-                // host's options in place of -v (--trace: a line for each command buffer), after
+                // host's options (--trace: a line for each command buffer), after
                 // the driver's, so that they can change them.
                 List<String> cmd = new ArrayList<>();
                 cmd.add(host.getPath());
                 cmd.addAll(driver(c, turnip));
                 List<String> flags = Kernel.lines(new File(home, "gpu-host.args"));
-                if (flags.isEmpty()) cmd.add("-v"); else cmd.addAll(flags);
+                cmd.addAll(flags);
+                if (device == Device.PHONE)
+                    Collections.addAll(cmd, "--env", "IDROID_CARPLAY_GPU=1");
                 // The pictures are the guest's panel (--mode): the app lays the panel out by
                 // them, and the identity says what the guest was told to draw. A watch's stay the
                 // iPhone's, as its case is sized from the watch's own (PanelView, WatchCase).
@@ -142,11 +145,11 @@ final class Gpu {
                 }
                 boolean posters = small && device == Device.PHONE;
                 if (!posters) Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so");
-                cmd.add(SOCKET);
+                cmd.add(socket(c));
                 long from = log.length();
                 Process p = launch(cmd, dir, log, small);
                 // It listens once it has its device: a moment where there is one.
-                if (listens(p, log, from, SOCKET)) {
+                if (listens(p, log, from, socket(c))) {
                     Log.i(TAG, "the GPU's host is up (" + (turnip ? "Turnip" : "the device's driver")
                             + (posters ? ", for wallpapers" : small ? ", for the apps alone" : "") + ")");
                     remember(c, home, turnip);
@@ -157,7 +160,7 @@ final class Gpu {
                             Log.w(TAG, "cannot refresh wallpaper thumbnails", e);
                         }
                         List<String> restricted = new ArrayList<>();
-                        Collections.addAll(restricted, "--gpu", SOCKET,
+                        Collections.addAll(restricted, "--gpu", socket(c),
                                 "--gpu-only", "MercuryPosterExtension", "--gpu-only", "CollectionsPoster");
                         return restricted;
                     }
@@ -210,10 +213,10 @@ final class Gpu {
                 List<String> cmd = new ArrayList<>();
                 cmd.add(host.getPath());
                 cmd.addAll(driver(c, turnip));
-                Collections.addAll(cmd, "-v", SOCKET + "-probe");
+                Collections.addAll(cmd, "-v", socket(c) + "-probe");
                 long from = log.length();
                 Process p = launch(cmd, dir, log, pass == 1);
-                boolean up = listens(p, log, from, SOCKET + "-probe");
+                boolean up = listens(p, log, from, socket(c) + "-probe");
                 boolean ended = end(p);
                 if (up) {
                     remember(c, home, turnip);
@@ -389,7 +392,7 @@ final class Gpu {
     /** What scripts/boot-gpu.sh gives ikernel, and why, is said there. */
     private static List<String> options(Context c, File home) {
         List<String> o = new ArrayList<>();
-        Collections.addAll(o, "--gpu", SOCKET);
+        Collections.addAll(o, "--gpu", socket(c));
         // cameracaptured is off the GPU only with no ISP provider: with one, its Metal
         // device is what preview draws through, and excluding it crash-loops the daemon
         // ('Output can't be nil'). The retry cost of its refused pipelines (hundreds of

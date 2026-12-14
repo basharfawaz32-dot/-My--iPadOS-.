@@ -1,0 +1,279 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E6=9D=8E=E6=AD=A3=E8=BE=BE?= <lizhengda@starfire.site>
+Date: Sun, 13 Dec 2026 23:53:00 +0800
+Subject: [PATCH] Android: give display 1 a separate native window
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+An external display needs its own Vulkan swapchain and image reader
+for video encoding. Bind the two windows by display port so the order
+of opening cannot redirect the primary panel. Keep live replacements
+on port 0 and expose the secondary mode only alongside the primary.
+
+Upstream-Status: Inappropriate [iDroid Android window integration]
+Signed-off-by: 李正达 <lizhengda@starfire.site>
+---
+ crates/reims-vgpu-c/include/reims_vgpu.h      | 10 +-
+ crates/reims-vgpu-c/src/window.rs             | 21 +++-
+ crates/reims-vgpu-window/src/lib.rs           |  5 +-
+ crates/reims-vgpu-window/src/native.rs        |  2 +-
+ .../reims-vgpu-window/src/native/android.rs   | 95 +++++++++++--------
+ crates/reims-vgpu/src/lib.rs                  |  2 +
+ 6 files changed, 92 insertions(+), 43 deletions(-)
+
+diff --git a/crates/reims-vgpu-c/include/reims_vgpu.h b/crates/reims-vgpu-c/include/reims_vgpu.h
+index 49d10aebf6ae6a4f515e543df62e931aa7bab466..ba1b2bd71cc7c34cfe7d7c4bf28cb022f61a6f0b 100644
+--- a/crates/reims-vgpu-c/include/reims_vgpu.h
++++ b/crates/reims-vgpu-c/include/reims_vgpu.h
+@@ -782,7 +782,15 @@ const char *rvg_status_message(RvgStatus status);
+ // `a_native_window` is NULL or a live ANativeWindow.
+ void rvg_android_set_native_window(void *a_native_window);
+ 
+-/* Switch the active Android display to a live ANativeWindow of the same size.
++// Gives Android display 1 its own window before rvg_graphics_device_create.
++// Lifetime and ownership follow rvg_android_set_native_window. Passing NULL
++// withdraws an unclaimed window. On other hosts this does nothing.
++//
++// # Safety
++// `a_native_window` is NULL or a live ANativeWindow distinct from display 0's.
++void rvg_android_set_secondary_window(void *a_native_window);
++
++/* Switch Android display 0 to a live ANativeWindow of the same size.
+  * Call outside the render thread. True means the old swapchain and Vulkan surface
+  * have been destroyed and the old reader may be deleted. Keep the new reader
+  * alive while the display uses it. False means the display did not take the window. */
+diff --git a/crates/reims-vgpu-c/src/window.rs b/crates/reims-vgpu-c/src/window.rs
+index cd5cea0b5bb22aead9486c5cedd04bed9b763bfa..73364201637c47af01e13fe802a1cf5aa04fbefa 100644
+--- a/crates/reims-vgpu-c/src/window.rs
++++ b/crates/reims-vgpu-c/src/window.rs
+@@ -357,7 +357,26 @@ pub unsafe extern "C" fn rvg_android_set_native_window(a_native_window: *mut c_v
+     })
+ }
+ 
+-/// Replaces the active Android display's native window on its render thread. A true
++/// Gives Android display 1 its own window before rvg_graphics_device_create.
++/// Lifetime and ownership follow rvg_android_set_native_window. Passing NULL
++/// withdraws an unclaimed window. On other hosts this does nothing.
++///
++/// # Safety
++/// `a_native_window` is NULL or a live ANativeWindow distinct from display 0's.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn rvg_android_set_secondary_window(a_native_window: *mut c_void) {
++    ffi::export(|| {
++        #[cfg(target_os = "android")]
++        // SAFETY: the caller's contract.
++        unsafe {
++            reims_vgpu::set_android_secondary_window(a_native_window);
++        }
++        #[cfg(not(target_os = "android"))]
++        let _ = a_native_window;
++    })
++}
++
++/// Replaces Android display 0's native window on its render thread. A true
+ /// result means the old swapchain and Vulkan surface are gone. The host keeps the
+ /// new reader alive while in use. On other hosts or without an active display,
+ /// returns false.
+diff --git a/crates/reims-vgpu-window/src/lib.rs b/crates/reims-vgpu-window/src/lib.rs
+index d084e8964a5d4d5a603cdbcb1f03f8e13174bc18..6dffa2aba40096581a40e84f0745482d349db99f 100644
+--- a/crates/reims-vgpu-window/src/lib.rs
++++ b/crates/reims-vgpu-window/src/lib.rs
+@@ -86,10 +86,9 @@ pub use config::{
+ pub use handle::{DrawnCursor, DrawnOverlay, FrameSink, Glyph, PixelRect, Window};
+ #[cfg(target_os = "android")]
+ pub use native::replace_native_window;
+-/// On Android, the host's `ANativeWindow` for the window of the next display that opens one
+-/// (`native/android.rs`).
++/// On Android, the host's windows for display 0 and display 1.
+ #[cfg(target_os = "android")]
+-pub use native::set_native_window;
++pub use native::{set_native_window, set_secondary_window};
+ pub use present::{Drawn, Presenter, VulkanTarget, WindowSystem};
+ pub use screens::HostScreen;
+ 
+diff --git a/crates/reims-vgpu-window/src/native.rs b/crates/reims-vgpu-window/src/native.rs
+index 29a6cc72cb6bc4dec93e7bf911aceed2261c5f37..d9a51a6302e96a515bb8381137488cc2adc093b6 100644
+--- a/crates/reims-vgpu-window/src/native.rs
++++ b/crates/reims-vgpu-window/src/native.rs
+@@ -40,7 +40,7 @@ pub(crate) use android::{
+     Surface, close, cursor_changed, guest_mode_changed, host_screens, now, open, pointer_dropped,
+ };
+ #[cfg(target_os = "android")]
+-pub use android::{replace_native_window, set_native_window};
++pub use android::{replace_native_window, set_native_window, set_secondary_window};
+ #[cfg(all(target_os = "macos", feature = "macos-sdl"))]
+ pub(crate) use macos::sdl as sdl_os;
+ #[cfg(target_os = "macos")]
+diff --git a/crates/reims-vgpu-window/src/native/android.rs b/crates/reims-vgpu-window/src/native/android.rs
+index acb2e7e9352307793e67e2891988cd52f4d4da63..b9f55cb9b46477f718dc47bb65c43efb34eecb4a 100644
+--- a/crates/reims-vgpu-window/src/native/android.rs
++++ b/crates/reims-vgpu-window/src/native/android.rs
+@@ -4,9 +4,9 @@
+ //! An Android process has no window system of its own to open a window through: the host owns
+ //! what a display is drawn into (a `Surface`'s window, or an `AImageReader`'s, whose images then
+ //! reach the host as `AHardwareBuffer`s), and gives it to the library before it makes the device
+-//! ([`set_native_window`], the C API's `rvg_android_set_native_window`). The library takes a
+-//! reference of its own to it (`ANativeWindow_acquire`). The first display's window to open
+-//! takes the window given ([`open`]), and lets its reference go once its swapchain and surface
++//! ([`set_native_window`] for port 0, [`set_secondary_window`] for port 1). The library takes a
++//! reference of its own to it (`ANativeWindow_acquire`). Each display takes only its own
++//! window at [`open`], and lets its reference go once its swapchain and surface
+ //! are gone, at the window's end; a device made after that one needs a window given again. A
+ //! display's window that finds none given opens none: the host is told so once (`crate::told`),
+ //! and the display's presents are answered as a window's are, with nothing drawn.
+@@ -25,8 +25,8 @@
+ //! **The size.** The drawable is the window's size in pixels as each draw reads it
+ //! (`ANativeWindow_getWidth` and `ANativeWindow_getHeight`), a pixel a point, and the image its
+ //! whole area until the guest sets a scanout, whose mode it then takes, aspect-fit
+-//! (`crate::geometry::layout`). The host's screens are one screen of the size the window had
+-//! when it was given, at [`REFRESH_HZ`] ([`host_screens`]).
++//! (`crate::geometry::layout`). Each screen has the size its window had when it was given,
++//! at [`REFRESH_HZ`] ([`host_screens`]).
+ //!
+ //! **What it does not do.** It takes no input, draws no cursor of the guest's and asks no
+ //! question: the host's own window does what it wants of those.
+@@ -161,20 +161,22 @@ impl VulkanTarget for NativeWindow {
+ struct Given {
+     /// The window, until a display's window takes it at its opening ([`open`]).
+     window: Option<NativeWindow>,
+-    /// Its size in pixels as it was given: the host's one screen's ([`host_screens`]).
++    /// Its size in pixels as it was given, retained for [`host_screens`].
+     pixels: Option<(u32, u32)>,
+     /// The display using the host's window, while its render thread lives.
+     active: Weak<Window>,
+ }
+ 
+-/// The window the host gave last, and its size.
+-static GIVEN: Mutex<Given> = Mutex::new(Given {
+-    window: None,
+-    pixels: None,
+-    active: Weak::new(),
+-});
++/// The screen index is the display port, independent of the order of opening.
++static GIVEN: Mutex<[Given; 2]> = Mutex::new([const {
++    Given {
++        window: None,
++        pixels: None,
++        active: Weak::new(),
++    }
++}; 2]);
+ 
+-/// The host gives `window`, its `ANativeWindow`, for the window of the next display that opens
++/// The host gives `window`, its `ANativeWindow`, for the window of the next display 0 that opens
+ /// one (the module doc): the library takes a reference of its own to it, and lets go of the one
+ /// it took to a window given before that no display took. Null gives none, and takes back one
+ /// given before that no display took.
+@@ -183,12 +185,27 @@ static GIVEN: Mutex<Given> = Mutex::new(Given {
+ ///
+ /// `window` is null or a live `ANativeWindow`.
+ pub unsafe fn set_native_window(window: *mut c_void) {
+-    // SAFETY: the caller's.
+-    let window = NonNull::new(window).map(|window| unsafe { NativeWindow::acquire(window) });
++    // SAFETY: the caller gives a live window or null.
++    let native = NonNull::new(window).map(|w| unsafe { NativeWindow::acquire(w) });
++    give(0, native);
++}
++
++/// Like [`set_native_window`], for display 1 of a two-window device.
++///
++/// # Safety
++///
++/// `window` is null or a live `ANativeWindow` distinct from display 0's.
++pub unsafe fn set_secondary_window(window: *mut c_void) {
++    // SAFETY: the caller gives a live window or null.
++    let native = NonNull::new(window).map(|w| unsafe { NativeWindow::acquire(w) });
++    give(1, native);
++}
++
++fn give(port: usize, window: Option<NativeWindow>) {
+     let pixels = window.as_ref().map(NativeWindow::pixels);
+     let mut given = GIVEN.lock();
+-    given.pixels = pixels;
+-    let before = std::mem::replace(&mut given.window, window);
++    given[port].pixels = pixels;
++    let before = std::mem::replace(&mut given[port].window, window);
+     drop(given);
+     // The release of one no display took, with the lock let go of.
+     drop(before);
+@@ -204,7 +221,7 @@ pub unsafe fn replace_native_window(window: *mut c_void) -> bool {
+     let Some(native) = NonNull::new(window) else {
+         return false;
+     };
+-    let Some(active) = GIVEN.lock().active.upgrade() else {
++    let Some(active) = GIVEN.lock()[0].active.upgrade() else {
+         return false;
+     };
+     let (done, retired) = mpsc::channel();
+@@ -311,16 +328,17 @@ impl Surface {
+ /// asks for its first draw, which makes its swapchain; where the host gave none, or a display's
+ /// window took it already, opens no window and tells the host so.
+ pub(crate) fn open(window: &Arc<Window>) {
+-    let mut given = GIVEN.lock();
+-    let Some(native) = given.window.take() else {
+-        told::none(
+-            "the host gave no ANativeWindow for the display's window \
+-             (rvg_android_set_native_window), or another display's window took it",
+-        );
++    let take = || {
++        let mut windows = GIVEN.lock();
++        let given = windows.get_mut(usize::try_from(window.port()).ok()?)?;
++        let native = given.window.take()?;
++        given.active = Arc::downgrade(window);
++        Some(native)
++    };
++    let Some(native) = take() else {
++        told::none("the host gave no available ANativeWindow for this display port");
+         return;
+     };
+-    given.active = Arc::downgrade(window);
+-    drop(given);
+     window.surface().request_draw();
+     let window = Arc::clone(window);
+     spawn_named(
+@@ -402,18 +420,21 @@ pub(crate) fn now() -> MonoTime {
+     OsClock::new().now_mono()
+ }
+ 
+-/// The host's screens: one of the size the window the host gave last had when it was given, a
+-/// pixel a point, at [`REFRESH_HZ`]; none where the host gave no window.
++/// Report display 1 only alongside display 0: a secondary screen must never
++/// become the primary one when the host has cleared the primary window.
+ pub(crate) fn host_screens() -> Vec<HostScreen> {
+-    let pixels = GIVEN.lock().pixels;
+-    pixels
+-        .map(|pixels| HostScreen {
+-            id: 0,
+-            pixels,
+-            scale: 1.0,
+-            refresh_hz: REFRESH_HZ,
+-            rates_hz: vec![REFRESH_HZ],
++    GIVEN
++        .lock()
++        .iter()
++        .zip(0u32..)
++        .map_while(|(given, id)| {
++            Some(HostScreen {
++                id,
++                pixels: given.pixels?,
++                scale: 1.0,
++                refresh_hz: REFRESH_HZ,
++                rates_hz: vec![REFRESH_HZ],
++            })
+         })
+-        .into_iter()
+         .collect()
+ }
+diff --git a/crates/reims-vgpu/src/lib.rs b/crates/reims-vgpu/src/lib.rs
+index 9fc1a3b8bedf24fa160bb5e2281ddab3508d8488..9eae5ad802da97bae073a1e40ab9c86946563909 100644
+--- a/crates/reims-vgpu/src/lib.rs
++++ b/crates/reims-vgpu/src/lib.rs
+@@ -65,6 +65,8 @@ pub use reims_vgpu_window::replace_native_window as replace_android_native_windo
+ /// `rvg_android_set_native_window`.
+ #[cfg(target_os = "android")]
+ pub use reims_vgpu_window::set_native_window as set_android_native_window;
++#[cfg(target_os = "android")]
++pub use reims_vgpu_window::set_secondary_window as set_android_secondary_window;
+ pub use reims_vgpu_window::{
+     BUTTON_EXTRA, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_SIDE, CloseFn, KeyFn,
+     MomentumPhase, PointerFn, ScrollEvent, ScrollFn, ScrollPhase, WheelFn, WindowCallbacks,

@@ -1253,6 +1253,26 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, reply, 4 * (1 + count));
       return 0;
     }
+    case gen::MIG_thread_info: {
+      // Darwin mach/thread_info.h and mach/policy.h. Like thread_policy_get,
+      // report ordinary timeshare scheduling. No per-thread accounting yet.
+      const uint32_t flavor = arg<uint32_t>(rq, 0);
+      const uint32_t capacity = arg<uint32_t>(rq, 4);
+      uint32_t reply[11] = {};
+      if (flavor == 3 && capacity >= 10) {  // THREAD_BASIC_INFO
+        reply[0] = 10;
+        reply[6] = 1;  // POLICY_TIMESHARE
+        reply[7] = 1;  // TH_STATE_RUNNING
+      } else if (flavor == 10 && capacity >= 5) {  // THREAD_SCHED_TIMESHARE_INFO
+        reply[0] = 5;
+        reply[2] = reply[3] = 31;  // base and current priority
+      } else {
+        n = r.simple(4 /*KERN_INVALID_ARGUMENT*/);
+        return 0;
+      }
+      n = r.simple(KERN_SUCCESS, reply, 4 * (1 + reply[0]));
+      return 0;
+    }
     case gen::MIG_thread_policy_get: {
       // (flavor, count, get_default) -> policy_info[count], get_default. Policies set
       // are not kept (thread_policy_set is a hint here), so every thread is a timeshare

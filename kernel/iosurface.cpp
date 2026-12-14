@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "iosurface.h"
+#include "display_scale.h"
 
 #include <mutex>
+#include <condition_variable>
+#include <signal.h>
+#include "signals.h"
 #include <new>
 
 #include <fcntl.h>
@@ -45,6 +49,9 @@ constexpr uint64_t kStRegistryId = 0x0, kStSeed = 0xc, kStUseCount = 0x18, kStDi
 // ikernel's own word at the state page's end, which no client reads: nonzero once the GPU was
 // asked to work on the surface in place, so its CPU locks go to the GPU's host.
 constexpr uint64_t kStOnGpu = kStatePage - 8;
+// Like kStOnGpu, private to ikernel. Avoid a shared table scan on locks of
+// surfaces which have never held a screen-encoder snapshot.
+constexpr uint64_t kStSnapshot = kStatePage - 12;
 
 struct Surface {
   bool used;
@@ -58,15 +65,28 @@ struct Surface {
   bool dying;
   bool on_gpu;  // the GPU was asked to work on it in place
   uint64_t ram_at, ram_len;
+  uint64_t carplay_token = 0;
+  uint32_t carplay_seed = 0;
+  bool carplay_deferred = false;
+  bool carplay_confirmed = false;
 };
 
 struct Table {
   shm::Lock lock;
+  // Serialize lazy writes with reuse of the same destination. No GPU
+  // exchange is made under the shared surface table lock.
+  shm::Lock snapshot_lock;
   uint32_t next_id;
   Surface s[kMaxSurfaces];
 };
 
 Table* g;
+
+struct VtLock {
+  bool armed = false;
+  uint32_t id = 0;
+};
+thread_local VtLock vt_lock;
 
 // This process's mappings (g_local_lock: its threads make and drop them at the same time,
 // the one that shows the display's swaps among them).
@@ -207,11 +227,13 @@ void detach(uint32_t id) {
 
 void drop_global(uint32_t id) {
   bool gone = false, in_ram = false, on_gpu = false;
+  uint64_t token = 0;
   uint64_t ram_at = 0, ram_len = 0;
   {
     shm::Hold h(g->lock);
     Surface* s = find(id);
     if (s && --s->refs <= 0) {
+      token = std::exchange(s->carplay_token, 0);
       gone = true;
       in_ram = s->in_ram, on_gpu = s->on_gpu, ram_at = s->ram_at, ram_len = s->ram_len;
       if (in_ram) s->dying = true;  // its part of the surface RAM stays its own for now
@@ -219,6 +241,7 @@ void drop_global(uint32_t id) {
     }
   }
   if (!gone) return;
+  gpu::carplay_forget(token);
   if (!in_ram) {
     char f[path::kMax + 64];
     file_of(id, f, sizeof f);
@@ -490,13 +513,19 @@ static std::atomic<uint32_t> g_fails_logged{0};
 static std::atomic<uint32_t> g_fallbacks_logged{0};
 
 void reset() {
+  vt_lock = {};
   new (&g_local_lock) std::mutex();
   g_local.clear();
   g_fails_logged = 0;
   g_fallbacks_logged = 0;
 }
 
+struct ScaleWorker;
+static std::atomic<ScaleWorker*> g_scaler{};
+
 void reset_after_fork() {
+  vt_lock = {};
+  g_scaler.store(nullptr);
   // Held, perhaps, by a thread of the parent's that is not here.
   new (&g_local_lock) std::mutex();
   g_fails_logged = 0;
@@ -575,6 +604,7 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       memcpy(reinterpret_cast<void*>(l.addr + kStRegistryId), &rid, 8);
       *reinterpret_cast<uint8_t*>(l.addr + kStDisplayable) = 1;
       word(l, kStSeed)->store(1);
+      word(l, kStSnapshot)->store(0);
       reply(p, id, l, struct_out);
       ILOG(kMissing, "IOSurface create id %u %llux%llu fmt %#x planes %u size %#llx at %#llx", id,
            (unsigned long long)p.width, (unsigned long long)p.height, p.pixel_format, p.plane_count,
@@ -616,14 +646,94 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       out[0] = ipc::kobject_port(mig::Kobj::kIoSurface, in[0]);
       return 0;
     }
-    // Properties and bookkeeping the kernel only stores: values, attachments, purgeable
-    // state, ownership, timestamps, accelerator binding, notifications.
+    case 33: {  // IOSurfaceClientSetIndexedTimestamp, 24B156
+      if (in.size() != 3 || in[1] > 4) return kIOReturnBadArgument;
+      Local l;
+      if (!local(static_cast<uint32_t>(in[0]), &l)) return kIOReturnNotFound;
+      auto* times = reinterpret_cast<uint64_t*>(l.addr + kState2);
+      __atomic_store_n(times + in[1], in[2], __ATOMIC_RELEASE);
+      return 0;
+    }
+    case 58: {  // IOSurfaceClientQueryTransactionList, 24B156
+      // No outstanding transactions are tracked by our synchronous scaler.
+      if (in.size() != 5 || out.size() < 3) return kIOReturnBadArgument;
+      Local l;
+      if (!local(static_cast<uint32_t>(in[0]), &l)) return kIOReturnNotFound;
+      out.assign(3, 0);
+      return 0;
+    }
+    // Remaining advisory properties and attachment notifications.
     case 5: case 9: case 11: case 12: case 17: case 18: case 19: case 20: case 21: case 22: case 24:
-    case 27: case 31: case 33: case 43: case 44: case 50: case 52: case 54:
+    case 27: case 31: case 43: case 44: case 50: case 52: case 54:
       return 0;
     default:
       return kIOReturnUnsupported;
   }
+}
+
+namespace {
+// The caller holds a reference to the surface. A reader that cannot obtain
+// the exact retained frame must fail rather than read an old slot.
+bool materialize(const Local& l) {
+  if (!word(l, kStSnapshot)->load()) return true;
+  shm::Hold serial(g->snapshot_lock);
+  uint64_t token, base;
+  Plane y{}, uv{};
+  {
+    shm::Hold h(g->lock);
+    Surface* s = find(l.id);
+    if (!s) return false;
+    if (!s->carplay_deferred) return true;
+    if (!s->in_ram || !s->carplay_token || s->carplay_seed != word(l, kStSeed)->load()) return false;
+    token = s->carplay_token;
+    base = s->ram_at + kStatePage;
+    y = s->p.planes[0];
+    uv = s->p.planes[1];
+  }
+  if (!gpu::carplay_materialize(token, base + y.offset, y.bytes_per_row, base + uv.offset, uv.bytes_per_row))
+    return false;
+  shm::Hold h(g->lock);
+  Surface* s = find(l.id);
+  if (!s || s->carplay_token != token) return false;
+  s->carplay_deferred = false;
+  return true;
+}
+}  // namespace
+
+bool carplay_fallback(uint64_t y) {
+  Local l{};
+  if (vt_lock.id && (!local(vt_lock.id, &l) || !materialize(l))) return false;
+  // A client can already hold a nested CV lock. Check its actual Y mapping
+  // too if there was no matching trap on this invocation.
+  if (!y || (l.id && y >= l.addr && y - l.addr < l.len)) return true;
+  {
+    std::lock_guard guard(g_local_lock);
+    l = {};
+    for (const auto& m : g_local) {
+      if (y >= m.addr + kStatePage && y - m.addr < m.len) {
+        l = m;
+        break;
+      }
+    }
+  }
+  return !l.id || materialize(l);
+}
+
+bool carplay_scope(uint64_t mode) {
+  if (mode == 1) {
+    vt_lock = {gpu::carplay_enabled(), 0};
+    return vt_lock.armed;
+  }
+  const bool ok = mode == 2 || carplay_fallback();
+  vt_lock = {};
+  return ok;
+}
+
+void carplay_encoded(uint64_t token) {
+  if (!vt_lock.id) return;
+  shm::Hold h(g->lock);
+  Surface* s = find(vt_lock.id);
+  if (s && s->carplay_token == token) s->carplay_confirmed = true;
 }
 
 uint64_t trap(uint32_t index, const uint64_t* p) {
@@ -641,6 +751,12 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
       Local l;
       if (!local(id, &l)) return static_cast<uint32_t>(kIOReturnNotFound);
       bool read_only = p[1] & 1;
+      if (index == 2) {
+        const bool special = std::exchange(vt_lock.armed, false) && read_only &&
+                             word(l, kStSnapshot)->load() && !word(l, kStOnGpu)->load();
+        if (special) vt_lock.id = id;
+        else if (!materialize(l)) return static_cast<uint32_t>(kIOReturnNotFound);
+      }
       // A surface the GPU works on in place: its pixels hold what the GPU drew once the lock
       // is given, and what a CPU writes under it the GPU reads at its next use.
       if (index == 2 && word(l, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_lock(id, read_only);
@@ -697,9 +813,35 @@ void unhold(uint32_t id) {
   drop_global(id);
 }
 
+bool ram_planes(uint64_t y, uint64_t y_bytes, uint64_t uv, uint64_t uv_bytes,
+                int* fd, uint64_t* y_at, uint64_t* uv_at) {
+  // Do not mark these CPU-produced planes as GPU-backed. The caller keeps
+  // the CVPixelBuffer locked through the encoder reply.
+  Local l{};
+  {
+    std::lock_guard guard(g_local_lock);
+    for (const auto& m : g_local) {
+      auto fits = [&](uint64_t p, uint64_t bytes) {
+        return p >= m.addr + kStatePage && p - m.addr < m.len && bytes <= m.len - (p - m.addr);
+      };
+      if (m.in_ram && fits(y, y_bytes) && fits(uv, uv_bytes)) {
+        l = m;
+        break;
+      }
+    }
+  }
+  uint64_t size;
+  if (!l.in_ram || !gpu::surface_ram(fd, &size) || l.ram_at > size || l.len > size - l.ram_at)
+    return false;
+  *y_at = l.ram_at + (y - l.addr);
+  *uv_at = l.ram_at + (uv - l.addr);
+  return true;
+}
+
 bool pages_for_gpu(uint32_t id, uint64_t base, uint64_t length, uint64_t* at, uint64_t* pages_length) {
   Local l;
-  if (!local(id, &l) || !l.in_ram || base != l.addr + kStatePage || length > l.len - kStatePage) return false;
+  if (!local(id, &l) || !l.in_ram || base != l.addr + kStatePage || length > l.len - kStatePage ||
+      !materialize(l)) return false;
   {
     shm::Hold h(g->lock);
     Surface* s = find(id);
@@ -712,9 +854,260 @@ bool pages_for_gpu(uint32_t id, uint64_t base, uint64_t length, uint64_t* at, ui
   return true;
 }
 
-void cpu_reads(uint32_t id) {
+bool cpu_reads(uint32_t id) {
   Local l;
-  if (local(id, &l) && word(l, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_lock(id, true);
+  if (!local(id, &l) || !materialize(l)) return false;
+  if (word(l, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_lock(id, true);
+  return true;
+}
+
+// Developer-only compositor preview. The reader creates a private FIFO
+// under run-as. Never block WindowServer on a slow or disconnected viewer.
+namespace {
+struct DisplayPreview {
+  std::mutex lock;
+  std::condition_variable changed;
+  std::string pending;
+  int fd = -1;
+  bool started = false;
+
+  static void* run(void* arg) {
+    auto& self = *static_cast<DisplayPreview*>(arg);
+    sigset_t blocked;
+    sigemptyset(&blocked);
+    sigaddset(&blocked, SIGPIPE);
+    pthread_sigmask(SIG_BLOCK, &blocked, nullptr);
+    std::unique_lock<std::mutex> hold(self.lock);
+    for (;;) {
+      self.changed.wait(hold, [&] { return !self.pending.empty(); });
+      std::string frame;
+      frame.swap(self.pending);
+      int pipe = self.fd;
+      hold.unlock();
+      size_t sent = 0;
+      while (sent < frame.size()) {
+        ssize_t n = write(pipe, frame.data() + sent, frame.size() - sent);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        sent += n;
+      }
+      hold.lock();
+      if (sent != frame.size()) {
+        close(self.fd);
+        self.fd = -1;
+        self.pending.clear();
+      }
+    }
+  }
+
+  void submit(const char* path, const Props& s, const uint8_t* pixels, const Props& d) {
+    std::lock_guard<std::mutex> guard(lock);
+    if (fd < 0) {
+      fd = open(path, O_WRONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+      if (fd < 0) return;
+      struct stat st{};
+      if (fstat(fd, &st) || !S_ISFIFO(st.st_mode) || st.st_uid != getuid() ||
+          (st.st_mode & 077) || fcntl(fd, F_SETFL, 0)) {
+        close(fd);
+        fd = -1;
+        return;
+      }
+    }
+    if (!started) {
+      pthread_t thread;
+      if (create_host_thread(&thread, nullptr, run, this)) { close(fd); fd = -1; return; }
+      pthread_detach(thread);
+      started = true;
+    }
+    uint32_t w = d.width / 2, h = d.height / 2;
+    pending = "P6\n" + std::to_string(w) + " " + std::to_string(h) + "\n255\n";
+    size_t pos = pending.size();
+    pending.resize(pos + w*h*3);
+    for (uint32_t j = 0; j < h; ++j) {
+      auto* row = pixels + ((2*j+1)*s.height / d.height) * s.bytes_per_row;
+      for (uint32_t i = 0; i < w; ++i) {
+        auto* p = row + 4 * (((4*i+1)*s.width) / (2*d.width));
+        pending[pos++] = p[2];
+        pending[pos++] = p[1];
+        pending[pos++] = p[0];
+      }
+    }
+    changed.notify_one();
+  }
+};
+}  // namespace
+
+// Share large frames between the calling thread and one host
+// worker. Both claim pairs of scanlines. If the worker has not woken by the
+// end of a frame, the caller can withdraw the job without waiting for it.
+struct ScaleWorker {
+  struct Job {
+    const Props& s;
+    const uint8_t* pixels;
+    const Props& d;
+    uint8_t* out;
+    const ScaleColumns columns{s, d, true};
+    std::atomic<uint32_t> next{0};
+
+    void convert() {
+      constexpr uint32_t rows = 48;
+      for (;;) {
+        const uint32_t first = next.fetch_add(rows, std::memory_order_relaxed);
+        if (first >= d.height) return;
+        scale_rows<true>(s, pixels, d, out, first, std::min<uint32_t>(first + rows, d.height), columns);
+      }
+    }
+  };
+
+  std::mutex lock;
+  std::condition_variable changed;
+  Job* pending = nullptr;
+  bool active = false, started = false, busy = false;
+
+  static void* run(void* arg) {
+    auto& w = *static_cast<ScaleWorker*>(arg);
+    std::unique_lock hold(w.lock);
+    for (;;) {
+      w.changed.wait(hold, [&] { return w.pending != nullptr; });
+      Job* job = w.pending;
+      w.active = true;
+      hold.unlock();
+      job->convert();
+      hold.lock();
+      w.active = false;
+      w.pending = nullptr;
+      w.changed.notify_one();
+    }
+  }
+
+  bool convert(Job& job) {
+    std::unique_lock hold(lock, std::try_to_lock);
+    if (!hold || busy) return false;
+    if (!started) {
+      pthread_t thread;
+      if (create_host_thread(&thread, nullptr, run, this)) return false;
+      pthread_detach(thread);
+      started = true;
+    }
+    busy = true;
+    pending = &job;
+    changed.notify_one();
+    hold.unlock();
+    job.convert();
+    hold.lock();
+    if (pending == &job && !active) pending = nullptr;
+    changed.wait(hold, [&] { return !pending; });
+    busy = false;
+    return true;
+  }
+};
+
+static void convert_display(const Props& s, const uint8_t* pixels, const Props& d, uint8_t* out) {
+  if (d.width * d.height >= 1280 * 720) {
+    auto* worker = g_scaler.load();
+    if (!worker) {
+      auto* candidate = new ScaleWorker;
+      if (g_scaler.compare_exchange_strong(worker, candidate)) worker = candidate;
+      else delete candidate;
+    }
+    ScaleWorker::Job job{s, pixels, d, out};
+    if (worker->convert(job)) return;
+  }
+  scale_bgra_420f(s, pixels, d, out);
+}
+
+// Only snapshot native-size frames. A guest requesting smart scaling must
+// keep the original resampling path.
+bool carplay_pair(uint32_t src, uint32_t dst, bool& defer) {
+  if (src == dst) return false;
+  shm::Hold h(g->lock);
+  Surface *s = find(src), *d = find(dst);
+  if (!s || !d || s->p.width != 1920 || s->p.height != 1080 || s->p.offset ||
+      d->p.width != 1920 || d->p.height != 1080 || !can_scale(s->p, d->p)) return false;
+  defer = d->in_ram && d->carplay_confirmed && !d->on_gpu && !getenv("IDROID_DISPLAY_PREVIEW");
+  return true;
+}
+
+uint64_t carplay_token(uint64_t y, uint64_t uv, uint64_t ys, uint64_t uvs) {
+  // The scaler and VT can map the same IOSurface at unrelated addresses.
+  // VT holds the image locked, so this mapping stays live through the call.
+  Local l{};
+  {
+    std::lock_guard guard(g_local_lock);
+    for (const auto& m : g_local) {
+      if (y >= m.addr + kStatePage && y - m.addr < m.len) {
+        l = m;
+        break;
+      }
+    }
+  }
+  if (!l.id) return 0;
+  shm::Hold h(g->lock);
+  Surface* s = find(l.id);
+  if (!s || !s->carplay_token || s->carplay_seed != word(l, kStSeed)->load())
+    return 0;
+  const auto& planes = s->p.planes;
+  const auto base = l.addr + kStatePage;
+  if (y != base + planes[0].offset || uv != base + planes[1].offset ||
+      ys != planes[0].bytes_per_row || uvs != planes[1].bytes_per_row) return 0;
+  // A repeated submission of an unchanged IOSurface has its own timestamp
+  // and must be encoded again. The host holds the snapshot until Forget,
+  // so it is safe to reuse the image (never the encoded reference frame).
+  return s->carplay_token;
+}
+
+// A full-frame overwrite supersedes the previous snapshot without reading
+// it. Retain the new one even after encode until a later overwrite or drop.
+bool scale_display(uint32_t src, uint32_t dst, bool source_synchronized, uint64_t token,
+                   bool defer, uint64_t* retired) {
+  if (retired) *retired = 0;
+  if (defer && !token) return false;
+  Props s{}, d{};
+  void *a, *b;
+  if (src == dst || !hold(src, &s, &a)) return false;
+  if (!hold(dst, &d, &b)) { unhold(src); return false; }
+  Local l{};
+  bool ok = can_scale(s, d) && local(dst, &l) && (source_synchronized || cpu_reads(src));
+  uint64_t old = 0;
+  if (ok) {
+    {
+      // Report resolution changes even when per-frame tracing is off.
+      static std::atomic<uint64_t> previous{};
+      const uint64_t layout = (s.width << 48) | (s.height << 32) | (d.width << 16) | d.height;
+      if (previous.exchange(layout) != layout)
+        logf("screen layout %ux%u -> %ux%u", unsigned(s.width), unsigned(s.height),
+             unsigned(d.width), unsigned(d.height));
+    }
+    const auto* pixels = static_cast<const uint8_t*>(a);
+    shm::Hold serial(g->snapshot_lock);
+    if (!defer) {
+      if (word(l, kStOnGpu)->load()) gpu::surface_lock(dst, false);
+      convert_display(s, pixels, d, static_cast<uint8_t*>(b));
+    } else {
+      static std::atomic<bool> noted{};
+      if (!noted.exchange(true)) logf("screen: deferred NV12, GPU snapshot retained");
+    }
+    const uint32_t seed = word(l, kStSeed)->fetch_add(1) + 1;
+    if (token || word(l, kStSnapshot)->load()) {
+      shm::Hold h(g->lock);
+      if (Surface* target = find(dst)) {
+        old = std::exchange(target->carplay_token, token);
+        target->carplay_seed = seed;
+        target->carplay_deferred = defer;
+        word(l, kStSnapshot)->store(token != 0);
+      }
+    }
+    const char* preview = getenv("IDROID_DISPLAY_PREVIEW");
+    if (!defer && preview && d.width <= 2560 && d.height <= 1440 && !strcmp(g_exe_path, "/usr/libexec/backboardd")) {
+      static auto* viewer = new DisplayPreview;
+      viewer->submit(preview, s, pixels, d);
+    }
+  }
+  if (retired) *retired = old;
+  else gpu::carplay_forget(old);
+  unhold(dst);
+  unhold(src);
+  return ok;
 }
 
 }  // namespace idroid::iosurface

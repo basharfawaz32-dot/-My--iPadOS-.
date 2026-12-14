@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // BSD system calls.
+#include <arpa/inet.h>
 #include <dirent.h>
 #include <fcntl.h>
 #include <linux/futex.h>
 #include <netinet/in.h>
+#include <linux/tcp.h>
 #include <signal.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -30,6 +32,7 @@
 #include "bsd_aio.h"
 #include "bsd_lock.h"
 #include "bsd_fd.h"
+#include "vt_bridge.h"
 #include "commpage.h"
 #include "fileport.h"
 #include "hostlink.h"
@@ -83,6 +86,32 @@ T* gp(uint64_t addr) { return reinterpret_cast<T*>(addr); }
 const char* gstr(uint64_t addr) { return reinterpret_cast<const char*>(addr); }
 
 Sys host(long r) { return r < 0 ? Sys::fail(d::err(errno)) : Sys::ok(static_cast<uint64_t>(r)); }
+
+// --log frames only. A successful writev queues bytes, it does not mean they
+// have reached the receiver. Sample after enqueue, at most twice per second
+// across the process's send threads. outq includes unacknowledged bytes of the
+// current frame; notsent is the subset the transport has not yet sent.
+void screen_tcp_sample(int fd, int64_t now_us) {
+  static std::atomic<int64_t> next{};
+  auto due = next.load(std::memory_order_relaxed);
+  if (now_us < due || !next.compare_exchange_strong(due, now_us + 500000, std::memory_order_relaxed))
+    return;
+  const int saved = errno;
+  tcp_info info{};
+  socklen_t size = sizeof info;
+  if (!getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &size) &&
+      size >= offsetof(tcp_info, tcpi_total_retrans) + sizeof info.tcpi_total_retrans) {
+    const long long notsent = size >= offsetof(tcp_info, tcpi_notsent_bytes) + sizeof info.tcpi_notsent_bytes
+                                ? static_cast<long long>(info.tcpi_notsent_bytes) : -1;
+    int queued = -1, nodelay = -1;
+    if (ioctl(fd, TIOCOUTQ, &queued)) queued = -1;
+    size = sizeof nodelay;
+    if (getsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, &size)) nodelay = -1;
+    logf("screen tcp us %lld fd=%d outq=%d notsent=%lld rtt_us=%u total_retrans=%u nodelay=%d",
+         static_cast<long long>(now_us), fd, queued, notsent, info.tcpi_rtt, info.tcpi_total_retrans, nodelay);
+  }
+  errno = saved;
+}
 
 
 // Guest path of an open directory fd (for *at calls): the host path minus the root.
@@ -1281,6 +1310,19 @@ static Sys transfer(int fd, bool write, Sys result, uint64_t darwin_peer = 0, ui
 
 Sys bsd(Ctx& c, int n, const uint64_t* a) {
   switch (n) {
+    // Private screen encoder ABI for guest/vt_bridge.c. Nonzero asks the
+    // caller to use its normal VideoToolbox compression session.
+    case 0x7f10: {
+      if (!log_on(Log::kFrames)) return Sys::ok(idroid::vt::bridge(a));
+      timespec begin{}, end{};
+      clock_gettime(CLOCK_MONOTONIC, &begin);
+      auto result = idroid::vt::bridge(a);
+      clock_gettime(CLOCK_MONOTONIC, &end);
+      logf("screen vt us %lld %lld %llu", begin.tv_sec * 1000000LL + begin.tv_nsec / 1000,
+           (end.tv_sec - begin.tv_sec) * 1000000LL + (end.tv_nsec - begin.tv_nsec) / 1000,
+           (unsigned long long)a[0]);
+      return Sys::ok(result);
+    }
     case B_exit: do_exit(static_cast<int>(a[0]));
     case B_read: case B_read_nocancel: {
       ssize_t r = read(static_cast<int>(a[0]), gp<void>(a[1]), a[2]);
@@ -1377,6 +1419,15 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       long r = writev(static_cast<int>(a[0]), gp<iovec>(a[1]), static_cast<int>(a[2]));
       if (r < 0 && net_lo_reconnect(static_cast<int>(a[0])))
         r = writev(static_cast<int>(a[0]), gp<iovec>(a[1]), static_cast<int>(a[2]));
+      if (r >= 128 && log_on(Log::kFrames) && a[2] && strstr(g_exe_path, "/airplayd")) {
+        const auto& hdr = gp<iovec>(a[1])[0];
+        if (hdr.iov_len == 128 && static_cast<const uint8_t*>(hdr.iov_base)[4] <= 1) {
+          timespec t{};
+          clock_gettime(CLOCK_MONOTONIC, &t);
+          logf("screen send us %lld %ld", t.tv_sec * 1000000LL + t.tv_nsec / 1000, r);
+          screen_tcp_sample(static_cast<int>(a[0]), t.tv_sec * 1000000LL + t.tv_nsec / 1000);
+        }
+      }
       return transfer(a[0], true, host(r));
     }
     case B_guarded_close_np:
