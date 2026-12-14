@@ -354,11 +354,15 @@ See [docs/gpu/in-place-attachment-reads.md](../docs/gpu/in-place-attachment-read
 the full root-cause breakdown, standalone Vulkan reproducer table, compatibility
 invariants, and performance analysis.
 
-On devices without rasterization ordering, eligible single-sample triangle-list
-draws that use `[[color(n)]]` restart the render pass once before the first
-triangle. An in-pass barrier lets in-place reads see earlier triangles' writes.
-The workaround skips draws with visibility results and
-non-indexed draws whose vertex shader reads draw bases.
+On devices without rasterization ordering, eligible single-sample draws that use
+`[[color(n)]]` restart the render pass once, then draw one instance at a time and, in a
+triangle list, one triangle at a time. An in-pass barrier lets in-place reads see earlier
+instances' and triangles' writes. Core Animation clears, fills and blits a path's
+coverage with instanced strips that read it in place; drawn whole, their instances race,
+and the magnifying glass of a Liquid Glass search field vanishes from whole frames. The
+workaround skips draws with visibility results, non-indexed draws whose vertex shader
+reads draw bases, and instanced draws whose vertex shader reads draw bases or whose
+vertex buffers step by other than one instance.
 
 ## What does not work yet
 
