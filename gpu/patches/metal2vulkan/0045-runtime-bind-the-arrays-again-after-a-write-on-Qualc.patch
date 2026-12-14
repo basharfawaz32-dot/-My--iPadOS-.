@@ -24,18 +24,20 @@ the draw shows it its texture.
 
 Arrays counts the writes of sets 1 and 2 (Arrays::writes). On a device of
 VK_DRIVER_ID_QUALCOMM_PROPRIETARY (Core::rebinds_arrays) a command buffer
-keeps the count its bind of set 1 saw at each bind point and binds set 1
-again before a draw or a compute pipeline bind that finds another, and
-set 2 before the next pipeline that reads it. Other devices bind once, as
-before.
+keeps the count its bind of each set saw at each bind point: it binds
+set 1 again before a draw or a compute pipeline bind that finds another,
+and set 2 where a pipeline that reads it finds another (bind_planes, which
+a YCbCr load draw reaches before its pipeline's bind). Other devices bind
+once, as before.
 
 Upstream-Status: Pending
 Signed-off-by: girlyoulookthebest <36124063+girlyoulookthebest@users.noreply.github.com>
 ---
- crates/metal2vulkan-runtime/src/arrays.rs  | 28 +++++++++++++++++-
- crates/metal2vulkan-runtime/src/command.rs | 34 +++++++++++++++++++---
- crates/metal2vulkan-runtime/src/device.rs  | 11 +++++++
- 3 files changed, 68 insertions(+), 5 deletions(-)
+ crates/metal2vulkan-runtime/src/arrays.rs     | 28 +++++++++++-
+ crates/metal2vulkan-runtime/src/command.rs    | 45 ++++++++++++++++---
+ crates/metal2vulkan-runtime/src/device.rs     | 11 +++++
+ .../src/render_encoder.rs                     |  4 +-
+ 4 files changed, 79 insertions(+), 9 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/arrays.rs b/crates/metal2vulkan-runtime/src/arrays.rs
 index 88e862d7c883b81875d712f5ef45162be4ee185c..edfc4a72fdfe828f5d21a020fe9a9533aa55c428 100644
@@ -151,10 +153,10 @@ index 88e862d7c883b81875d712f5ef45162be4ee185c..edfc4a72fdfe828f5d21a020fe9a9533
              samplers: Mutex::new(
                  vec![[plain, compare, plain]; SAMPLER_ELEMENTS as usize].into_boxed_slice(),
 diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
-index efed333915904edb19c91e3dd50bf3b9b8b34df8..7cd67bf80f2135aeaff9c79f53095b0a68704035 100644
+index efed333915904edb19c91e3dd50bf3b9b8b34df8..cdbbf49c107a31b9768c350e9247b27529a2eb20 100644
 --- a/crates/metal2vulkan-runtime/src/command.rs
 +++ b/crates/metal2vulkan-runtime/src/command.rs
-@@ -280,6 +280,10 @@ pub(crate) struct Building {
+@@ -280,6 +280,14 @@ pub(crate) struct Building {
      /// Whether the current segment's command buffer has set 2, the second-plane array, bound at
      /// the compute and at the graphics bind point ([`bind_planes`](Self::bind_planes)).
      planes: [bool; 2],
@@ -162,18 +164,23 @@ index efed333915904edb19c91e3dd50bf3b9b8b34df8..7cd67bf80f2135aeaff9c79f53095b0a
 +    /// buffer last bound set 1 at the compute and at the graphics bind point, on a device that
 +    /// binds the sets again after a write (`Core::rebinds_arrays`).
 +    arrays_at: [u64; 2],
++    /// The same count as it last bound set 2 at each bind point
++    /// ([`bind_planes`](Self::bind_planes)): its own, so that a bind of one set leaves the
++    /// other's owed.
++    planes_at: [u64; 2],
      /// The push constant bytes the current segment's command buffer holds.
      pushed: Pushed,
      /// The current segment wrote memory the host may read: its end barrier reaches the host.
-@@ -554,6 +558,7 @@ impl CommandBuffer {
+@@ -554,6 +562,8 @@ impl CommandBuffer {
                          views: crate::bound::Held::default(),
                          drawn: None,
                          planes: [false; 2],
 +                        arrays_at: [0; 2],
++                        planes_at: [0; 2],
                          pushed: Pushed::default(),
                          host_written: false,
                          vertex: Vec::new(),
-@@ -1614,7 +1619,7 @@ impl Building {
+@@ -1614,7 +1624,7 @@ impl Building {
          // SAFETY: by the caller; the layout and set 1 are the device's, set 1 of that layout and
          // update-after-bind.
          unsafe {
@@ -182,16 +189,38 @@ index efed333915904edb19c91e3dd50bf3b9b8b34df8..7cd67bf80f2135aeaff9c79f53095b0a
                  core.device.cmd_bind_descriptor_sets(
                      command,
                      vk::PipelineBindPoint::COMPUTE,
-@@ -1712,11 +1717,32 @@ impl Building {
+@@ -1656,7 +1666,12 @@ impl Building {
+         point: vk::PipelineBindPoint,
+     ) -> Result<bool, Error> {
+         let at = usize::from(point == vk::PipelineBindPoint::GRAPHICS);
+-        if self.planes[at] {
++        // Bound again where an element was written since it was bound here, on a device whose
++        // commands do not see the write (`Core::rebinds_arrays`). The count is read before the
++        // bind is recorded, so a write beside the bind is found again.
++        let writes = core.arrays.writes();
++        let written = core.rebinds_arrays && self.planes_at[at] != writes;
++        if self.planes[at] && !written {
+             return Ok(false);
+         }
+         // SAFETY: the device is the set's.
+@@ -1673,6 +1688,7 @@ impl Building {
+             (core.device).cmd_bind_descriptor_sets(command, point, layout, 2, &[set], &[]);
+         }
+         self.planes[at] = true;
++        self.planes_at[at] = writes;
+         Ok(true)
+     }
+ 
+@@ -1712,11 +1728,28 @@ impl Building {
          Ok(())
      }
  
 +    /// Whether the arrays' elements were written since the current segment's command buffer bound
 +    /// set 1 at the compute (`at` 0) or the graphics (`at` 1) bind point, on a device whose
 +    /// commands do not see such a write (`Core::rebinds_arrays`): the caller binds set 1 there
-+    /// again, and set 2 is bound again before the next pipeline that reads it. It keeps the count
-+    /// it found, read before the bind is recorded, so a write beside the bind is found again.
-+    /// False on every other device.
++    /// again. Set 2 keeps a count of its own ([`bind_planes`](Self::bind_planes)). It keeps the
++    /// count it found, read before the bind is recorded, so a write beside the bind is found
++    /// again. False on every other device.
 +    fn arrays_written(&mut self, core: &Core, at: usize) -> bool {
 +        if !core.rebinds_arrays {
 +            return false;
@@ -199,22 +228,19 @@ index efed333915904edb19c91e3dd50bf3b9b8b34df8..7cd67bf80f2135aeaff9c79f53095b0a
 +        let writes = core.arrays.writes();
 +        let written = self.arrays_at[at] != writes;
 +        self.arrays_at[at] = writes;
-+        if written {
-+            self.planes[at] = false;
-+        }
 +        written
 +    }
 +
      /// Whether the graphics pipeline `pipeline` needs binding in the current command buffer, and
 -    /// whether it is the command buffer's first, before which set 1 is bound at the graphics bind
 -    /// point; it is bound from now.
+-    pub(crate) fn bind_graphics(&mut self, pipeline: vk::Pipeline) -> (bool, bool) {
+-        let first = self.drawn.is_none();
 +    /// whether set 1 is bound at the graphics bind point before it: before the command buffer's
 +    /// first, and before one recorded after the arrays were written where the device's commands
 +    /// do not see the write ([`arrays_written`](Self::arrays_written)); it is bound from now.
-     pub(crate) fn bind_graphics(&mut self, pipeline: vk::Pipeline) -> (bool, bool) {
--        let first = self.drawn.is_none();
-+        let core = Arc::clone(self.device.core());
-+        let first = self.drawn.is_none() | self.arrays_written(&core, 1);
++    pub(crate) fn bind_graphics(&mut self, core: &Core, pipeline: vk::Pipeline) -> (bool, bool) {
++        let first = self.drawn.is_none() | self.arrays_written(core, 1);
          let needed = self.drawn != Some(pipeline);
          self.drawn = Some(pipeline);
          (needed, first)
@@ -254,3 +280,25 @@ index 6cad80180f15db3b90f488c1b6744bf5f3076a07..11896ca6dd878cecac5b3f10bac58697
              counters,
              ticks,
              calibrated,
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 0fa0ca53867fc0c32ee4db26571bea80d1ce466a..a85112000bb494139250344599ebc5dc11555015 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1486,7 +1486,7 @@ unsafe fn record_ycbcr_draw(
+         .render_area(area)
+         .layer_count(1)
+         .color_attachments(attachments);
+-    let (bind, first) = building.bind_graphics(pipeline);
++    let (bind, first) = building.bind_graphics(core, pipeline);
+     // SAFETY: caller's contract.
+     unsafe {
+         device.cmd_begin_rendering(command, &info);
+@@ -4263,7 +4263,7 @@ impl RenderCommandEncoder {
+         }
+         self.wrote |= writes_memory;
+         (self.drew, self.pass_drew) = (true, true);
+-        let (bind, first) = building.bind_graphics(pipeline);
++        let (bind, first) = building.bind_graphics(&self.core, pipeline);
+         // Set 2 before the first draw of the command buffer whose pipeline reads it.
+         if planes {
+             let point = vk::PipelineBindPoint::GRAPHICS;
