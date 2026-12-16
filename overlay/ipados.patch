@@ -1,0 +1,414 @@
+diff --git a/.github/workflows/sync-upstream.yml b/.github/workflows/sync-upstream.yml
+new file mode 100644
+index 0000000..4efd713
+--- /dev/null
++++ b/.github/workflows/sync-upstream.yml
+@@ -0,0 +1,86 @@
++# Brings in the latest release of the upstream project (tiann/iDroid): the repository's files
++# become upstream's release plus this project's changes (overlay/ipados.patch), as one new commit
++# tagged with the release's name. The tag starts apk.yml, which builds and releases the APK signed
++# with this repository's key, so the app offers it as an update over the one installed.
++# Run it from Actions > Sync upstream > Run workflow. To run it by itself every 6 hours, remove the
++# two "#" below. Needs the secret SYNC_TOKEN: a personal access token with "repo" and "workflow"
++# scopes (upstream's releases change files under .github/workflows, which the default token cannot).
++# If upstream changed the lines this project changed, nothing is pushed and an issue lists why.
++name: Sync upstream
++
++on:
++  workflow_dispatch:
++  # schedule:
++  #   - cron: '23 */6 * * *'
++
++permissions:
++  contents: write
++  issues: write
++
++concurrency:
++  group: sync-upstream
++  cancel-in-progress: false
++
++jobs:
++  sync:
++    if: github.repository != 'tiann/iDroid'
++    runs-on: ubuntu-latest
++    timeout-minutes: 20
++    steps:
++      - name: Token
++        env:
++          T: ${{ secrets.SYNC_TOKEN }}
++        run: |
++          [ -n "$T" ] || { echo "::error::add the secret SYNC_TOKEN (a personal access token, scopes repo and workflow)"; exit 1; }
++      - uses: actions/checkout@v4
++        with:
++          fetch-depth: 0
++          token: ${{ secrets.SYNC_TOKEN }}
++      - name: Update to the latest upstream release
++        env:
++          GH_TOKEN: ${{ github.token }}
++          BRANCH: ${{ github.event.repository.default_branch }}
++        run: |
++          set -e
++          git config user.name "iPadOS sync"
++          git config user.email "sync@users.noreply.github.com"
++          UP=https://github.com/tiann/iDroid.git
++          TAG=$(git ls-remote --tags --refs "$UP" 'v*' | sed 's#.*refs/tags/##' \
++                | grep -E '^v[0-9]+(\.[0-9]+)*$' | sort -V | tail -1)
++          [ -n "$TAG" ] || { echo "no upstream release"; exit 0; }
++          CUR=$(cat overlay/UPSTREAM_VERSION 2>/dev/null || echo v0)
++          echo "upstream: $TAG, here: $CUR"
++          if [ "$CUR" = "$TAG" ] || [ "$(printf '%s\n%s\n' "$CUR" "$TAG" | sort -V | tail -1)" != "$TAG" ]; then
++            echo "already up to date"; exit 0
++          fi
++          rm -rf /tmp/up /tmp/keep && mkdir /tmp/keep
++          cp overlay/ipados.patch /tmp/keep/
++          git clone -q --depth 1 --branch "$TAG" "$UP" /tmp/up
++          rm -rf /tmp/up/.git
++          cd /tmp/up
++          if ! git apply --check /tmp/keep/ipados.patch 2> /tmp/keep/err.txt; then
++            cd "$GITHUB_WORKSPACE"
++            {
++              echo "overlay/ipados.patch no longer applies to upstream $TAG:"
++              echo
++              echo '```'
++              head -c 3000 /tmp/keep/err.txt
++              echo '```'
++              echo
++              echo "The changes in overlay/ipados.patch must be redone on $TAG."
++            } > /tmp/keep/body.md
++            gh issue create --title "Upstream $TAG does not fit the iPadOS changes" --body-file /tmp/keep/body.md || true
++            exit 1
++          fi
++          git apply /tmp/keep/ipados.patch
++          cd "$GITHUB_WORKSPACE"
++          git rm -rq --quiet .
++          cp -a /tmp/up/. .
++          mkdir -p overlay
++          cp /tmp/keep/ipados.patch overlay/ipados.patch
++          echo "$TAG" > overlay/UPSTREAM_VERSION
++          git add -A
++          git commit -q -m "Update to upstream $TAG"
++          git tag -f "$TAG"
++          git push origin "HEAD:$BRANCH"
++          git push -f origin "refs/tags/$TAG"
+diff --git a/app/res/anim/ios_close_enter.xml b/app/res/anim/ios_close_enter.xml
+new file mode 100644
+index 0000000..f5a09d3
+--- /dev/null
++++ b/app/res/anim/ios_close_enter.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<set xmlns:android="http://schemas.android.com/apk/res/android">
++    <alpha
++        android:fromAlpha="1.0" android:toAlpha="1.0"
++        android:duration="280" />
++</set>
+diff --git a/app/res/anim/ios_close_exit.xml b/app/res/anim/ios_close_exit.xml
+new file mode 100644
+index 0000000..6f36661
+--- /dev/null
++++ b/app/res/anim/ios_close_exit.xml
+@@ -0,0 +1,15 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- iPadOS-style app close: the window shrinks toward the middle while fading out. -->
++<set xmlns:android="http://schemas.android.com/apk/res/android"
++    android:shareInterpolator="false">
++    <scale
++        android:fromXScale="1.0" android:toXScale="0.88"
++        android:fromYScale="1.0" android:toYScale="0.88"
++        android:pivotX="50%" android:pivotY="50%"
++        android:interpolator="@android:interpolator/accelerate_cubic"
++        android:duration="280" />
++    <alpha
++        android:fromAlpha="1.0" android:toAlpha="0.0"
++        android:interpolator="@android:interpolator/accelerate_quad"
++        android:duration="280" />
++</set>
+diff --git a/app/res/anim/ios_open_enter.xml b/app/res/anim/ios_open_enter.xml
+new file mode 100644
+index 0000000..9277517
+--- /dev/null
++++ b/app/res/anim/ios_open_enter.xml
+@@ -0,0 +1,15 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- iPadOS-style app open: the window grows from the middle of the screen while fading in. -->
++<set xmlns:android="http://schemas.android.com/apk/res/android"
++    android:shareInterpolator="false">
++    <scale
++        android:fromXScale="0.88" android:toXScale="1.0"
++        android:fromYScale="0.88" android:toYScale="1.0"
++        android:pivotX="50%" android:pivotY="50%"
++        android:interpolator="@android:interpolator/decelerate_cubic"
++        android:duration="320" />
++    <alpha
++        android:fromAlpha="0.0" android:toAlpha="1.0"
++        android:interpolator="@android:interpolator/decelerate_quad"
++        android:duration="220" />
++</set>
+diff --git a/app/res/anim/ios_open_exit.xml b/app/res/anim/ios_open_exit.xml
+new file mode 100644
+index 0000000..599361e
+--- /dev/null
++++ b/app/res/anim/ios_open_exit.xml
+@@ -0,0 +1,7 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- What was behind stays still while the new window opens over it. -->
++<set xmlns:android="http://schemas.android.com/apk/res/android">
++    <alpha
++        android:fromAlpha="1.0" android:toAlpha="1.0"
++        android:duration="320" />
++</set>
+diff --git a/app/src/dev/idroid/custom/bridge/.gitkeep b/app/src/dev/idroid/custom/bridge/.gitkeep
+new file mode 100644
+index 0000000..8b13789
+--- /dev/null
++++ b/app/src/dev/idroid/custom/bridge/.gitkeep
+@@ -0,0 +1 @@
++
+diff --git a/app/src/dev/idroid/custom/bridge/BridgeServer.java b/app/src/dev/idroid/custom/bridge/BridgeServer.java
+new file mode 100644
+index 0000000..10e0783
+--- /dev/null
++++ b/app/src/dev/idroid/custom/bridge/BridgeServer.java
+@@ -0,0 +1,102 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// Step 1 test piece: a loopback server inside the Android app.
++// A stub iPadOS app connects, sends one line with an Android package name,
++// and this server launches that Android app.
++package dev.idroid.custom.bridge;
++
++import android.content.Context;
++import android.content.Intent;
++import android.util.Log;
++
++import java.io.BufferedReader;
++import java.io.IOException;
++import java.io.InputStreamReader;
++import java.io.OutputStream;
++import java.net.InetAddress;
++import java.net.ServerSocket;
++import java.net.Socket;
++import java.nio.charset.StandardCharsets;
++import java.util.regex.Pattern;
++
++public final class BridgeServer {
++    private static final String TAG = "IDBridge";
++    public static final int PORT = 27050;
++    private static final Pattern PKG = Pattern.compile("^[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)+$");
++
++    private static BridgeServer instance;
++
++    private final Context app;
++    private volatile boolean running = true;
++    private ServerSocket server;
++
++    /** Call once from the app's startup (Application.onCreate or the main activity). */
++    public static synchronized void start(Context ctx) {
++        if (instance != null) return;
++        instance = new BridgeServer(ctx.getApplicationContext());
++        instance.begin();
++    }
++
++    private BridgeServer(Context app) {
++        this.app = app;
++    }
++
++    private void begin() {
++        Thread t = new Thread(this::acceptLoop, "idbridge-accept");
++        t.setDaemon(true);
++        t.start();
++    }
++
++    private void acceptLoop() {
++        try {
++            // Loopback only: nothing outside the device can connect.
++            server = new ServerSocket(PORT, 8, InetAddress.getByName("127.0.0.1"));
++            Log.i(TAG, "listening on 127.0.0.1:" + PORT);
++            while (running) {
++                Socket s = server.accept();
++                Thread h = new Thread(() -> handle(s), "idbridge-client");
++                h.setDaemon(true);
++                h.start();
++            }
++        } catch (IOException e) {
++            Log.e(TAG, "server stopped", e);
++        }
++    }
++
++    private void handle(Socket s) {
++        try (Socket sock = s) {
++            sock.setSoTimeout(3000);
++            BufferedReader in = new BufferedReader(
++                    new InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8));
++            String line = in.readLine();
++            String reply = launch(line == null ? "" : line.trim()) ? "OK\n" : "ERR\n";
++            OutputStream out = sock.getOutputStream();
++            out.write(reply.getBytes(StandardCharsets.UTF_8));
++            out.flush();
++        } catch (IOException e) {
++            Log.w(TAG, "client error", e);
++        }
++    }
++
++    private boolean launch(String pkg) {
++        // Any app on the phone can reach loopback, so only accept a plausible
++        // package name that is installed and has a launcher activity.
++        if (!PKG.matcher(pkg).matches()) {
++            Log.w(TAG, "rejected: " + pkg);
++            return false;
++        }
++        Intent i = app.getPackageManager().getLaunchIntentForPackage(pkg);
++        if (i == null) {
++            Log.w(TAG, "no launch intent for " + pkg);
++            return false;
++        }
++        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
++        try {
++            app.startActivity(i);
++            Log.i(TAG, "launched " + pkg);
++            return true;
++        } catch (RuntimeException e) {
++            Log.e(TAG, "launch failed for " + pkg, e);
++            return false;
++        }
++    }
++}
+diff --git a/app/src/dev/idroid/panel/MainActivity.java b/app/src/dev/idroid/panel/MainActivity.java
+index 1974506..a489336 100644
+--- a/app/src/dev/idroid/panel/MainActivity.java
++++ b/app/src/dev/idroid/panel/MainActivity.java
+@@ -193,6 +193,7 @@ public final class MainActivity extends Activity {
+             });
+         };
+         Kernel.onEnd = end;
++        iosTransitions();  // opens and closes like an iPadOS app
+         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+         // The whole screen, under the system bars and around a camera cutout, as the
+         // phone's own panel goes around its.
+@@ -611,6 +612,18 @@ public final class MainActivity extends Activity {
+         catch (java.io.IOException e) { android.util.Log.w("iDroidCamera", "Cannot serve camera", e); }
+     }
+ 
++    /** The window grows from the middle when it opens and shrinks into it when it closes, as an iPadOS app does. */
++    @SuppressWarnings("deprecation")
++    private void iosTransitions() {
++        if (!Device.current(this).ios()) return;
++        if (Build.VERSION.SDK_INT >= 34) {
++            overrideActivityTransition(OVERRIDE_TRANSITION_OPEN, R.anim.ios_open_enter, R.anim.ios_open_exit);
++            overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, R.anim.ios_close_enter, R.anim.ios_close_exit);
++        } else {
++            overridePendingTransition(R.anim.ios_open_enter, R.anim.ios_open_exit);
++        }
++    }
++
+     /** The window's orientation from what the orientation lock is now (any thread). */
+     private void syncRequestedOrientation() {
+         if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
+diff --git a/bridge-stub/main.m b/bridge-stub/main.m
+new file mode 100644
+index 0000000..5729164
+--- /dev/null
++++ b/bridge-stub/main.m
+@@ -0,0 +1,73 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// Step 1 test piece: a stub iPadOS app standing in for one Android app.
++// Info.plist must carry the key IDAndroidPackage (e.g. "com.roblox.client").
++// Build with the iOS SDK for arm64e, like the other guest programs.
++#import <UIKit/UIKit.h>
++#include <arpa/inet.h>
++#include <netinet/in.h>
++#include <sys/socket.h>
++#include <unistd.h>
++
++#define BRIDGE_PORT 27050
++
++// Sends "<package>\n" to the Android app's bridge and returns YES on "OK".
++static BOOL SendLaunch(NSString *pkg) {
++    if (pkg.length == 0) return NO;
++    int fd = socket(AF_INET, SOCK_STREAM, 0);
++    if (fd < 0) return NO;
++
++    struct timeval tv = {3, 0};
++    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
++    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
++
++    struct sockaddr_in addr = {0};
++    addr.sin_family = AF_INET;
++    addr.sin_port = htons(BRIDGE_PORT);
++    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
++
++    BOOL ok = NO;
++    if (connect(fd, (struct sockaddr *)&addr, sizeof addr) == 0) {
++        NSString *msg = [pkg stringByAppendingString:@"\n"];
++        const char *c = msg.UTF8String;
++        if (write(fd, c, strlen(c)) > 0) {
++            char buf[8] = {0};
++            ssize_t n = read(fd, buf, sizeof buf - 1);
++            ok = (n >= 2 && buf[0] == 'O' && buf[1] == 'K');
++        }
++    }
++    close(fd);
++    return ok;
++}
++
++@interface StubDelegate : UIResponder <UIApplicationDelegate>
++@property(strong, nonatomic) UIWindow *window;
++@end
++
++@implementation StubDelegate
++
++- (BOOL)application:(UIApplication *)application
++    didFinishLaunchingWithOptions:(NSDictionary *)options {
++    self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
++    UIViewController *vc = [UIViewController new];
++    vc.view.backgroundColor = UIColor.blackColor;
++    self.window.rootViewController = vc;
++    [self.window makeKeyAndVisible];
++    return YES;
++}
++
++// Runs on first launch and every time the icon is tapped again.
++- (void)applicationDidBecomeActive:(UIApplication *)application {
++    NSString *pkg = NSBundle.mainBundle.infoDictionary[@"IDAndroidPackage"];
++    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
++        BOOL ok = SendLaunch(pkg);
++        NSLog(@"[idbridge] launch %@ -> %@", pkg, ok ? @"OK" : @"FAILED");
++    });
++}
++
++@end
++
++int main(int argc, char *argv[]) {
++    @autoreleasepool {
++        return UIApplicationMain(argc, argv, nil, NSStringFromClass([StubDelegate class]));
++    }
++}
+diff --git a/scripts/build-apk.sh b/scripts/build-apk.sh
+index 8917b64..f242132 100755
+--- a/scripts/build-apk.sh
++++ b/scripts/build-apk.sh
+@@ -39,6 +39,11 @@ D8="$(tool "$BT/d8")"
+ APKSIGNER="$(tool "$BT/apksigner")"
+ # The zip of the APK's entries; without it nothing can be added to base.apk.
+ command -v zip >/dev/null || { echo "build-apk.sh: no zip: it packs the APK (install zip, or zip.exe on Windows)"; exit 1; }
++# A build in GitHub Actions offers the updates of the repository it runs in, not the upstream's:
++# its APK is signed with that repository's key, which only it can update.
++if [ -n "$GITHUB_REPOSITORY" ]; then
++  sed -i "s#\"tiann/iDroid\"#\"$GITHUB_REPOSITORY\"#" app/src/dev/idroid/panel/UpdateCheck.java
++fi
+ rm -rf "$O" && mkdir -p "$O/classes" "$O/dex" "$O/gen"
+ "$BT/aapt2" compile --dir app/res -o "$O/res.zip"
+ "$BT/aapt2" link --debug-mode -o "$O/base.apk" -I "$JAR" --manifest app/AndroidManifest.xml --java "$O/gen" \
+@@ -177,6 +182,13 @@ if [ -f build/guest-dns/idroid-dns-mac ]; then
+ else
+   echo "build-apk.sh: no build/guest-dns/idroid-dns-mac"
+ fi
++# Compile the iPadOS Android-Bridge Stub binary if present
++if [ -f bridge-stub/main.m ] && command -v xcrun >/dev/null 2>&1; then
++  mkdir -p "$O/assets/bridge-stub"
++  xcrun --sdk iphoneos clang -arch arm64 -O2 -fobjc-arc -framework UIKit -framework Foundation \
++    bridge-stub/main.m -o "$O/assets/bridge-stub/bridge-stub"
++  (cd "$O" && zip -q -r base.apk assets/bridge-stub)
++fi
+ if [ -d build/guest-installer/share ]; then
+   mkdir -p "$O/assets/share"
+   cp -R build/guest-installer/share/Payload "$O/assets/share/"
