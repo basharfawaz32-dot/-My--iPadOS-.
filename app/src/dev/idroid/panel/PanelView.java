@@ -109,6 +109,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      */
     private final ZoomButton zoomButton;  // iPad only
     private static final float ZOOM_MOST = 4f, ZOOM_BUTTON_DP = 44f, ZOOM_BUTTON_MARGIN_DP = 14f;
+    /** How far an iPad's screen may be off the panel's shape and still be filled edge to edge. */
+    private static final float PAD_FILL_TOLERANCE = 0.05f;
     private boolean zoomTakes = true;  // main thread: two fingers are the view's, not iPadOS's
     private float zoom = 1f;           // guarded by lock
     private float zoomX = 0.5f, zoomY = 0.5f;  // guarded by lock: the point of the panel (0..1) at the view's middle
@@ -683,6 +685,14 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             h = frameHeight;
         } else if (!watch && !mac && zoomButton == null && Math.abs(width / displayAspect - height) <= width / 320f) {
             // A guest height rounded to an even point can leave a hairline at either edge.
+            w = width;
+            h = height;
+        } else if (zoomButton != null && zoom <= 1f && height > 0
+                && Math.abs(width / displayAspect - height) <= height * PAD_FILL_TOLERANCE) {
+            // iPad: a tablet whose screen is a few percent off the iPad's shape fills the
+            // screen instead of leaving black strips at the sides. The picture is stretched by
+            // less than PAD_FILL_TOLERANCE, which the eye does not see; touches follow the
+            // same rectangle (screen), so they stay on target.
             w = width;
             h = height;
         }

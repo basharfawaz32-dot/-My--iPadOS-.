@@ -272,19 +272,74 @@ index 0000000..10e0783
 +        }
 +    }
 +}
+diff --git a/app/src/dev/idroid/panel/DeviceProfile.java b/app/src/dev/idroid/panel/DeviceProfile.java
+new file mode 100644
+index 0000000..65dec96
+--- /dev/null
++++ b/app/src/dev/idroid/panel/DeviceProfile.java
+@@ -0,0 +1,48 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++package dev.idroid.panel;
++
++import android.content.Context;
++import android.content.SharedPreferences;
++import android.os.Build;
++
++/**
++ * Settings that suit a known tablet, put in place once. They are only the starting point:
++ * nothing is written if a person has already chosen any of the three settings, and
++ * Settings changes them afterwards as for any device.
++ *
++ * <p>Honor tablets (the MagicPad 2): Turnip's driver without UBWC compression and 60 Hz,
++ * which tested smoother and cooler there than 120 Hz with compression.
++ */
++final class DeviceProfile {
++    private static final String APPLIED = "device_profile";
++    private static final String[] KEYS = {"gpu_driver_mode", "turnip_mode", "refresh_mode"};
++
++    private DeviceProfile() { }
++
++    /** Before the first boot of the guest on this install; harmless to call every time. */
++    static void applyOnce(Context c) {
++        SharedPreferences prefs = c.getSharedPreferences("panel", Context.MODE_PRIVATE);
++        if (prefs.contains(APPLIED)) return;
++        SharedPreferences.Editor edit = prefs.edit().putString(APPLIED, profile());
++        if (isHonor() && Device.current(c) == Device.PAD && !chosen(prefs)) {
++            edit.putString("gpu_driver_mode", "TURNIP");  // Gpu.DriverMode
++            edit.putString("turnip_mode", "SAFE");        // Gpu.TurnipMode: no UBWC
++            edit.putString("refresh_mode", "HZ60");       // Gpu.RefreshMode
++        }
++        edit.apply();
++    }
++
++    private static boolean chosen(SharedPreferences prefs) {
++        for (String key : KEYS) if (prefs.contains(key)) return true;
++        return false;
++    }
++
++    private static boolean isHonor() {
++        return "HONOR".equalsIgnoreCase(Build.MANUFACTURER) || "HONOR".equalsIgnoreCase(Build.BRAND);
++    }
++
++    private static String profile() {
++        return isHonor() ? "honor" : "none";
++    }
++}
 diff --git a/app/src/dev/idroid/panel/MainActivity.java b/app/src/dev/idroid/panel/MainActivity.java
-index 1974506..a489336 100644
+index 1974506..090e6c6 100644
 --- a/app/src/dev/idroid/panel/MainActivity.java
 +++ b/app/src/dev/idroid/panel/MainActivity.java
-@@ -193,6 +193,7 @@ public final class MainActivity extends Activity {
+@@ -193,6 +193,8 @@ public final class MainActivity extends Activity {
              });
          };
          Kernel.onEnd = end;
++        DeviceProfile.applyOnce(this);  // a known tablet's settings, once
 +        iosTransitions();  // opens and closes like an iPadOS app
          getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
          // The whole screen, under the system bars and around a camera cutout, as the
          // phone's own panel goes around its.
-@@ -611,6 +612,18 @@ public final class MainActivity extends Activity {
+@@ -611,6 +613,18 @@ public final class MainActivity extends Activity {
          catch (java.io.IOException e) { android.util.Log.w("iDroidCamera", "Cannot serve camera", e); }
      }
  
@@ -303,6 +358,34 @@ index 1974506..a489336 100644
      /** The window's orientation from what the orientation lock is now (any thread). */
      private void syncRequestedOrientation() {
          if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
+diff --git a/app/src/dev/idroid/panel/PanelView.java b/app/src/dev/idroid/panel/PanelView.java
+index 0b2d5cf..e04a337 100644
+--- a/app/src/dev/idroid/panel/PanelView.java
++++ b/app/src/dev/idroid/panel/PanelView.java
+@@ -109,6 +109,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
+      */
+     private final ZoomButton zoomButton;  // iPad only
+     private static final float ZOOM_MOST = 4f, ZOOM_BUTTON_DP = 44f, ZOOM_BUTTON_MARGIN_DP = 14f;
++    /** How far an iPad's screen may be off the panel's shape and still be filled edge to edge. */
++    private static final float PAD_FILL_TOLERANCE = 0.05f;
+     private boolean zoomTakes = true;  // main thread: two fingers are the view's, not iPadOS's
+     private float zoom = 1f;           // guarded by lock
+     private float zoomX = 0.5f, zoomY = 0.5f;  // guarded by lock: the point of the panel (0..1) at the view's middle
+@@ -685,6 +687,14 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
+             // A guest height rounded to an even point can leave a hairline at either edge.
+             w = width;
+             h = height;
++        } else if (zoomButton != null && zoom <= 1f && height > 0
++                && Math.abs(width / displayAspect - height) <= height * PAD_FILL_TOLERANCE) {
++            // iPad: a tablet whose screen is a few percent off the iPad's shape fills the
++            // screen instead of leaving black strips at the sides. The picture is stretched by
++            // less than PAD_FILL_TOLERANCE, which the eye does not see; touches follow the
++            // same rectangle (screen), so they stay on target.
++            w = width;
++            h = height;
+         }
+         laidOutSize = hostSize;  // 0 where the rectangle is not made for the host's pictures
+         float left = (width - w) / 2, top = (height - h) / 2;
 diff --git a/bridge-stub/main.m b/bridge-stub/main.m
 new file mode 100644
 index 0000000..5729164
