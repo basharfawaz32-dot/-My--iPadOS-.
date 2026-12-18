@@ -1,0 +1,9 @@
+{
+  "apps": [
+    { "id": "roblox",  "name": "Roblox",  "subtitle": "Android", "play": "com.roblox.client" },
+    { "id": "discord", "name": "Discord", "subtitle": "Android", "play": "com.discord" },
+    { "id": "whatsapp", "name": "WhatsApp", "subtitle": "Android", "play": "com.whatsapp" },
+    { "id": "spotify", "name": "Spotify", "subtitle": "Android", "play": "com.spotify.music" },
+    { "id": "youtube", "name": "YouTube", "subtitle": "Android", "play": "com.google.android.youtube" }
+  ]
+}

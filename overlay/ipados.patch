@@ -90,6 +90,46 @@ index 0000000..4efd713
 +          git tag -f "$TAG"
 +          git push origin "HEAD:$BRANCH"
 +          git push -f origin "refs/tags/$TAG"
+diff --git a/app/AndroidManifest.xml b/app/AndroidManifest.xml
+index 73d5e8a..215f3db 100644
+--- a/app/AndroidManifest.xml
++++ b/app/AndroidManifest.xml
+@@ -11,6 +11,15 @@
+     <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
+     <!-- The panel link is a TCP socket on the loopback interface. -->
+     <uses-permission android:name="android.permission.INTERNET" />
++    <!-- The store installs an Android app it downloaded, after the person's confirmation. -->
++    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
++    <!-- The store tells which Android apps are installed, to offer OPEN in place of GET. -->
++    <queries>
++        <intent>
++            <action android:name="android.intent.action.MAIN" />
++            <category android:name="android.intent.category.LAUNCHER" />
++        </intent>
++    </queries>
+     <!-- Optional guest LAN access, requested from Settings on Android 17+. -->
+     <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
+     <!-- The first-run guide: the firmware's download (DownloadService) and the checks. -->
+@@ -60,6 +69,19 @@
+             android:theme="@style/Theme.Idroid"
+             android:taskAffinity="dev.idroid.panel.settings"
+             android:screenOrientation="portrait" />
++        <!-- The store, an icon of its own beside the app's (StoreActivity). -->
++        <activity
++            android:name=".StoreActivity"
++            android:exported="true"
++            android:label="Store"
++            android:icon="@drawable/ic_store"
++            android:theme="@style/Theme.Idroid"
++            android:taskAffinity="dev.idroid.panel.store">
++            <intent-filter>
++                <action android:name="android.intent.action.MAIN" />
++                <category android:name="android.intent.category.LAUNCHER" />
++            </intent-filter>
++        </activity>
+         <activity
+             android:name=".SetupActivity"
+             android:exported="false"
 diff --git a/app/res/anim/ios_close_enter.xml b/app/res/anim/ios_close_enter.xml
 new file mode 100644
 index 0000000..f5a09d3
@@ -157,6 +197,29 @@ index 0000000..599361e
 +        android:fromAlpha="1.0" android:toAlpha="1.0"
 +        android:duration="320" />
 +</set>
+diff --git a/app/res/drawable/ic_store.xml b/app/res/drawable/ic_store.xml
+new file mode 100644
+index 0000000..23e090f
+--- /dev/null
++++ b/app/res/drawable/ic_store.xml
+@@ -0,0 +1,17 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- The store's icon: a blue rounded square with an arrow down into a tray. -->
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="108dp"
++    android:height="108dp"
++    android:viewportWidth="108"
++    android:viewportHeight="108">
++    <path
++        android:fillColor="#1C8CFF"
++        android:pathData="M24,0 L84,0 A24,24 0 0 1 108,24 L108,84 A24,24 0 0 1 84,108 L24,108 A24,24 0 0 1 0,84 L0,24 A24,24 0 0 1 24,0 Z" />
++    <path
++        android:fillColor="#FFFFFF"
++        android:pathData="M50,26 L58,26 L58,52 L69,52 L54,70 L39,52 L50,52 Z" />
++    <path
++        android:fillColor="#FFFFFF"
++        android:pathData="M32,74 L76,74 L76,82 L32,82 Z" />
++</vector>
 diff --git a/app/src/dev/idroid/custom/bridge/.gitkeep b/app/src/dev/idroid/custom/bridge/.gitkeep
 new file mode 100644
 index 0000000..8b13789
@@ -386,6 +449,847 @@ index 0b2d5cf..e04a337 100644
          }
          laidOutSize = hostSize;  // 0 where the rectangle is not made for the host's pictures
          float left = (width - w) / 2, top = (height - h) / 2;
+diff --git a/app/src/dev/idroid/panel/StoreActivity.java b/app/src/dev/idroid/panel/StoreActivity.java
+new file mode 100644
+index 0000000..edc92be
+--- /dev/null
++++ b/app/src/dev/idroid/panel/StoreActivity.java
+@@ -0,0 +1,541 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++package dev.idroid.panel;
++
++import android.app.Activity;
++import android.app.PendingIntent;
++import android.content.BroadcastReceiver;
++import android.content.ClipData;
++import android.content.Context;
++import android.content.Intent;
++import android.content.IntentFilter;
++import android.content.SharedPreferences;
++import android.content.pm.PackageInstaller;
++import android.graphics.Bitmap;
++import android.graphics.BitmapFactory;
++import android.graphics.Color;
++import android.graphics.drawable.GradientDrawable;
++import android.net.Uri;
++import android.os.Build;
++import android.os.Bundle;
++import android.os.Handler;
++import android.os.Looper;
++import android.provider.Settings;
++import android.text.Editable;
++import android.text.TextWatcher;
++import android.util.Log;
++import android.view.Gravity;
++import android.view.View;
++import android.view.ViewGroup;
++import android.widget.EditText;
++import android.widget.LinearLayout;
++import android.widget.ScrollView;
++import android.widget.TextView;
++import android.widget.Toast;
++
++import java.io.ByteArrayOutputStream;
++import java.io.File;
++import java.io.FileInputStream;
++import java.io.FileOutputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.OutputStream;
++import java.net.HttpURLConnection;
++import java.net.URL;
++import java.security.MessageDigest;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Locale;
++import java.util.concurrent.ExecutorService;
++import java.util.concurrent.Executors;
++
++/**
++ * The store: a list of apps from the catalog, each with a GET button that picks the way by
++ * itself. An unencrypted IPA goes into iPadOS (Installer); one the App Store encrypted, or an
++ * app with no IPA, comes as an Android app: an APK downloaded and installed, or its Play Store
++ * page. The circle on the icon is the download. Nothing is installed without a tap.
++ */
++public final class StoreActivity extends Activity {
++    private static final String TAG = "iDroidStore";
++    /** The repository whose store/catalog.json is read; the build puts the building repository here. */
++    static final String REPO = "tiann/iDroid";
++    private static final String RESULT = "dev.idroid.panel.STORE_RESULT";
++    private static final String PREFS = "store";
++
++    private static final String DEFAULT_CATALOG = "{\"apps\":["
++            + "{\"id\":\"roblox\",\"name\":\"Roblox\",\"subtitle\":\"Android\",\"play\":\"com.roblox.client\"},"
++            + "{\"id\":\"discord\",\"name\":\"Discord\",\"subtitle\":\"Android\",\"play\":\"com.discord\"},"
++            + "{\"id\":\"whatsapp\",\"name\":\"WhatsApp\",\"subtitle\":\"Android\",\"play\":\"com.whatsapp\"},"
++            + "{\"id\":\"spotify\",\"name\":\"Spotify\",\"subtitle\":\"Android\",\"play\":\"com.spotify.music\"},"
++            + "{\"id\":\"youtube\",\"name\":\"YouTube\",\"subtitle\":\"Android\",\"play\":\"com.google.android.youtube\"}"
++            + "]}";
++
++    private final ExecutorService io = Executors.newFixedThreadPool(3);
++    private final Handler ui = new Handler(Looper.getMainLooper());
++    private final List<Row> rows = new ArrayList<>();
++    private LinearLayout list;
++    private SharedPreferences prefs;
++    private final BroadcastReceiver installResult = new BroadcastReceiver() {
++        @Override public void onReceive(Context c, Intent i) {
++            int status = i.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE);
++            if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
++                Intent confirm = i.getParcelableExtra(Intent.EXTRA_INTENT);
++                if (confirm != null) startActivity(confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
++            } else if (status != PackageInstaller.STATUS_SUCCESS) {
++                toast(t("Install failed", "فشل التثبيت"));
++            }
++            refresh();
++        }
++    };
++
++    private static final class Row {
++        StoreCatalog.App app;
++        View view;
++        StoreViews.Icon icon;
++        StoreViews.Get get;
++        TextView sub;
++        boolean busy;
++    }
++
++    @Override
++    protected void onCreate(Bundle b) {
++        super.onCreate(b);
++        prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
++        float d = getResources().getDisplayMetrics().density;
++        LinearLayout page = new LinearLayout(this);
++        page.setOrientation(LinearLayout.VERTICAL);
++        page.setBackgroundColor(0xFFF2F2F7);
++        page.setPadding(Math.round(24 * d), Math.round(28 * d), Math.round(24 * d), 0);
++
++        TextView title = new TextView(this);
++        title.setText(t("Store", "المتجر"));
++        title.setTextSize(34);
++        title.setTextColor(0xFF000000);
++        title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
++        page.addView(title);
++
++        EditText search = new EditText(this);
++        search.setHint(t("Search", "بحث"));
++        search.setSingleLine(true);
++        search.setTextColor(0xFF000000);
++        search.setHintTextColor(0xFF8E8E93);
++        GradientDrawable box = new GradientDrawable();
++        box.setColor(0xFFE3E3E8);
++        box.setCornerRadius(10 * d);
++        search.setBackground(box);
++        search.setPadding(Math.round(14 * d), Math.round(10 * d), Math.round(14 * d), Math.round(10 * d));
++        LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
++                ViewGroup.LayoutParams.WRAP_CONTENT);
++        sp.topMargin = Math.round(12 * d);
++        sp.bottomMargin = Math.round(12 * d);
++        page.addView(search, sp);
++        search.addTextChangedListener(new TextWatcher() {
++            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
++            @Override public void onTextChanged(CharSequence s, int a, int b, int c) { }
++            @Override public void afterTextChanged(Editable e) { filter(e.toString()); }
++        });
++
++        ScrollView scroll = new ScrollView(this);
++        list = new LinearLayout(this);
++        list.setOrientation(LinearLayout.VERTICAL);
++        scroll.addView(list, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
++                ViewGroup.LayoutParams.WRAP_CONTENT));
++        page.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
++        setContentView(page);
++
++        IntentFilter filter = new IntentFilter(RESULT);
++        if (Build.VERSION.SDK_INT >= 33) registerReceiver(installResult, filter, Context.RECEIVER_NOT_EXPORTED);
++        else registerReceiver(installResult, filter);
++
++        io.execute(this::cleanCache);
++        io.execute(() -> {
++            String json = loadCatalog();
++            List<StoreCatalog.App> apps;
++            try {
++                apps = StoreCatalog.parse(json);
++            } catch (Exception e) {
++                Log.w(TAG, "catalog unreadable, using the built-in one", e);
++                try { apps = StoreCatalog.parse(DEFAULT_CATALOG); }
++                catch (Exception never) { apps = new ArrayList<>(); }
++            }
++            final List<StoreCatalog.App> shown = apps;
++            ui.post(() -> populate(shown));
++        });
++    }
++
++    @Override
++    protected void onResume() {
++        super.onResume();
++        refresh();
++    }
++
++    @Override
++    protected void onDestroy() {
++        try { unregisterReceiver(installResult); } catch (IllegalArgumentException ignored) { }
++        io.shutdownNow();
++        super.onDestroy();
++    }
++
++    // ---- catalog ----
++
++    private String loadCatalog() {
++        File cache = new File(getFilesDir(), "store-catalog.json");
++        try {
++            String url = "https://raw.githubusercontent.com/" + REPO + "/main/store/catalog.json";
++            byte[] data = fetch(url, 8000, 1 << 20);
++            String json = new String(data, "UTF-8");
++            StoreCatalog.parse(json);  // only a catalog that reads is kept
++            try (FileOutputStream out = new FileOutputStream(cache)) { out.write(data); }
++            return json;
++        } catch (Exception e) {
++            Log.i(TAG, "catalog not fetched: " + e);
++        }
++        try (FileInputStream in = new FileInputStream(cache)) {
++            ByteArrayOutputStream all = new ByteArrayOutputStream();
++            byte[] buf = new byte[8192];
++            for (int k; (k = in.read(buf)) > 0; ) all.write(buf, 0, k);
++            return all.toString("UTF-8");
++        } catch (IOException e) {
++            return DEFAULT_CATALOG;
++        }
++    }
++
++    private static byte[] fetch(String url, int timeoutMs, int max) throws IOException {
++        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
++        c.setConnectTimeout(timeoutMs);
++        c.setReadTimeout(timeoutMs);
++        try (InputStream in = c.getInputStream()) {
++            if (c.getResponseCode() != 200) throw new IOException("HTTP " + c.getResponseCode());
++            ByteArrayOutputStream out = new ByteArrayOutputStream();
++            byte[] buf = new byte[8192];
++            for (int k; (k = in.read(buf)) > 0; ) {
++                out.write(buf, 0, k);
++                if (out.size() > max) throw new IOException("too large");
++            }
++            return out.toByteArray();
++        } finally {
++            c.disconnect();
++        }
++    }
++
++    // ---- list ----
++
++    private void populate(List<StoreCatalog.App> apps) {
++        float d = getResources().getDisplayMetrics().density;
++        list.removeAllViews();
++        rows.clear();
++        for (StoreCatalog.App app : apps) {
++            Row r = new Row();
++            r.app = app;
++            LinearLayout line = new LinearLayout(this);
++            line.setOrientation(LinearLayout.HORIZONTAL);
++            line.setGravity(Gravity.CENTER_VERTICAL);
++            GradientDrawable card = new GradientDrawable();
++            card.setColor(0xFFFFFFFF);
++            card.setCornerRadius(16 * d);
++            line.setBackground(card);
++            line.setPadding(Math.round(14 * d), Math.round(12 * d), Math.round(14 * d), Math.round(12 * d));
++
++            r.icon = new StoreViews.Icon(this);
++            r.icon.setLetter(app.name);
++            line.addView(r.icon, new LinearLayout.LayoutParams(Math.round(60 * d), Math.round(60 * d)));
++
++            LinearLayout texts = new LinearLayout(this);
++            texts.setOrientation(LinearLayout.VERTICAL);
++            TextView name = new TextView(this);
++            name.setText(app.name);
++            name.setTextSize(17);
++            name.setTextColor(0xFF000000);
++            name.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
++            r.sub = new TextView(this);
++            r.sub.setTextSize(13);
++            r.sub.setTextColor(0xFF8E8E93);
++            texts.addView(name);
++            texts.addView(r.sub);
++            LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
++            tp.leftMargin = tp.rightMargin = Math.round(14 * d);
++            line.addView(texts, tp);
++
++            r.get = new StoreViews.Get(this);
++            line.addView(r.get, new LinearLayout.LayoutParams(Math.round(76 * d), Math.round(32 * d)));
++            r.get.setOnClickListener(v -> onGet(r));
++
++            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
++                    ViewGroup.LayoutParams.WRAP_CONTENT);
++            lp.bottomMargin = Math.round(10 * d);
++            list.addView(line, lp);
++            r.view = line;
++            rows.add(r);
++            if (app.icon != null) loadIcon(r);
++            else iconFromPackage(r);
++        }
++        refresh();
++    }
++
++    private void filter(String q) {
++        String s = q.trim().toLowerCase(Locale.ROOT);
++        for (Row r : rows)
++            r.view.setVisibility(s.isEmpty() || r.app.name.toLowerCase(Locale.ROOT).contains(s) ? View.VISIBLE : View.GONE);
++    }
++
++    private void loadIcon(Row r) {
++        io.execute(() -> {
++            try {
++                byte[] data = fetch(r.app.icon, 8000, 2 << 20);
++                Bitmap bm = BitmapFactory.decodeByteArray(data, 0, data.length);
++                if (bm != null) ui.post(() -> r.icon.setBitmap(bm));
++            } catch (IOException | RuntimeException e) {
++                Log.i(TAG, "no icon for " + r.app.id + ": " + e);
++            }
++        });
++    }
++
++    /** An app already on the tablet shows its own icon. */
++    private void iconFromPackage(Row r) {
++        if (r.app.androidPackage == null) return;
++        try {
++            android.graphics.drawable.Drawable dr = getPackageManager().getApplicationIcon(r.app.androidPackage);
++            Bitmap bm = Bitmap.createBitmap(192, 192, Bitmap.Config.ARGB_8888);
++            android.graphics.Canvas c = new android.graphics.Canvas(bm);
++            dr.setBounds(0, 0, 192, 192);
++            dr.draw(c);
++            r.icon.setBitmap(bm);
++        } catch (Exception e) {
++            // not installed: the letter stays
++        }
++    }
++
++    private boolean androidInstalled(StoreCatalog.App a) {
++        return a.androidPackage != null && getPackageManager().getLaunchIntentForPackage(a.androidPackage) != null;
++    }
++
++    private void refresh() {
++        for (Row r : rows) {
++            if (r.busy) continue;
++            StoreCatalog.App a = r.app;
++            if (androidInstalled(a)) {
++                r.get.setLabel(t("OPEN", "فتح"));
++                r.sub.setText(t("Android app", "تطبيق أندرويد"));
++                iconFromPackage(r);
++            } else if (prefs.getBoolean("sent_" + a.id, false)) {
++                r.get.setLabel(t("OPEN", "فتح"));
++                r.sub.setText(t("In iPadOS", "داخل iPadOS"));
++            } else {
++                r.get.setLabel(t("GET", "احصل"));
++                r.sub.setText(a.subtitle != null ? a.subtitle : kind(a));
++            }
++        }
++    }
++
++    private String kind(StoreCatalog.App a) {
++        if (a.ipa != null) return t("iPadOS app", "تطبيق iPadOS");
++        return t("Android app", "تطبيق أندرويد");
++    }
++
++    // ---- GET ----
++
++    private void onGet(Row r) {
++        StoreCatalog.App a = r.app;
++        if (r.busy) return;  // the ring is not a cancel yet: a second tap changes nothing
++        if (androidInstalled(a)) {
++            Intent i = getPackageManager().getLaunchIntentForPackage(a.androidPackage);
++            if (i != null) startActivity(i);
++            return;
++        }
++        if (prefs.getBoolean("sent_" + a.id, false)) {
++            startActivity(new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT));
++            return;
++        }
++        boolean iosReady = !Setup.needed(this) && Device.current(this).ios();
++        if (a.ipa != null && iosReady) {
++            r.busy = true;
++            r.get.setProgress(0f);
++            io.execute(() -> ipaFlow(r));
++        } else if (a.apk != null) {
++            r.busy = true;
++            r.get.setProgress(0f);
++            io.execute(() -> apkFlow(r));
++        } else if (a.play != null) {
++            openPlay(a.play);
++        } else {
++            toast(t("No source for this app", "ما فيه مصدر لهذا التطبيق"));
++        }
++    }
++
++    private void ipaFlow(Row r) {
++        StoreCatalog.App a = r.app;
++        File file = new File(cacheDir(), safe(a.id) + ".ipa");
++        try {
++            download(a.ipa, file, r);
++            verify(file, a.ipaSha256);
++            if (StoreIpaCheck.encrypted(file)) {
++                file.delete();
++                ui.post(() -> {
++                    done(r);
++                    toast(t("This IPA is protected by the App Store; using the Android version",
++                            "هذا التطبيق محمي من آب ستور، أستخدم نسخة أندرويد"));
++                    if (a.apk != null) { r.busy = true; r.get.setProgress(0f); io.execute(() -> apkFlow(r)); }
++                    else if (a.play != null) openPlay(a.play);
++                });
++                return;
++            }
++            ui.post(() -> {
++                Intent send = new Intent(Installer.ACTION);
++                send.setClipData(ClipData.newRawUri(null, Uri.fromFile(file)));
++                Installer.handle(this, send);  // unpacks it into iOS and shows the install history
++                prefs.edit().putBoolean("sent_" + a.id, true).apply();
++                done(r);
++                refresh();
++            });
++        } catch (Exception e) {
++            Log.w(TAG, "IPA of " + a.id + " failed", e);
++            file.delete();
++            ui.post(() -> {
++                done(r);
++                toast(t("Download failed", "فشل التحميل") + ": " + e.getMessage());
++            });
++        }
++    }
++
++    private void apkFlow(Row r) {
++        StoreCatalog.App a = r.app;
++        File file = new File(cacheDir(), safe(a.id) + ".apk");
++        try {
++            download(a.apk, file, r);
++            verify(file, a.apkSha256);
++            ui.post(() -> {
++                done(r);
++                try {
++                    installApk(file);
++                } catch (IOException | RuntimeException e) {
++                    Log.w(TAG, "APK install failed", e);
++                    toast(t("Install failed", "فشل التثبيت"));
++                }
++            });
++        } catch (Exception e) {
++            Log.w(TAG, "APK of " + a.id + " failed", e);
++            file.delete();
++            ui.post(() -> {
++                done(r);
++                toast(t("Download failed", "فشل التحميل") + ": " + e.getMessage());
++            });
++        }
++    }
++
++    private void done(Row r) {
++        r.busy = false;
++        r.icon.setProgress(-1f);
++        r.get.setLabel("GET");
++        refresh();
++    }
++
++    private void openPlay(String pkg) {
++        try {
++            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=" + pkg)));
++        } catch (RuntimeException e) {
++            startActivity(new Intent(Intent.ACTION_VIEW,
++                    Uri.parse("https://play.google.com/store/apps/details?id=" + pkg)));
++        }
++    }
++
++    /** Android asks the person to confirm: the system's own sheet (the receiver starts it). */
++    private void installApk(File apk) throws IOException {
++        if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
++            toast(t("Allow installing apps from the store, then tap GET again",
++                    "فعّل السماح بتثبيت التطبيقات من المتجر ثم اضغط احصل مرة ثانية"));
++            startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
++                    Uri.parse("package:" + getPackageName())));
++            return;
++        }
++        PackageInstaller installer = getPackageManager().getPackageInstaller();
++        int id = installer.createSession(new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL));
++        try (PackageInstaller.Session s = installer.openSession(id)) {
++            try (OutputStream out = s.openWrite("app", 0, apk.length());
++                 InputStream in = new FileInputStream(apk)) {
++                byte[] buf = new byte[65536];
++                for (int k; (k = in.read(buf)) > 0; ) out.write(buf, 0, k);
++                s.fsync(out);
++            }
++            Intent result = new Intent(RESULT).setPackage(getPackageName());
++            PendingIntent pending = PendingIntent.getBroadcast(this, id, result,
++                    PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0));
++            s.commit(pending.getIntentSender());
++        }
++    }
++
++    // ---- files ----
++
++    private File cacheDir() {
++        File d = new File(getCacheDir(), "store");
++        d.mkdirs();
++        return d;
++    }
++
++    /** Old downloads go: an IPA is read by the installer long before the next visit. */
++    private void cleanCache() {
++        File[] files = cacheDir().listFiles();
++        if (files == null) return;
++        long old = System.currentTimeMillis() - 24L * 3600 * 1000;
++        for (File f : files) if (f.lastModified() < old) f.delete();
++    }
++
++    private static String safe(String id) {
++        return id.replaceAll("[^A-Za-z0-9_-]", "_");
++    }
++
++    /** Fetches `url` into `file`; the ring on the icon and on the button follows the bytes. */
++    private void download(String url, File file, Row r) throws IOException {
++        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
++        c.setConnectTimeout(15000);
++        c.setReadTimeout(30000);
++        try {
++            if (c.getResponseCode() != 200) throw new IOException("HTTP " + c.getResponseCode());
++            long total = c.getContentLengthLong();
++            long got = 0, shown = 0;
++            File part = new File(file.getPath() + ".part");
++            try (InputStream in = c.getInputStream(); OutputStream out = new FileOutputStream(part)) {
++                byte[] buf = new byte[65536];
++                for (int k; (k = in.read(buf)) > 0; ) {
++                    out.write(buf, 0, k);
++                    got += k;
++                    long now = System.currentTimeMillis();
++                    if (now - shown > 80) {
++                        shown = now;
++                        final float p = total > 0 ? got / (float) total : 2f;
++                        ui.post(() -> {
++                            if (p <= 1f) r.icon.setProgress(p); else r.icon.setProgress(0f);
++                            r.get.setProgress(p);
++                        });
++                    }
++                }
++            }
++            if (total > 0 && got != total) throw new IOException("incomplete");
++            if (!part.renameTo(file)) throw new IOException("cannot keep the file");
++        } finally {
++            c.disconnect();
++        }
++    }
++
++    private static void verify(File file, String sha256) throws IOException {
++        if (sha256 == null) return;
++        try (InputStream in = new FileInputStream(file)) {
++            MessageDigest md = MessageDigest.getInstance("SHA-256");
++            byte[] buf = new byte[65536];
++            for (int k; (k = in.read(buf)) > 0; ) md.update(buf, 0, k);
++            StringBuilder hex = new StringBuilder();
++            for (byte x : md.digest()) hex.append(String.format(Locale.ROOT, "%02x", x));
++            if (!hex.toString().equalsIgnoreCase(sha256.trim())) throw new IOException("the file does not match its checksum");
++        } catch (java.security.NoSuchAlgorithmException e) {
++            throw new IOException(e);
++        }
++    }
++
++    // ---- small ----
++
++    private void toast(String s) {
++        Toast.makeText(this, s, Toast.LENGTH_LONG).show();
++    }
++
++    private static String t(String en, String ar) {
++        return "ar".equals(Locale.getDefault().getLanguage()) ? ar : en;
++    }
++}
+diff --git a/app/src/dev/idroid/panel/StoreCatalog.java b/app/src/dev/idroid/panel/StoreCatalog.java
+new file mode 100644
+index 0000000..863cc7b
+--- /dev/null
++++ b/app/src/dev/idroid/panel/StoreCatalog.java
+@@ -0,0 +1,57 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++package dev.idroid.panel;
++
++import org.json.JSONArray;
++import org.json.JSONException;
++import org.json.JSONObject;
++
++import java.util.ArrayList;
++import java.util.List;
++
++/** The store's list of apps: the catalog file (store/catalog.json in the repository). */
++final class StoreCatalog {
++    /** One app. A source that is missing is null; StoreActivity picks the first that works. */
++    static final class App {
++        String id, name, subtitle, icon;
++        String ipa, ipaSha256;       // an unencrypted IPA: runs inside iPadOS
++        String apk, apkSha256;       // an Android APK, downloaded and installed
++        String androidPackage;       // the Android app's package, to open it when installed
++        String play;                 // the Play Store package, the last resort
++    }
++
++    private StoreCatalog() { }
++
++    static List<App> parse(String json) throws JSONException {
++        List<App> out = new ArrayList<>();
++        JSONArray apps = new JSONObject(json).getJSONArray("apps");
++        for (int i = 0; i < apps.length(); i++) {
++            JSONObject o = apps.getJSONObject(i);
++            App a = new App();
++            a.id = o.optString("id", "");
++            a.name = o.optString("name", "");
++            if (a.id.isEmpty() || a.name.isEmpty()) continue;
++            a.subtitle = text(o, "subtitle");
++            a.icon = url(o, "icon");
++            a.ipa = url(o, "ipa");
++            a.ipaSha256 = text(o, "ipaSha256");
++            a.apk = url(o, "apk");
++            a.apkSha256 = text(o, "apkSha256");
++            a.androidPackage = text(o, "package");
++            a.play = text(o, "play");
++            if (a.androidPackage == null) a.androidPackage = a.play;
++            out.add(a);
++        }
++        return out;
++    }
++
++    private static String text(JSONObject o, String key) {
++        String s = o.optString(key, "").trim();
++        return s.isEmpty() ? null : s;
++    }
++
++    /** Only https: nothing is fetched in the clear. */
++    private static String url(JSONObject o, String key) {
++        String s = text(o, key);
++        return s != null && s.startsWith("https://") ? s : null;
++    }
++}
+diff --git a/app/src/dev/idroid/panel/StoreIpaCheck.java b/app/src/dev/idroid/panel/StoreIpaCheck.java
+new file mode 100644
+index 0000000..1d86f05
+--- /dev/null
++++ b/app/src/dev/idroid/panel/StoreIpaCheck.java
+@@ -0,0 +1,111 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++package dev.idroid.panel;
++
++import java.io.File;
++import java.io.IOException;
++import java.io.InputStream;
++import java.util.ArrayList;
++import java.util.Collections;
++import java.util.Enumeration;
++import java.util.List;
++import java.util.zip.ZipEntry;
++import java.util.zip.ZipFile;
++
++/**
++ * Whether an IPA is encrypted by the App Store, before it is downloaded in full into iOS:
++ * the executable's Mach-O header says (LC_ENCRYPTION_INFO's cryptid is not 0). iOS's installer
++ * refuses those too; this says so first, so that the store can take the Android app instead.
++ * An executable this cannot find reads as not encrypted: iOS decides then.
++ */
++final class StoreIpaCheck {
++    private static final int LC_ENCRYPTION_INFO = 0x21, LC_ENCRYPTION_INFO_64 = 0x2C;
++    private static final int WINDOW = 64 * 1024;
++
++    private StoreIpaCheck() { }
++
++    static boolean encrypted(File ipa) throws IOException {
++        try (ZipFile zip = new ZipFile(ipa)) {
++            Enumeration<? extends ZipEntry> entries = zip.entries();
++            while (entries.hasMoreElements()) {
++                ZipEntry e = entries.nextElement();
++                String[] parts = e.getName().split("/");
++                if (e.isDirectory() || parts.length != 3 || !parts[0].equals("Payload")
++                        || !parts[1].endsWith(".app") || parts[2].indexOf('.') >= 0
++                        || e.getSize() < 4096) continue;
++                try (InputStream in = zip.getInputStream(e)) {
++                    if (machOEncrypted(in)) return true;
++                }
++            }
++        }
++        return false;
++    }
++
++    private static boolean machOEncrypted(InputStream in) throws IOException {
++        byte[] head = new byte[WINDOW];
++        int n = fill(in, head, 0, head.length);
++        if (n < 32) return false;
++        int b0 = head[0] & 0xFF, b1 = head[1] & 0xFF;
++        if ((b0 == 0xCF || b0 == 0xCE) && b1 == 0xFA) return thin(head, 0, n);
++        if (b0 == 0xCA && b1 == 0xFE && (head[2] & 0xFF) == 0xBA && (head[3] & 0xFF) == 0xBE) {
++            // A fat file: its slices, in the order of the file.
++            int count = Math.min(be32(head, 4), 8);
++            List<long[]> slices = new ArrayList<>();
++            for (int i = 0; i < count && 8 + 20 * i + 20 <= n; i++)
++                slices.add(new long[] {be32(head, 8 + 20 * i + 8) & 0xFFFFFFFFL});
++            Collections.sort(slices, (x, y) -> Long.compare(x[0], y[0]));
++            long at = n;
++            for (long[] s : slices) {
++                long off = s[0];
++                if (off < at) {  // inside the window already
++                    if (off + 32 <= n && thin(head, (int) off, n)) return true;
++                    continue;
++                }
++                long skip = off - at;
++                while (skip > 0) {
++                    long k = in.skip(skip);
++                    if (k <= 0) return false;
++                    skip -= k;
++                }
++                byte[] slice = new byte[WINDOW];
++                int m = fill(in, slice, 0, slice.length);
++                at = off + m;
++                if (m >= 32 && thin(slice, 0, m)) return true;
++            }
++        }
++        return false;
++    }
++
++    /** One slice: its load commands, looking for an encryption command with cryptid not 0. */
++    private static boolean thin(byte[] b, int base, int len) {
++        boolean is64 = (b[base] & 0xFF) == 0xCF;
++        int count = le32(b, base + 16);
++        int off = base + (is64 ? 32 : 28);
++        for (int i = 0; i < count && i < 1000; i++) {
++            if (off + 8 > len) return false;
++            int cmd = le32(b, off), size = le32(b, off + 4);
++            if (size < 8) return false;
++            if ((cmd == LC_ENCRYPTION_INFO || cmd == LC_ENCRYPTION_INFO_64) && off + 20 <= len)
++                return le32(b, off + 16) != 0;
++            off += size;
++        }
++        return false;
++    }
++
++    private static int fill(InputStream in, byte[] b, int off, int len) throws IOException {
++        int total = 0;
++        while (total < len) {
++            int k = in.read(b, off + total, len - total);
++            if (k < 0) break;
++            total += k;
++        }
++        return total;
++    }
++
++    private static int le32(byte[] b, int o) {
++        return (b[o] & 0xFF) | (b[o + 1] & 0xFF) << 8 | (b[o + 2] & 0xFF) << 16 | (b[o + 3] & 0xFF) << 24;
++    }
++
++    private static int be32(byte[] b, int o) {
++        return (b[o] & 0xFF) << 24 | (b[o + 1] & 0xFF) << 16 | (b[o + 2] & 0xFF) << 8 | (b[o + 3] & 0xFF);
++    }
++}
+diff --git a/app/src/dev/idroid/panel/StoreViews.java b/app/src/dev/idroid/panel/StoreViews.java
+new file mode 100644
+index 0000000..7dfb5f5
+--- /dev/null
++++ b/app/src/dev/idroid/panel/StoreViews.java
+@@ -0,0 +1,108 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++package dev.idroid.panel;
++
++import android.content.Context;
++import android.graphics.Bitmap;
++import android.graphics.Canvas;
++import android.graphics.Paint;
++import android.graphics.Path;
++import android.graphics.RectF;
++import android.graphics.Typeface;
++import android.view.View;
++
++/** The store's two drawn views: an app's icon (with the download's circle on it) and the GET button. */
++final class StoreViews {
++    private StoreViews() { }
++
++    /** An app icon in the squircle's rounded square; while it downloads, a circle fills over it. */
++    static final class Icon extends View {
++        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
++        private final Path clip = new Path();
++        private final RectF box = new RectF();
++        private Bitmap bitmap;
++        private String letter = "?";
++        private float progress = -1f;  // -1: none; 0..1: the fraction downloaded
++
++        Icon(Context c) { super(c); }
++
++        void setBitmap(Bitmap b) { bitmap = b; invalidate(); }
++        void setLetter(String name) { letter = name.isEmpty() ? "?" : name.substring(0, 1).toUpperCase(); invalidate(); }
++        void setProgress(float p) { progress = p; invalidate(); }
++
++        @Override protected void onDraw(Canvas c) {
++            float w = getWidth(), h = getHeight(), r = Math.min(w, h) * 0.2237f;
++            box.set(0, 0, w, h);
++            clip.reset();
++            clip.addRoundRect(box, r, r, Path.Direction.CW);
++            c.save();
++            c.clipPath(clip);
++            if (bitmap != null) {
++                c.drawBitmap(bitmap, null, box, paint);
++            } else {
++                paint.setColor(0xFFD1D1D6);
++                c.drawRect(box, paint);
++                paint.setColor(0xFFFFFFFF);
++                paint.setTextAlign(Paint.Align.CENTER);
++                paint.setTypeface(Typeface.DEFAULT_BOLD);
++                paint.setTextSize(h * 0.5f);
++                c.drawText(letter, w / 2, h / 2 + h * 0.18f, paint);
++            }
++            if (progress >= 0f) {
++                // Like the Home Screen's: the part still to come is dimmed, a pie that shrinks.
++                paint.setColor(0x99000000);
++                float sweep = 360f * (1f - Math.max(0f, Math.min(1f, progress)));
++                RectF big = new RectF(-w * 0.2f, -h * 0.2f, w * 1.2f, h * 1.2f);
++                c.drawArc(big, -90f + 360f - sweep, sweep, true, paint);
++            }
++            c.restore();
++        }
++    }
++
++    /** GET as a pill; a circle with a ring while it downloads, as on iPadOS. */
++    static final class Get extends View {
++        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
++        private final RectF box = new RectF();
++        private String label = "GET";
++        private float progress = -1f;      // -1: the pill; 0..1 the ring; 2: working, no size known
++        private long spun;
++
++        Get(Context c) { super(c); }
++
++        void setLabel(String s) { label = s; progress = -1f; invalidate(); }
++        void setProgress(float p) { progress = p; invalidate(); }
++
++        @Override protected void onDraw(Canvas c) {
++            float w = getWidth(), h = getHeight(), d = getResources().getDisplayMetrics().density;
++            if (progress < 0f) {
++                paint.setStyle(Paint.Style.FILL);
++                paint.setColor(0xFFE9E9EF);
++                box.set(0, 0, w, h);
++                c.drawRoundRect(box, h / 2, h / 2, paint);
++                paint.setColor(0xFF007AFF);
++                paint.setTextAlign(Paint.Align.CENTER);
++                paint.setTypeface(Typeface.DEFAULT_BOLD);
++                paint.setTextSize(14 * d);
++                c.drawText(label, w / 2, h / 2 + 5 * d, paint);
++                return;
++            }
++            float size = Math.min(w, h) - 4 * d, cx = w / 2, cy = h / 2;
++            box.set(cx - size / 2, cy - size / 2, cx + size / 2, cy + size / 2);
++            paint.setStyle(Paint.Style.STROKE);
++            paint.setStrokeWidth(2.5f * d);
++            paint.setColor(0xFFD1D1D6);
++            c.drawOval(box, paint);
++            paint.setColor(0xFF007AFF);
++            paint.setStrokeCap(Paint.Cap.ROUND);
++            if (progress <= 1f) {
++                c.drawArc(box, -90f, 360f * progress, false, paint);
++            } else {
++                spun = (spun + 12) % 360;
++                c.drawArc(box, spun, 90f, false, paint);
++                postInvalidateOnAnimation();
++            }
++            paint.setStyle(Paint.Style.FILL);
++            float q = size * 0.14f;  // the stop square
++            c.drawRoundRect(new RectF(cx - q, cy - q, cx + q, cy + q), 2 * d, 2 * d, paint);
++        }
++    }
++}
 diff --git a/bridge-stub/main.m b/bridge-stub/main.m
 new file mode 100644
 index 0000000..5729164
@@ -466,10 +1370,10 @@ index 0000000..5729164
 +    }
 +}
 diff --git a/scripts/build-apk.sh b/scripts/build-apk.sh
-index 8917b64..f242132 100755
+index 8917b64..0b1a81d 100755
 --- a/scripts/build-apk.sh
 +++ b/scripts/build-apk.sh
-@@ -39,6 +39,11 @@ D8="$(tool "$BT/d8")"
+@@ -39,6 +39,13 @@ D8="$(tool "$BT/d8")"
  APKSIGNER="$(tool "$BT/apksigner")"
  # The zip of the APK's entries; without it nothing can be added to base.apk.
  command -v zip >/dev/null || { echo "build-apk.sh: no zip: it packs the APK (install zip, or zip.exe on Windows)"; exit 1; }
@@ -477,11 +1381,13 @@ index 8917b64..f242132 100755
 +# its APK is signed with that repository's key, which only it can update.
 +if [ -n "$GITHUB_REPOSITORY" ]; then
 +  sed -i "s#\"tiann/iDroid\"#\"$GITHUB_REPOSITORY\"#" app/src/dev/idroid/panel/UpdateCheck.java
++  # ...and the store reads the catalog of that repository.
++  sed -i "s#\"tiann/iDroid\"#\"$GITHUB_REPOSITORY\"#" app/src/dev/idroid/panel/StoreActivity.java
 +fi
  rm -rf "$O" && mkdir -p "$O/classes" "$O/dex" "$O/gen"
  "$BT/aapt2" compile --dir app/res -o "$O/res.zip"
  "$BT/aapt2" link --debug-mode -o "$O/base.apk" -I "$JAR" --manifest app/AndroidManifest.xml --java "$O/gen" \
-@@ -177,6 +182,13 @@ if [ -f build/guest-dns/idroid-dns-mac ]; then
+@@ -177,6 +184,13 @@ if [ -f build/guest-dns/idroid-dns-mac ]; then
  else
    echo "build-apk.sh: no build/guest-dns/idroid-dns-mac"
  fi
@@ -495,3 +1401,44 @@ index 8917b64..f242132 100755
  if [ -d build/guest-installer/share ]; then
    mkdir -p "$O/assets/share"
    cp -R build/guest-installer/share/Payload "$O/assets/share/"
+diff --git a/store/README.md b/store/README.md
+new file mode 100644
+index 0000000..e1755bd
+--- /dev/null
++++ b/store/README.md
+@@ -0,0 +1,20 @@
++# The store's catalog
++
++`catalog.json` is the list the Store app reads (from this repository's `main` branch, at
++`store/catalog.json`). Edit it on GitHub: the store picks the change up the next time it opens,
++without a new build.
++
++Each app (only `id` and `name` are required):
++
++| field | meaning |
++| --- | --- |
++| `id` | a short unique name (letters, digits, `-`, `_`) |
++| `name`, `subtitle` | what the list shows |
++| `icon` | `https://` link to a PNG |
++| `ipa`, `ipaSha256` | `https://` link to an **unencrypted** `.ipa` (and its SHA-256, optional): runs inside iPadOS |
++| `apk`, `apkSha256` | `https://` link to an Android `.apk` (and its SHA-256, optional) |
++| `package` | the Android package name, to show OPEN once it is installed |
++| `play` | the Play Store package name: GET opens its page there |
++
++GET picks by itself, in this order: IPA (if it is not encrypted by the App Store) → APK → Play
++Store page. Only add files you have the right to distribute.
+diff --git a/store/catalog.json b/store/catalog.json
+new file mode 100644
+index 0000000..356be61
+--- /dev/null
++++ b/store/catalog.json
+@@ -0,0 +1,9 @@
++{
++  "apps": [
++    { "id": "roblox",  "name": "Roblox",  "subtitle": "Android", "play": "com.roblox.client" },
++    { "id": "discord", "name": "Discord", "subtitle": "Android", "play": "com.discord" },
++    { "id": "whatsapp", "name": "WhatsApp", "subtitle": "Android", "play": "com.whatsapp" },
++    { "id": "spotify", "name": "Spotify", "subtitle": "Android", "play": "com.spotify.music" },
++    { "id": "youtube", "name": "YouTube", "subtitle": "Android", "play": "com.google.android.youtube" }
++  ]
++}

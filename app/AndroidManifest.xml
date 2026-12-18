@@ -11,6 +11,15 @@
     <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
     <!-- The panel link is a TCP socket on the loopback interface. -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- The store installs an Android app it downloaded, after the person's confirmation. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- The store tells which Android apps are installed, to offer OPEN in place of GET. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
     <!-- Optional guest LAN access, requested from Settings on Android 17+. -->
     <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
     <!-- The first-run guide: the firmware's download (DownloadService) and the checks. -->
@@ -60,6 +69,19 @@
             android:theme="@style/Theme.Idroid"
             android:taskAffinity="dev.idroid.panel.settings"
             android:screenOrientation="portrait" />
+        <!-- The store, an icon of its own beside the app's (StoreActivity). -->
+        <activity
+            android:name=".StoreActivity"
+            android:exported="true"
+            android:label="Store"
+            android:icon="@drawable/ic_store"
+            android:theme="@style/Theme.Idroid"
+            android:taskAffinity="dev.idroid.panel.store">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
         <activity
             android:name=".SetupActivity"
             android:exported="false"

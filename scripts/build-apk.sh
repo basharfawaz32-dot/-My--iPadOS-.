@@ -43,6 +43,8 @@ command -v zip >/dev/null || { echo "build-apk.sh: no zip: it packs the APK (ins
 # its APK is signed with that repository's key, which only it can update.
 if [ -n "$GITHUB_REPOSITORY" ]; then
   sed -i "s#\"tiann/iDroid\"#\"$GITHUB_REPOSITORY\"#" app/src/dev/idroid/panel/UpdateCheck.java
+  # ...and the store reads the catalog of that repository.
+  sed -i "s#\"tiann/iDroid\"#\"$GITHUB_REPOSITORY\"#" app/src/dev/idroid/panel/StoreActivity.java
 fi
 rm -rf "$O" && mkdir -p "$O/classes" "$O/dex" "$O/gen"
 "$BT/aapt2" compile --dir app/res -o "$O/res.zip"
