@@ -15,10 +15,10 @@ rm -rf "$O"
 app="$O/Payload/GuestAppStore.app"
 mkdir -p "$app" "$O/bridge-stub"
 xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O1 -Wall -fobjc-arc \
-  -framework Foundation -framework UIKit guest/appstore/main.m -o "$app/GuestAppStore"
+  -framework Foundation -framework UIKit -framework QuartzCore -framework CoreGraphics guest/appstore/main.m -o "$app/GuestAppStore"
 cp guest/appstore/Info.plist "$app/Info.plist"
 codesign -f -s - "$app"
 xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O1 -Wall -fobjc-arc \
-  -framework Foundation -framework UIKit bridge-stub/main.m -o "$O/bridge-stub/bridge-stub"
+  -framework Foundation -framework UIKit -framework QuartzCore -framework CoreGraphics bridge-stub/main.m -o "$O/bridge-stub/bridge-stub"
 codesign -f -s - "$O/bridge-stub/bridge-stub"
 ls -l "$app/GuestAppStore" "$O/bridge-stub/bridge-stub"

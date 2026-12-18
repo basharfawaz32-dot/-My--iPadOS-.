@@ -2344,7 +2344,7 @@ index 8917b64..0621146 100755
    cp -R build/guest-installer/share/Payload "$O/assets/share/"
 diff --git a/scripts/build-appstore.sh b/scripts/build-appstore.sh
 new file mode 100755
-index 0000000..26a95fe
+index 0000000..160a2e5
 --- /dev/null
 +++ b/scripts/build-appstore.sh
 @@ -0,0 +1,24 @@
@@ -2365,11 +2365,11 @@ index 0000000..26a95fe
 +app="$O/Payload/GuestAppStore.app"
 +mkdir -p "$app" "$O/bridge-stub"
 +xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O1 -Wall -fobjc-arc \
-+  -framework Foundation -framework UIKit guest/appstore/main.m -o "$app/GuestAppStore"
++  -framework Foundation -framework UIKit -framework QuartzCore -framework CoreGraphics guest/appstore/main.m -o "$app/GuestAppStore"
 +cp guest/appstore/Info.plist "$app/Info.plist"
 +codesign -f -s - "$app"
 +xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O1 -Wall -fobjc-arc \
-+  -framework Foundation -framework UIKit bridge-stub/main.m -o "$O/bridge-stub/bridge-stub"
++  -framework Foundation -framework UIKit -framework QuartzCore -framework CoreGraphics bridge-stub/main.m -o "$O/bridge-stub/bridge-stub"
 +codesign -f -s - "$O/bridge-stub/bridge-stub"
 +ls -l "$app/GuestAppStore" "$O/bridge-stub/bridge-stub"
 diff --git a/store/README.md b/store/README.md
