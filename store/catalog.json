@@ -1,9 +1,34 @@
 {
   "apps": [
-    { "id": "roblox",  "name": "Roblox",  "subtitle": "Android", "play": "com.roblox.client" },
-    { "id": "discord", "name": "Discord", "subtitle": "Android", "play": "com.discord" },
-    { "id": "whatsapp", "name": "WhatsApp", "subtitle": "Android", "play": "com.whatsapp" },
-    { "id": "spotify", "name": "Spotify", "subtitle": "Android", "play": "com.spotify.music" },
-    { "id": "youtube", "name": "YouTube", "subtitle": "Android", "play": "com.google.android.youtube" }
+    {
+      "id": "roblox",
+      "name": "Roblox",
+      "bundle": "com.roblox.robloxmobile",
+      "play": "com.roblox.client"
+    },
+    {
+      "id": "discord",
+      "name": "Discord",
+      "bundle": "com.hammerandchisel.discord",
+      "play": "com.discord"
+    },
+    {
+      "id": "whatsapp",
+      "name": "WhatsApp",
+      "bundle": "net.whatsapp.WhatsApp",
+      "play": "com.whatsapp"
+    },
+    {
+      "id": "spotify",
+      "name": "Spotify",
+      "bundle": "com.spotify.client",
+      "play": "com.spotify.music"
+    },
+    {
+      "id": "youtube",
+      "name": "YouTube",
+      "bundle": "com.google.ios.youtube",
+      "play": "com.google.android.youtube"
+    }
   ]
 }

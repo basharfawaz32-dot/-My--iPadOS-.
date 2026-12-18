@@ -194,6 +194,7 @@ public final class MainActivity extends Activity {
         };
         Kernel.onEnd = end;
         DeviceProfile.applyOnce(this);  // a known tablet's settings, once
+        dev.idroid.custom.bridge.BridgeServer.start(this);  // the App Store's and the stubs' link to Android
         iosTransitions();  // opens and closes like an iPadOS app
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         // The whole screen, under the system bars and around a camera cutout, as the

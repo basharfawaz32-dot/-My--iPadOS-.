@@ -53,6 +53,7 @@ final class GuestFiles {
         shallowFramebuffer(root);
         timeZone(root, device);
         registry(c, root);
+        if (device == Device.PAD) StoreGuest.prepare(c, root);  // this project's App Store, in place of the built-in one
         if (enableCamera) camera(c, root);
     }
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Step 1 test piece: a stub iPadOS app standing in for one Android app.
-// Info.plist must carry the key IDAndroidPackage (e.g. "com.roblox.client").
-// Build with the iOS SDK for arm64e, like the other guest programs.
+// A stub iPadOS app standing in for one Android app. StoreBackend writes its Info.plist (the
+// key IDAndroidPackage, e.g. "com.roblox.client"; the scene class StubScene) and icon.
+// Built by scripts/build-appstore.sh with the iOS SDK.
 #import <UIKit/UIKit.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -40,29 +40,36 @@ static BOOL SendLaunch(NSString *pkg) {
 }
 
 @interface StubDelegate : UIResponder <UIApplicationDelegate>
+@end
+@implementation StubDelegate
+@end
+
+// The scene the stub's Info.plist names (StubScene): a black screen, and the Android app is
+// asked for each time the icon is tapped.
+@interface StubScene : UIResponder <UIWindowSceneDelegate>
 @property(strong, nonatomic) UIWindow *window;
 @end
 
-@implementation StubDelegate
+@implementation StubScene
 
-- (BOOL)application:(UIApplication *)application
-    didFinishLaunchingWithOptions:(NSDictionary *)options {
-    self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+- (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)options {
+    self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
     UIViewController *vc = [UIViewController new];
     vc.view.backgroundColor = UIColor.blackColor;
     self.window.rootViewController = vc;
     [self.window makeKeyAndVisible];
-    return YES;
 }
 
 // Runs on first launch and every time the icon is tapped again.
-- (void)applicationDidBecomeActive:(UIApplication *)application {
+- (void)sceneDidBecomeActive:(UIScene *)scene {
     NSString *pkg = NSBundle.mainBundle.infoDictionary[@"IDAndroidPackage"];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         BOOL ok = SendLaunch(pkg);
         NSLog(@"[idbridge] launch %@ -> %@", pkg, ok ? @"OK" : @"FAILED");
     });
 }
+
+- (void)sceneDidDisconnect:(UIScene *)scene { self.window = nil; }
 
 @end
 

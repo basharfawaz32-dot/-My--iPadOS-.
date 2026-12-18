@@ -181,6 +181,40 @@ final class Installer {
         else wake(new File(inbox, ".wake"));
     }
 
+    /**
+     * IPA files (file or content URIs) into iOS, as handle does for a share, without an
+     * Activity or the history screen: the store's bridge (StoreBackend) has none.
+     */
+    static void handleFiles(Context context, java.util.List<Uri> files) {
+        Context app = context.getApplicationContext();
+        Device device = Device.current(app);
+        if (!device.ios()) return;
+        File home = device.home(app);
+        run(home, () -> {
+            try {
+                InstallJobs store = new InstallJobs(home);
+                try { store.recover(); }
+                catch (IOException e) { Log.w(TAG, "Cannot recover earlier IPA jobs", e); }
+                for (Uri u : files) {
+                    String name = displayName(app, u);
+                    InstallJobs.Job j = new InstallJobs.Job(InstallJobs.newId(),
+                            name != null ? name : String.valueOf(u.getLastPathSegment()));
+                    store.save(j, "queued", "");
+                    install(app, store, j, u);
+                }
+                store.recover();
+            } catch (IOException | RuntimeException e) {
+                Log.e(TAG, "IPA queue unavailable", e);
+                toast(app, app.getString(R.string.ipa_status_error));
+            }
+        });
+    }
+
+    /** A byte into the install daemon's FIFO, for a bundle another class staged in the inbox. */
+    static void wakeInstaller(File inbox) {
+        wake(new File(inbox, ".wake"));
+    }
+
     static void manageHelper(Activity activity, Device device) {
         if (!device.installed(activity)) {  // the Assistant goes into a root: there is none to take it
             toast(activity, activity.getString(R.string.ipa_no_ios));

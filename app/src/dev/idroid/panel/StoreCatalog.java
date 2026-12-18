@@ -13,6 +13,7 @@ final class StoreCatalog {
     /** One app. A source that is missing is null; StoreActivity picks the first that works. */
     static final class App {
         String id, name, subtitle, icon;
+        String bundle;               // the iOS bundle identifier, to match the App Store's listing
         String ipa, ipaSha256;       // an unencrypted IPA: runs inside iPadOS
         String apk, apkSha256;       // an Android APK, downloaded and installed
         String androidPackage;       // the Android app's package, to open it when installed
@@ -30,6 +31,7 @@ final class StoreCatalog {
             a.id = o.optString("id", "");
             a.name = o.optString("name", "");
             if (a.id.isEmpty() || a.name.isEmpty()) continue;
+            a.bundle = text(o, "bundle");
             a.subtitle = text(o, "subtitle");
             a.icon = url(o, "icon");
             a.ipa = url(o, "ipa");

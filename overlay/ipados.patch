@@ -1,3 +1,40 @@
+diff --git a/.github/workflows/apk.yml b/.github/workflows/apk.yml
+index 5d2e0da..8077c1a 100644
+--- a/.github/workflows/apk.yml
++++ b/.github/workflows/apk.yml
+@@ -69,7 +69,7 @@ jobs:
+         run: |
+           INPUTS=$(git ls-files -s -- guest site/idroid-logo.svg scripts/build-camera.sh \
+             scripts/build-audio.sh scripts/build-installer.sh scripts/build-dns.sh \
+-            scripts/build-location.sh \
++            scripts/build-location.sh scripts/build-appstore.sh bridge-stub \
+             scripts/build-gpu.sh gpu/env.sh gpu/sources.lock gpu/patches/reims-vgpu gpu/bundle)
+           [ -n "$INPUTS" ]
+           echo "key=ios-xcode-${XCODE_VERSION}-$(printf '%s\n' "$INPUTS" | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+@@ -111,6 +111,11 @@ jobs:
+           scripts/build-installer.sh
+           scripts/build-dns.sh
+           scripts/build-location.sh
++      # This project's App Store and the stub app: a failure here leaves them out of the APK
++      # (and the built-in App Store as it is), it does not stop the build.
++      - name: App Store and stub app
++        run: |
++          scripts/build-appstore.sh || { echo "::warning::the App Store app did not build; the APK goes without it"; rm -rf build/guest-appstore; }
+       - name: Metal bundles
+         if: steps.bundle.outputs.cache-hit != 'true'
+         run: |
+@@ -121,8 +126,10 @@ jobs:
+       - name: Pack
+         run: |
+           mkdir -p build/ios
++          EXTRA=""
++          [ -d build/guest-appstore ] && EXTRA="guest-appstore"
+           tar -cf build/ios/ios.tar -C build camera guest-audio guest-audio-mac guest-installer guest-dns \
+-            guest-location \
++            guest-location $EXTRA \
+             gpu/bundle/reims-graphics.bundle gpu/bundle-watch/reims-graphics.bundle \
+             gpu/bundle-mac/reims-graphics.bundle
+           ls -l build/ios
 diff --git a/.github/workflows/sync-upstream.yml b/.github/workflows/sync-upstream.yml
 new file mode 100644
 index 0000000..4efd713
@@ -91,16 +128,16 @@ index 0000000..4efd713
 +          git push origin "HEAD:$BRANCH"
 +          git push -f origin "refs/tags/$TAG"
 diff --git a/app/AndroidManifest.xml b/app/AndroidManifest.xml
-index 73d5e8a..215f3db 100644
+index 73d5e8a..1fd83c5 100644
 --- a/app/AndroidManifest.xml
 +++ b/app/AndroidManifest.xml
 @@ -11,6 +11,15 @@
      <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
      <!-- The panel link is a TCP socket on the loopback interface. -->
      <uses-permission android:name="android.permission.INTERNET" />
-+    <!-- The store installs an Android app it downloaded, after the person's confirmation. -->
++    <!-- The store's bridge installs an Android app it downloaded, after the person's confirmation. -->
 +    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
-+    <!-- The store tells which Android apps are installed, to offer OPEN in place of GET. -->
++    <!-- The bridge tells which Android apps are installed, so that the store can offer OPEN. -->
 +    <queries>
 +        <intent>
 +            <action android:name="android.intent.action.MAIN" />
@@ -110,26 +147,6 @@ index 73d5e8a..215f3db 100644
      <!-- Optional guest LAN access, requested from Settings on Android 17+. -->
      <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
      <!-- The first-run guide: the firmware's download (DownloadService) and the checks. -->
-@@ -60,6 +69,19 @@
-             android:theme="@style/Theme.Idroid"
-             android:taskAffinity="dev.idroid.panel.settings"
-             android:screenOrientation="portrait" />
-+        <!-- The store, an icon of its own beside the app's (StoreActivity). -->
-+        <activity
-+            android:name=".StoreActivity"
-+            android:exported="true"
-+            android:label="Store"
-+            android:icon="@drawable/ic_store"
-+            android:theme="@style/Theme.Idroid"
-+            android:taskAffinity="dev.idroid.panel.store">
-+            <intent-filter>
-+                <action android:name="android.intent.action.MAIN" />
-+                <category android:name="android.intent.category.LAUNCHER" />
-+            </intent-filter>
-+        </activity>
-         <activity
-             android:name=".SetupActivity"
-             android:exported="false"
 diff --git a/app/res/anim/ios_close_enter.xml b/app/res/anim/ios_close_enter.xml
 new file mode 100644
 index 0000000..f5a09d3
@@ -197,29 +214,6 @@ index 0000000..599361e
 +        android:fromAlpha="1.0" android:toAlpha="1.0"
 +        android:duration="320" />
 +</set>
-diff --git a/app/res/drawable/ic_store.xml b/app/res/drawable/ic_store.xml
-new file mode 100644
-index 0000000..23e090f
---- /dev/null
-+++ b/app/res/drawable/ic_store.xml
-@@ -0,0 +1,17 @@
-+<?xml version="1.0" encoding="utf-8"?>
-+<!-- The store's icon: a blue rounded square with an arrow down into a tray. -->
-+<vector xmlns:android="http://schemas.android.com/apk/res/android"
-+    android:width="108dp"
-+    android:height="108dp"
-+    android:viewportWidth="108"
-+    android:viewportHeight="108">
-+    <path
-+        android:fillColor="#1C8CFF"
-+        android:pathData="M24,0 L84,0 A24,24 0 0 1 108,24 L108,84 A24,24 0 0 1 84,108 L24,108 A24,24 0 0 1 0,84 L0,24 A24,24 0 0 1 24,0 Z" />
-+    <path
-+        android:fillColor="#FFFFFF"
-+        android:pathData="M50,26 L58,26 L58,52 L69,52 L54,70 L39,52 L50,52 Z" />
-+    <path
-+        android:fillColor="#FFFFFF"
-+        android:pathData="M32,74 L76,74 L76,82 L32,82 Z" />
-+</vector>
 diff --git a/app/src/dev/idroid/custom/bridge/.gitkeep b/app/src/dev/idroid/custom/bridge/.gitkeep
 new file mode 100644
 index 0000000..8b13789
@@ -229,14 +223,14 @@ index 0000000..8b13789
 +
 diff --git a/app/src/dev/idroid/custom/bridge/BridgeServer.java b/app/src/dev/idroid/custom/bridge/BridgeServer.java
 new file mode 100644
-index 0000000..10e0783
+index 0000000..b12213c
 --- /dev/null
 +++ b/app/src/dev/idroid/custom/bridge/BridgeServer.java
-@@ -0,0 +1,102 @@
+@@ -0,0 +1,149 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
-+// Step 1 test piece: a loopback server inside the Android app.
-+// A stub iPadOS app connects, sends one line with an Android package name,
-+// and this server launches that Android app.
++// A loopback server inside the Android app. Two kinds of client:
++// - a stub iPadOS app sends one line with an Android package name; the app is launched;
++// - the App Store inside iPadOS (guest/appstore) sends HTTP GETs (StoreBackend answers them).
 +package dev.idroid.custom.bridge;
 +
 +import android.content.Context;
@@ -250,8 +244,13 @@ index 0000000..10e0783
 +import java.net.InetAddress;
 +import java.net.ServerSocket;
 +import java.net.Socket;
++import java.net.URLDecoder;
 +import java.nio.charset.StandardCharsets;
++import java.util.HashMap;
++import java.util.Map;
 +import java.util.regex.Pattern;
++
++import dev.idroid.panel.StoreBackend;
 +
 +public final class BridgeServer {
 +    private static final String TAG = "IDBridge";
@@ -299,17 +298,53 @@ index 0000000..10e0783
 +
 +    private void handle(Socket s) {
 +        try (Socket sock = s) {
-+            sock.setSoTimeout(3000);
++            sock.setSoTimeout(15000);
 +            BufferedReader in = new BufferedReader(
 +                    new InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8));
 +            String line = in.readLine();
-+            String reply = launch(line == null ? "" : line.trim()) ? "OK\n" : "ERR\n";
 +            OutputStream out = sock.getOutputStream();
-+            out.write(reply.getBytes(StandardCharsets.UTF_8));
++            if (line != null && line.startsWith("GET ")) {
++                // The App Store inside iPadOS (guest/appstore): HTTP, one request a connection.
++                String h;
++                while ((h = in.readLine()) != null && !h.isEmpty()) { /* the headers are not used */ }
++                String[] parts = line.split(" ");
++                String target = parts.length > 1 ? parts[1] : "/";
++                String body = StoreBackend.handle(app, pathOf(target), queryOf(target));
++                byte[] data = body.getBytes(StandardCharsets.UTF_8);
++                String head = "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\n"
++                        + "Content-Length: " + data.length + "\r\nConnection: close\r\n\r\n";
++                out.write(head.getBytes(StandardCharsets.UTF_8));
++                out.write(data);
++            } else {
++                // The stub apps' line: an Android package name, and the app is launched.
++                String reply = launch(line == null ? "" : line.trim()) ? "OK\n" : "ERR\n";
++                out.write(reply.getBytes(StandardCharsets.UTF_8));
++            }
 +            out.flush();
 +        } catch (IOException e) {
 +            Log.w(TAG, "client error", e);
 +        }
++    }
++
++    private static String pathOf(String target) {
++        int q = target.indexOf('?');
++        return q < 0 ? target : target.substring(0, q);
++    }
++
++    private static Map<String, String> queryOf(String target) {
++        Map<String, String> out = new HashMap<>();
++        int q = target.indexOf('?');
++        if (q < 0) return out;
++        for (String pair : target.substring(q + 1).split("&")) {
++            int eq = pair.indexOf('=');
++            if (eq <= 0) continue;
++            try {
++                out.put(URLDecoder.decode(pair.substring(0, eq), "UTF-8"), URLDecoder.decode(pair.substring(eq + 1), "UTF-8"));
++            } catch (IOException | IllegalArgumentException e) {
++                // a pair that does not decode is left out
++            }
++        }
++        return out;
 +    }
 +
 +    private boolean launch(String pkg) {
@@ -321,8 +356,14 @@ index 0000000..10e0783
 +        }
 +        Intent i = app.getPackageManager().getLaunchIntentForPackage(pkg);
 +        if (i == null) {
-+            Log.w(TAG, "no launch intent for " + pkg);
-+            return false;
++            // Not installed (yet): its Play Store page, where the person can get it.
++            Log.w(TAG, "no launch intent for " + pkg + ": opening its Play Store page");
++            try {
++                StoreBackend.openPlay(app, pkg);
++                return true;
++            } catch (RuntimeException e) {
++                return false;
++            }
 +        }
 +        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
 +        try {
@@ -389,20 +430,78 @@ index 0000000..65dec96
 +        return isHonor() ? "honor" : "none";
 +    }
 +}
+diff --git a/app/src/dev/idroid/panel/GuestFiles.java b/app/src/dev/idroid/panel/GuestFiles.java
+index 70095b5..5d281d6 100644
+--- a/app/src/dev/idroid/panel/GuestFiles.java
++++ b/app/src/dev/idroid/panel/GuestFiles.java
+@@ -53,6 +53,7 @@ final class GuestFiles {
+         shallowFramebuffer(root);
+         timeZone(root, device);
+         registry(c, root);
++        if (device == Device.PAD) StoreGuest.prepare(c, root);  // this project's App Store, in place of the built-in one
+         if (enableCamera) camera(c, root);
+     }
+ 
+diff --git a/app/src/dev/idroid/panel/Installer.java b/app/src/dev/idroid/panel/Installer.java
+index fad865a..a4f34af 100644
+--- a/app/src/dev/idroid/panel/Installer.java
++++ b/app/src/dev/idroid/panel/Installer.java
+@@ -181,6 +181,40 @@ final class Installer {
+         else wake(new File(inbox, ".wake"));
+     }
+ 
++    /**
++     * IPA files (file or content URIs) into iOS, as handle does for a share, without an
++     * Activity or the history screen: the store's bridge (StoreBackend) has none.
++     */
++    static void handleFiles(Context context, java.util.List<Uri> files) {
++        Context app = context.getApplicationContext();
++        Device device = Device.current(app);
++        if (!device.ios()) return;
++        File home = device.home(app);
++        run(home, () -> {
++            try {
++                InstallJobs store = new InstallJobs(home);
++                try { store.recover(); }
++                catch (IOException e) { Log.w(TAG, "Cannot recover earlier IPA jobs", e); }
++                for (Uri u : files) {
++                    String name = displayName(app, u);
++                    InstallJobs.Job j = new InstallJobs.Job(InstallJobs.newId(),
++                            name != null ? name : String.valueOf(u.getLastPathSegment()));
++                    store.save(j, "queued", "");
++                    install(app, store, j, u);
++                }
++                store.recover();
++            } catch (IOException | RuntimeException e) {
++                Log.e(TAG, "IPA queue unavailable", e);
++                toast(app, app.getString(R.string.ipa_status_error));
++            }
++        });
++    }
++
++    /** A byte into the install daemon's FIFO, for a bundle another class staged in the inbox. */
++    static void wakeInstaller(File inbox) {
++        wake(new File(inbox, ".wake"));
++    }
++
+     static void manageHelper(Activity activity, Device device) {
+         if (!device.installed(activity)) {  // the Assistant goes into a root: there is none to take it
+             toast(activity, activity.getString(R.string.ipa_no_ios));
 diff --git a/app/src/dev/idroid/panel/MainActivity.java b/app/src/dev/idroid/panel/MainActivity.java
-index 1974506..090e6c6 100644
+index 1974506..2824090 100644
 --- a/app/src/dev/idroid/panel/MainActivity.java
 +++ b/app/src/dev/idroid/panel/MainActivity.java
-@@ -193,6 +193,8 @@ public final class MainActivity extends Activity {
+@@ -193,6 +193,9 @@ public final class MainActivity extends Activity {
              });
          };
          Kernel.onEnd = end;
 +        DeviceProfile.applyOnce(this);  // a known tablet's settings, once
++        dev.idroid.custom.bridge.BridgeServer.start(this);  // the App Store's and the stubs' link to Android
 +        iosTransitions();  // opens and closes like an iPadOS app
          getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
          // The whole screen, under the system bars and around a camera cutout, as the
          // phone's own panel goes around its.
-@@ -611,6 +613,18 @@ public final class MainActivity extends Activity {
+@@ -611,6 +614,18 @@ public final class MainActivity extends Activity {
          catch (java.io.IOException e) { android.util.Log.w("iDroidCamera", "Cannot serve camera", e); }
      }
  
@@ -449,19 +548,202 @@ index 0b2d5cf..e04a337 100644
          }
          laidOutSize = hostSize;  // 0 where the rectangle is not made for the host's pictures
          float left = (width - w) / 2, top = (height - h) / 2;
-diff --git a/app/src/dev/idroid/panel/StoreActivity.java b/app/src/dev/idroid/panel/StoreActivity.java
+diff --git a/app/src/dev/idroid/panel/PlistTools.java b/app/src/dev/idroid/panel/PlistTools.java
 new file mode 100644
-index 0000000..edc92be
+index 0000000..24abd45
 --- /dev/null
-+++ b/app/src/dev/idroid/panel/StoreActivity.java
-@@ -0,0 +1,541 @@
++++ b/app/src/dev/idroid/panel/PlistTools.java
+@@ -0,0 +1,180 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +package dev.idroid.panel;
 +
-+import android.app.Activity;
-+import android.app.PendingIntent;
++import java.io.ByteArrayOutputStream;
++import java.io.IOException;
++import java.nio.charset.StandardCharsets;
++import java.util.ArrayList;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++
++/**
++ * Just enough of property lists to add one key to an app's Info.plist (which the firmware keeps
++ * as a binary plist): reads a binary or an XML one, and writes an XML one, which iOS reads as
++ * well. Used to tag the built-in App Store as hidden (StoreGuest).
++ */
++final class PlistTools {
++    private PlistTools() { }
++
++    /** `plist` with SBAppTags = ["hidden"], as XML; null if it cannot be read, or already has the key. */
++    static byte[] hidden(byte[] plist) {
++        try {
++            String xml;
++            if (plist.length > 8 && new String(plist, 0, 6, StandardCharsets.ISO_8859_1).equals("bplist")) {
++                Object root = new Binary(plist).read();
++                if (!(root instanceof Map)) return null;
++                @SuppressWarnings("unchecked") Map<String, Object> dict = (Map<String, Object>) root;
++                if (dict.containsKey("SBAppTags")) return null;
++                List<Object> tags = new ArrayList<>();
++                tags.add("hidden");
++                dict.put("SBAppTags", tags);
++                StringBuilder sb = new StringBuilder("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++                        + "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
++                        + "<plist version=\"1.0\">\n");
++                write(sb, dict);
++                sb.append("</plist>\n");
++                xml = sb.toString();
++            } else {
++                xml = new String(plist, StandardCharsets.UTF_8);
++                if (xml.contains("SBAppTags")) return null;
++                int end = xml.lastIndexOf("</dict>");
++                if (end < 0 || !xml.contains("<plist")) return null;
++                xml = xml.substring(0, end) + "<key>SBAppTags</key><array><string>hidden</string></array>\n"
++                        + xml.substring(end);
++            }
++            return xml.getBytes(StandardCharsets.UTF_8);
++        } catch (IOException | RuntimeException e) {
++            return null;
++        }
++    }
++
++    // ---- XML out ----
++
++    private static void write(StringBuilder sb, Object o) {
++        if (o instanceof Map) {
++            sb.append("<dict>");
++            for (Map.Entry<?, ?> e : ((Map<?, ?>) o).entrySet()) {
++                sb.append("<key>").append(esc(String.valueOf(e.getKey()))).append("</key>");
++                write(sb, e.getValue());
++            }
++            sb.append("</dict>\n");
++        } else if (o instanceof List) {
++            sb.append("<array>");
++            for (Object x : (List<?>) o) write(sb, x);
++            sb.append("</array>");
++        } else if (o instanceof Boolean) {
++            sb.append(((Boolean) o) ? "<true/>" : "<false/>");
++        } else if (o instanceof Long) {
++            sb.append("<integer>").append(o).append("</integer>");
++        } else if (o instanceof Double) {
++            sb.append("<real>").append(o).append("</real>");
++        } else if (o instanceof byte[]) {
++            sb.append("<data>").append(java.util.Base64.getEncoder().encodeToString((byte[]) o)).append("</data>");
++        } else if (o instanceof java.util.Date) {
++            java.text.SimpleDateFormat f = new java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", java.util.Locale.ROOT);
++            f.setTimeZone(java.util.TimeZone.getTimeZone("UTC"));
++            sb.append("<date>").append(f.format((java.util.Date) o)).append("</date>");
++        } else {
++            sb.append("<string>").append(esc(String.valueOf(o))).append("</string>");
++        }
++    }
++
++    private static String esc(String s) {
++        StringBuilder sb = new StringBuilder();
++        for (int i = 0; i < s.length(); i++) {
++            char c = s.charAt(i);
++            if (c == '<') sb.append("&lt;");
++            else if (c == '>') sb.append("&gt;");
++            else if (c == '&') sb.append("&amp;");
++            else if (c < 0x20 && c != '\t' && c != '\n' && c != '\r') continue;
++            else sb.append(c);
++        }
++        return sb.toString();
++    }
++
++    // ---- binary in ----
++
++    private static final class Binary {
++        private final byte[] b;
++        private final int offsetSize, refSize, count;
++        private final long top, table;
++
++        Binary(byte[] b) throws IOException {
++            this.b = b;
++            if (b.length < 40) throw new IOException("short");
++            int t = b.length - 32;
++            offsetSize = b[t + 6] & 0xFF;
++            refSize = b[t + 7] & 0xFF;
++            long n = uint(t + 8, 8), root = uint(t + 16, 8);
++            table = uint(t + 24, 8);
++            if (n > 1_000_000 || offsetSize < 1 || offsetSize > 8 || refSize < 1 || refSize > 8
++                    || table + n * offsetSize > t) throw new IOException("bad trailer");
++            count = (int) n;
++            top = root;
++        }
++
++        Object read() throws IOException { return object(top, 0); }
++
++        private long uint(long pos, int size) {
++            long v = 0;
++            for (int i = 0; i < size; i++) v = v << 8 | (b[(int) pos + i] & 0xFF);
++            return v;
++        }
++
++        private Object object(long ref, int depth) throws IOException {
++            if (depth > 64 || ref < 0 || ref >= count) throw new IOException("bad reference");
++            int pos = (int) uint(table + ref * offsetSize, offsetSize);
++            int marker = b[pos] & 0xFF, type = marker >> 4, low = marker & 0xF;
++            switch (type) {
++                case 0x0:
++                    if (low == 8) return Boolean.FALSE;
++                    if (low == 9) return Boolean.TRUE;
++                    return "";
++                case 0x1: return Long.valueOf(uint(pos + 1, 1 << low));
++                case 0x2: {
++                    int size = 1 << low;
++                    return Double.valueOf(size == 4 ? Float.intBitsToFloat((int) uint(pos + 1, 4))
++                            : Double.longBitsToDouble(uint(pos + 1, 8)));
++                }
++                case 0x3: return new java.util.Date(978307200000L + (long) (Double.longBitsToDouble(uint(pos + 1, 8)) * 1000));
++                default: break;
++            }
++            int[] at = {pos + 1};
++            long len = low;
++            if (low == 0xF) {
++                int m = b[at[0]] & 0xFF;
++                int size = 1 << (m & 0xF);
++                len = uint(at[0] + 1, size);
++                at[0] += 1 + size;
++            }
++            if (len < 0 || len > b.length) throw new IOException("bad length");
++            int n = (int) len;
++            switch (type) {
++                case 0x4: {
++                    byte[] data = new byte[n];
++                    System.arraycopy(b, at[0], data, 0, n);
++                    return data;
++                }
++                case 0x5: return new String(b, at[0], n, StandardCharsets.US_ASCII);
++                case 0x6: return new String(b, at[0], n * 2, StandardCharsets.UTF_16BE);
++                case 0x8: return Long.valueOf(uint(at[0], n + 1));
++                case 0xA: {
++                    List<Object> list = new ArrayList<>();
++                    for (int i = 0; i < n; i++) list.add(object(uint(at[0] + (long) i * refSize, refSize), depth + 1));
++                    return list;
++                }
++                case 0xD: {
++                    Map<String, Object> map = new LinkedHashMap<>();
++                    for (int i = 0; i < n; i++) {
++                        Object k = object(uint(at[0] + (long) i * refSize, refSize), depth + 1);
++                        Object v = object(uint(at[0] + (long) (n + i) * refSize, refSize), depth + 1);
++                        map.put(String.valueOf(k), v);
++                    }
++                    return map;
++                }
++                default: throw new IOException("unsupported type " + type);
++            }
++        }
++    }
++}
+diff --git a/app/src/dev/idroid/panel/StoreBackend.java b/app/src/dev/idroid/panel/StoreBackend.java
+new file mode 100644
+index 0000000..019e0ac
+--- /dev/null
++++ b/app/src/dev/idroid/panel/StoreBackend.java
+@@ -0,0 +1,602 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++package dev.idroid.panel;
++
 +import android.content.BroadcastReceiver;
-+import android.content.ClipData;
 +import android.content.Context;
 +import android.content.Intent;
 +import android.content.IntentFilter;
@@ -469,25 +751,17 @@ index 0000000..edc92be
 +import android.content.pm.PackageInstaller;
 +import android.graphics.Bitmap;
 +import android.graphics.BitmapFactory;
-+import android.graphics.Color;
-+import android.graphics.drawable.GradientDrawable;
++import android.graphics.Canvas;
++import android.graphics.Paint;
++import android.graphics.Typeface;
 +import android.net.Uri;
 +import android.os.Build;
-+import android.os.Bundle;
-+import android.os.Handler;
-+import android.os.Looper;
 +import android.provider.Settings;
-+import android.text.Editable;
-+import android.text.TextWatcher;
 +import android.util.Log;
-+import android.view.Gravity;
-+import android.view.View;
-+import android.view.ViewGroup;
-+import android.widget.EditText;
-+import android.widget.LinearLayout;
-+import android.widget.ScrollView;
-+import android.widget.TextView;
-+import android.widget.Toast;
++
++import org.json.JSONArray;
++import org.json.JSONException;
++import org.json.JSONObject;
 +
 +import java.io.ByteArrayOutputStream;
 +import java.io.File;
@@ -498,474 +772,556 @@ index 0000000..edc92be
 +import java.io.OutputStream;
 +import java.net.HttpURLConnection;
 +import java.net.URL;
++import java.net.URLEncoder;
 +import java.security.MessageDigest;
 +import java.util.ArrayList;
++import java.util.Collections;
 +import java.util.List;
 +import java.util.Locale;
++import java.util.Map;
++import java.util.concurrent.ConcurrentHashMap;
 +import java.util.concurrent.ExecutorService;
 +import java.util.concurrent.Executors;
++import java.util.concurrent.Future;
 +
 +/**
-+ * The store: a list of apps from the catalog, each with a GET button that picks the way by
-+ * itself. An unencrypted IPA goes into iPadOS (Installer); one the App Store encrypted, or an
-+ * app with no IPA, comes as an Android app: an APK downloaded and installed, or its Play Store
-+ * page. The circle on the icon is the download. Nothing is installed without a tap.
++ * What the App Store inside iPadOS (guest/appstore) asks the bridge for (BridgeServer, over
++ * 127.0.0.1): the listings, from Apple's public iTunes Search API merged with the catalog
++ * (store/catalog.json), and the installs. GET picks by itself: an unencrypted IPA goes into
++ * iPadOS (Installer); otherwise the app is the Android one: a stub app on the Home Screen
++ * (bridge-stub) that opens it, and the APK or the Play Store page behind it.
 + */
-+public final class StoreActivity extends Activity {
++public final class StoreBackend {
 +    private static final String TAG = "iDroidStore";
 +    /** The repository whose store/catalog.json is read; the build puts the building repository here. */
 +    static final String REPO = "tiann/iDroid";
 +    private static final String RESULT = "dev.idroid.panel.STORE_RESULT";
 +    private static final String PREFS = "store";
++    private static final long FEATURED_TTL = 10 * 60 * 1000L;
 +
-+    private static final String DEFAULT_CATALOG = "{\"apps\":["
-+            + "{\"id\":\"roblox\",\"name\":\"Roblox\",\"subtitle\":\"Android\",\"play\":\"com.roblox.client\"},"
-+            + "{\"id\":\"discord\",\"name\":\"Discord\",\"subtitle\":\"Android\",\"play\":\"com.discord\"},"
-+            + "{\"id\":\"whatsapp\",\"name\":\"WhatsApp\",\"subtitle\":\"Android\",\"play\":\"com.whatsapp\"},"
-+            + "{\"id\":\"spotify\",\"name\":\"Spotify\",\"subtitle\":\"Android\",\"play\":\"com.spotify.music\"},"
-+            + "{\"id\":\"youtube\",\"name\":\"YouTube\",\"subtitle\":\"Android\",\"play\":\"com.google.android.youtube\"}"
-+            + "]}";
++    private static final ExecutorService pool = Executors.newCachedThreadPool(r -> {
++        Thread t = new Thread(r, "idstore");
++        t.setDaemon(true);
++        return t;
++    });
++    private static final Map<String, Task> tasks = new ConcurrentHashMap<>();
++    private static boolean receiverReady;
++    private static String featuredJson;
++    private static long featuredAt;
 +
-+    private final ExecutorService io = Executors.newFixedThreadPool(3);
-+    private final Handler ui = new Handler(Looper.getMainLooper());
-+    private final List<Row> rows = new ArrayList<>();
-+    private LinearLayout list;
-+    private SharedPreferences prefs;
-+    private final BroadcastReceiver installResult = new BroadcastReceiver() {
-+        @Override public void onReceive(Context c, Intent i) {
-+            int status = i.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE);
-+            if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
-+                Intent confirm = i.getParcelableExtra(Intent.EXTRA_INTENT);
-+                if (confirm != null) startActivity(confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-+            } else if (status != PackageInstaller.STATUS_SUCCESS) {
-+                toast(t("Install failed", "فشل التثبيت"));
++    private static final class Task {
++        volatile String state = "busy";   // busy | done | external | error
++        volatile float progress = 0f;
++        volatile String message = "";
++    }
++
++    private StoreBackend() { }
++
++    /** The answer for one request of the store app, as JSON. Never throws. */
++    public static String handle(Context context, String path, Map<String, String> q) {
++        Context c = context.getApplicationContext();
++        try {
++            switch (path) {
++                case "/ping": return new JSONObject().put("ok", true).toString();
++                case "/featured": return featured(c);
++                case "/search": return search(c, q.get("q"));
++                case "/install": return install(c, q.get("bundle"), q.get("name"), q.get("icon"));
++                case "/status": return status(c, q.get("bundle"));
++                default: return error("not found");
 +            }
-+            refresh();
++        } catch (Exception e) {
++            Log.w(TAG, path + " failed", e);
++            return error(String.valueOf(e.getMessage()));
 +        }
-+    };
-+
-+    private static final class Row {
-+        StoreCatalog.App app;
-+        View view;
-+        StoreViews.Icon icon;
-+        StoreViews.Get get;
-+        TextView sub;
-+        boolean busy;
 +    }
 +
-+    @Override
-+    protected void onCreate(Bundle b) {
-+        super.onCreate(b);
-+        prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
-+        float d = getResources().getDisplayMetrics().density;
-+        LinearLayout page = new LinearLayout(this);
-+        page.setOrientation(LinearLayout.VERTICAL);
-+        page.setBackgroundColor(0xFFF2F2F7);
-+        page.setPadding(Math.round(24 * d), Math.round(28 * d), Math.round(24 * d), 0);
++    private static String error(String message) {
++        try { return new JSONObject().put("ok", false).put("error", message).toString(); }
++        catch (JSONException e) { return "{\"ok\":false}"; }
++    }
 +
-+        TextView title = new TextView(this);
-+        title.setText(t("Store", "المتجر"));
-+        title.setTextSize(34);
-+        title.setTextColor(0xFF000000);
-+        title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
-+        page.addView(title);
++    // ---- listings ----
 +
-+        EditText search = new EditText(this);
-+        search.setHint(t("Search", "بحث"));
-+        search.setSingleLine(true);
-+        search.setTextColor(0xFF000000);
-+        search.setHintTextColor(0xFF8E8E93);
-+        GradientDrawable box = new GradientDrawable();
-+        box.setColor(0xFFE3E3E8);
-+        box.setCornerRadius(10 * d);
-+        search.setBackground(box);
-+        search.setPadding(Math.round(14 * d), Math.round(10 * d), Math.round(14 * d), Math.round(10 * d));
-+        LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
-+                ViewGroup.LayoutParams.WRAP_CONTENT);
-+        sp.topMargin = Math.round(12 * d);
-+        sp.bottomMargin = Math.round(12 * d);
-+        page.addView(search, sp);
-+        search.addTextChangedListener(new TextWatcher() {
-+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
-+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) { }
-+            @Override public void afterTextChanged(Editable e) { filter(e.toString()); }
-+        });
++    private static synchronized String featured(Context c) throws Exception {
++        long now = System.currentTimeMillis();
++        if (featuredJson != null && now - featuredAt < FEATURED_TTL) return withStates(c, featuredJson);
++        List<StoreCatalog.App> catalog = catalog(c);
++        List<Future<JSONObject>> lookups = new ArrayList<>();
++        for (StoreCatalog.App a : catalog) lookups.add(pool.submit(() -> listing(c, a)));
++        JSONArray today = new JSONArray();
++        for (Future<JSONObject> f : lookups) today.put(f.get());
++        Future<JSONArray> games = pool.submit(() -> itunes(c, "games", 20, "Game"));
++        Future<JSONArray> apps = pool.submit(() -> itunes(c, "productivity", 20, null));
++        JSONObject sections = new JSONObject().put("today", today)
++                .put("games", games.get()).put("apps", apps.get());
++        featuredJson = new JSONObject().put("ok", true).put("sections", sections).toString();
++        featuredAt = now;
++        return withStates(c, featuredJson);
++    }
 +
-+        ScrollView scroll = new ScrollView(this);
-+        list = new LinearLayout(this);
-+        list.setOrientation(LinearLayout.VERTICAL);
-+        scroll.addView(list, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
-+                ViewGroup.LayoutParams.WRAP_CONTENT));
-+        page.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-+        setContentView(page);
++    private static String search(Context c, String term) throws Exception {
++        if (term == null || term.trim().isEmpty()) return new JSONObject().put("ok", true).put("apps", new JSONArray()).toString();
++        JSONArray found = itunes(c, term.trim(), 25, null);
++        String lower = term.trim().toLowerCase(Locale.ROOT);
++        JSONArray out = new JSONArray();
++        for (StoreCatalog.App a : catalog(c))   // the catalog's own match first
++            if (a.name.toLowerCase(Locale.ROOT).contains(lower)) out.put(listing(c, a));
++        for (int i = 0; i < found.length(); i++) out.put(found.getJSONObject(i));
++        return withStates(c, new JSONObject().put("ok", true).put("apps", out).toString());
++    }
 +
-+        IntentFilter filter = new IntentFilter(RESULT);
-+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(installResult, filter, Context.RECEIVER_NOT_EXPORTED);
-+        else registerReceiver(installResult, filter);
-+
-+        io.execute(this::cleanCache);
-+        io.execute(() -> {
-+            String json = loadCatalog();
-+            List<StoreCatalog.App> apps;
++    /** A catalog entry as a listing: Apple's, where its bundle is there, and the catalog's own fields over it. */
++    private static JSONObject listing(Context c, StoreCatalog.App a) throws JSONException {
++        JSONObject o = null;
++        if (a.bundle != null) {
 +            try {
-+                apps = StoreCatalog.parse(json);
++                JSONArray r = new JSONObject(text(fetch("https://itunes.apple.com/lookup?bundleId="
++                        + URLEncoder.encode(a.bundle, "UTF-8") + "&country=" + country(), 8000, 1 << 20)))
++                        .getJSONArray("results");
++                if (r.length() > 0) o = fromItunes(r.getJSONObject(0));
 +            } catch (Exception e) {
-+                Log.w(TAG, "catalog unreadable, using the built-in one", e);
-+                try { apps = StoreCatalog.parse(DEFAULT_CATALOG); }
-+                catch (Exception never) { apps = new ArrayList<>(); }
++                Log.i(TAG, "no listing for " + a.bundle + ": " + e);
 +            }
-+            final List<StoreCatalog.App> shown = apps;
-+            ui.post(() -> populate(shown));
-+        });
++        }
++        if (o == null) {
++            o = new JSONObject().put("name", a.name).put("subtitle", "").put("icon", "")
++                    .put("rating", 0).put("ratings", 0).put("screenshots", new JSONArray()).put("desc", "");
++        }
++        o.put("bundle", a.bundle != null ? a.bundle : "catalog." + a.id);
++        if (a.name != null) o.put("name", a.name);
++        if (a.subtitle != null) o.put("subtitle", a.subtitle);
++        if (a.icon != null) o.put("icon", a.icon);
++        kind(o, a);
++        return o;
 +    }
 +
-+    @Override
-+    protected void onResume() {
-+        super.onResume();
-+        refresh();
++    /** What GET will do (kind) and the bundle iPadOS opens afterwards (open: the app's own, or its stub's). */
++    private static void kind(JSONObject o, StoreCatalog.App a) throws JSONException {
++        o.put("kind", a.ipa != null ? "ipa" : (a.androidPackage != null ? "android" : "none"));
++        if (a.ipa == null && a.androidPackage != null)
++            o.put("open", stubIdentifier(a.androidPackage));
 +    }
 +
-+    @Override
-+    protected void onDestroy() {
-+        try { unregisterReceiver(installResult); } catch (IllegalArgumentException ignored) { }
-+        io.shutdownNow();
-+        super.onDestroy();
++    private static JSONArray itunes(Context c, String term, int limit, String genreContains) throws Exception {
++        String url = "https://itunes.apple.com/search?term=" + URLEncoder.encode(term, "UTF-8")
++                + "&media=software&entity=software&limit=" + limit + "&country=" + country();
++        JSONArray results = new JSONObject(text(fetch(url, 8000, 4 << 20))).getJSONArray("results");
++        List<StoreCatalog.App> catalog = catalog(c);
++        JSONArray out = new JSONArray();
++        for (int i = 0; i < results.length(); i++) {
++            JSONObject r = results.getJSONObject(i);
++            if (genreContains != null && !r.optString("primaryGenreName").contains(genreContains)) continue;
++            JSONObject o = fromItunes(r);
++            o.put("kind", "none");
++            for (StoreCatalog.App a : catalog)
++                if (a.bundle != null && a.bundle.equals(o.optString("bundle"))) kind(o, a);
++            out.put(o);
++        }
++        return out;
++    }
++
++    private static JSONObject fromItunes(JSONObject r) throws JSONException {
++        JSONArray shots = r.optJSONArray("ipadScreenshotUrls");
++        if (shots == null || shots.length() == 0) shots = r.optJSONArray("screenshotUrls");
++        String desc = r.optString("description", "");
++        if (desc.length() > 500) desc = desc.substring(0, 500) + "…";
++        return new JSONObject()
++                .put("bundle", r.optString("bundleId"))
++                .put("name", r.optString("trackName"))
++                .put("subtitle", r.optString("primaryGenreName"))
++                .put("icon", r.optString("artworkUrl512", r.optString("artworkUrl100")))
++                .put("rating", r.optDouble("averageUserRating", 0))
++                .put("ratings", r.optLong("userRatingCount", 0))
++                .put("screenshots", shots != null ? shots : new JSONArray())
++                .put("desc", desc);
++    }
++
++    private static String country() {
++        String cc = Locale.getDefault().getCountry();
++        return cc.length() == 2 ? cc.toLowerCase(Locale.ROOT) : "us";
++    }
++
++    /** The state of each app (get / busy / installed), put in at every answer: the cached part holds none. */
++    private static String withStates(Context c, String json) throws JSONException {
++        JSONObject root = new JSONObject(json);
++        SharedPreferences prefs = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
++        JSONObject sections = root.optJSONObject("sections");
++        if (sections != null) {
++            java.util.Iterator<String> keys = sections.keys();
++            while (keys.hasNext()) mark(prefs, sections.getJSONArray(keys.next()));
++        }
++        if (root.has("apps")) mark(prefs, root.getJSONArray("apps"));
++        return root.toString();
++    }
++
++    private static void mark(SharedPreferences prefs, JSONArray apps) throws JSONException {
++        for (int i = 0; i < apps.length(); i++) {
++            JSONObject a = apps.getJSONObject(i);
++            String bundle = a.optString("bundle");
++            Task t = tasks.get(bundle);
++            String state = t != null && "busy".equals(t.state) ? "busy"
++                    : prefs.getBoolean("installed_" + bundle, false) ? "installed" : "get";
++            a.put("state", state);
++            if (t != null && "busy".equals(t.state)) a.put("progress", t.progress);
++        }
 +    }
 +
 +    // ---- catalog ----
 +
-+    private String loadCatalog() {
-+        File cache = new File(getFilesDir(), "store-catalog.json");
++    private static List<StoreCatalog.App> catalogCached;
++    private static long catalogAt;
++
++    private static synchronized List<StoreCatalog.App> catalog(Context c) {
++        long now = System.currentTimeMillis();
++        if (catalogCached != null && now - catalogAt < 60 * 1000L) return catalogCached;
++        catalogCached = readCatalog(c);
++        catalogAt = now;
++        return catalogCached;
++    }
++
++    private static List<StoreCatalog.App> readCatalog(Context c) {
++        File cache = new File(c.getFilesDir(), "store-catalog.json");
 +        try {
-+            String url = "https://raw.githubusercontent.com/" + REPO + "/main/store/catalog.json";
-+            byte[] data = fetch(url, 8000, 1 << 20);
-+            String json = new String(data, "UTF-8");
-+            StoreCatalog.parse(json);  // only a catalog that reads is kept
++            byte[] data = fetch("https://raw.githubusercontent.com/" + REPO + "/main/store/catalog.json", 6000, 1 << 20);
++            List<StoreCatalog.App> apps = StoreCatalog.parse(new String(data, "UTF-8"));  // only one that reads is kept
 +            try (FileOutputStream out = new FileOutputStream(cache)) { out.write(data); }
-+            return json;
++            return apps;
 +        } catch (Exception e) {
 +            Log.i(TAG, "catalog not fetched: " + e);
 +        }
-+        try (FileInputStream in = new FileInputStream(cache)) {
-+            ByteArrayOutputStream all = new ByteArrayOutputStream();
-+            byte[] buf = new byte[8192];
-+            for (int k; (k = in.read(buf)) > 0; ) all.write(buf, 0, k);
-+            return all.toString("UTF-8");
-+        } catch (IOException e) {
-+            return DEFAULT_CATALOG;
++        try {
++            return StoreCatalog.parse(new String(java.nio.file.Files.readAllBytes(cache.toPath()), "UTF-8"));
++        } catch (Exception e) {
++            return Collections.emptyList();
 +        }
 +    }
 +
-+    private static byte[] fetch(String url, int timeoutMs, int max) throws IOException {
-+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-+        c.setConnectTimeout(timeoutMs);
-+        c.setReadTimeout(timeoutMs);
-+        try (InputStream in = c.getInputStream()) {
-+            if (c.getResponseCode() != 200) throw new IOException("HTTP " + c.getResponseCode());
-+            ByteArrayOutputStream out = new ByteArrayOutputStream();
-+            byte[] buf = new byte[8192];
-+            for (int k; (k = in.read(buf)) > 0; ) {
-+                out.write(buf, 0, k);
-+                if (out.size() > max) throw new IOException("too large");
-+            }
-+            return out.toByteArray();
-+        } finally {
-+            c.disconnect();
-+        }
++    private static StoreCatalog.App find(Context c, String bundle) {
++        for (StoreCatalog.App a : catalog(c))
++            if (bundle.equals(a.bundle) || bundle.equals("catalog." + a.id)) return a;
++        return null;
 +    }
 +
-+    // ---- list ----
++    // ---- install ----
 +
-+    private void populate(List<StoreCatalog.App> apps) {
-+        float d = getResources().getDisplayMetrics().density;
-+        list.removeAllViews();
-+        rows.clear();
-+        for (StoreCatalog.App app : apps) {
-+            Row r = new Row();
-+            r.app = app;
-+            LinearLayout line = new LinearLayout(this);
-+            line.setOrientation(LinearLayout.HORIZONTAL);
-+            line.setGravity(Gravity.CENTER_VERTICAL);
-+            GradientDrawable card = new GradientDrawable();
-+            card.setColor(0xFFFFFFFF);
-+            card.setCornerRadius(16 * d);
-+            line.setBackground(card);
-+            line.setPadding(Math.round(14 * d), Math.round(12 * d), Math.round(14 * d), Math.round(12 * d));
-+
-+            r.icon = new StoreViews.Icon(this);
-+            r.icon.setLetter(app.name);
-+            line.addView(r.icon, new LinearLayout.LayoutParams(Math.round(60 * d), Math.round(60 * d)));
-+
-+            LinearLayout texts = new LinearLayout(this);
-+            texts.setOrientation(LinearLayout.VERTICAL);
-+            TextView name = new TextView(this);
-+            name.setText(app.name);
-+            name.setTextSize(17);
-+            name.setTextColor(0xFF000000);
-+            name.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
-+            r.sub = new TextView(this);
-+            r.sub.setTextSize(13);
-+            r.sub.setTextColor(0xFF8E8E93);
-+            texts.addView(name);
-+            texts.addView(r.sub);
-+            LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-+            tp.leftMargin = tp.rightMargin = Math.round(14 * d);
-+            line.addView(texts, tp);
-+
-+            r.get = new StoreViews.Get(this);
-+            line.addView(r.get, new LinearLayout.LayoutParams(Math.round(76 * d), Math.round(32 * d)));
-+            r.get.setOnClickListener(v -> onGet(r));
-+
-+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
-+                    ViewGroup.LayoutParams.WRAP_CONTENT);
-+            lp.bottomMargin = Math.round(10 * d);
-+            list.addView(line, lp);
-+            r.view = line;
-+            rows.add(r);
-+            if (app.icon != null) loadIcon(r);
-+            else iconFromPackage(r);
-+        }
-+        refresh();
-+    }
-+
-+    private void filter(String q) {
-+        String s = q.trim().toLowerCase(Locale.ROOT);
-+        for (Row r : rows)
-+            r.view.setVisibility(s.isEmpty() || r.app.name.toLowerCase(Locale.ROOT).contains(s) ? View.VISIBLE : View.GONE);
-+    }
-+
-+    private void loadIcon(Row r) {
-+        io.execute(() -> {
++    private static String install(Context c, String bundle, String name, String icon) throws JSONException {
++        if (bundle == null || bundle.isEmpty() || bundle.length() > 200) return error("no app");
++        Task running = tasks.get(bundle);
++        if (running != null && "busy".equals(running.state)) return new JSONObject().put("ok", true).put("state", "busy").toString();
++        Task t = new Task();
++        tasks.put(bundle, t);
++        final String label = name == null || name.trim().isEmpty() ? bundle : name.trim();
++        pool.execute(() -> {
 +            try {
-+                byte[] data = fetch(r.app.icon, 8000, 2 << 20);
-+                Bitmap bm = BitmapFactory.decodeByteArray(data, 0, data.length);
-+                if (bm != null) ui.post(() -> r.icon.setBitmap(bm));
-+            } catch (IOException | RuntimeException e) {
-+                Log.i(TAG, "no icon for " + r.app.id + ": " + e);
++                run(c, bundle, label, icon, t);
++            } catch (Exception e) {
++                Log.w(TAG, "install of " + bundle + " failed", e);
++                t.message = String.valueOf(e.getMessage());
++                t.state = "error";
 +            }
 +        });
++        return new JSONObject().put("ok", true).put("state", "busy").toString();
 +    }
 +
-+    /** An app already on the tablet shows its own icon. */
-+    private void iconFromPackage(Row r) {
-+        if (r.app.androidPackage == null) return;
-+        try {
-+            android.graphics.drawable.Drawable dr = getPackageManager().getApplicationIcon(r.app.androidPackage);
-+            Bitmap bm = Bitmap.createBitmap(192, 192, Bitmap.Config.ARGB_8888);
-+            android.graphics.Canvas c = new android.graphics.Canvas(bm);
-+            dr.setBounds(0, 0, 192, 192);
-+            dr.draw(c);
-+            r.icon.setBitmap(bm);
-+        } catch (Exception e) {
-+            // not installed: the letter stays
-+        }
++    private static String status(Context c, String bundle) throws JSONException {
++        Task t = bundle == null ? null : tasks.get(bundle);
++        if (t == null) return new JSONObject().put("ok", true).put("state", "idle").toString();
++        return new JSONObject().put("ok", true).put("state", t.state).put("progress", t.progress)
++                .put("message", t.message).toString();
 +    }
 +
-+    private boolean androidInstalled(StoreCatalog.App a) {
-+        return a.androidPackage != null && getPackageManager().getLaunchIntentForPackage(a.androidPackage) != null;
-+    }
++    private static void run(Context c, String bundle, String name, String icon, Task t) throws Exception {
++        StoreCatalog.App app = find(c, bundle);
++        Device device = Device.current(c);
++        boolean iosReady = device.ios() && !Setup.needed(c) && device.installed(c);
++        SharedPreferences prefs = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
 +
-+    private void refresh() {
-+        for (Row r : rows) {
-+            if (r.busy) continue;
-+            StoreCatalog.App a = r.app;
-+            if (androidInstalled(a)) {
-+                r.get.setLabel(t("OPEN", "فتح"));
-+                r.sub.setText(t("Android app", "تطبيق أندرويد"));
-+                iconFromPackage(r);
-+            } else if (prefs.getBoolean("sent_" + a.id, false)) {
-+                r.get.setLabel(t("OPEN", "فتح"));
-+                r.sub.setText(t("In iPadOS", "داخل iPadOS"));
-+            } else {
-+                r.get.setLabel(t("GET", "احصل"));
-+                r.sub.setText(a.subtitle != null ? a.subtitle : kind(a));
-+            }
-+        }
-+    }
-+
-+    private String kind(StoreCatalog.App a) {
-+        if (a.ipa != null) return t("iPadOS app", "تطبيق iPadOS");
-+        return t("Android app", "تطبيق أندرويد");
-+    }
-+
-+    // ---- GET ----
-+
-+    private void onGet(Row r) {
-+        StoreCatalog.App a = r.app;
-+        if (r.busy) return;  // the ring is not a cancel yet: a second tap changes nothing
-+        if (androidInstalled(a)) {
-+            Intent i = getPackageManager().getLaunchIntentForPackage(a.androidPackage);
-+            if (i != null) startActivity(i);
-+            return;
-+        }
-+        if (prefs.getBoolean("sent_" + a.id, false)) {
-+            startActivity(new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT));
-+            return;
-+        }
-+        boolean iosReady = !Setup.needed(this) && Device.current(this).ios();
-+        if (a.ipa != null && iosReady) {
-+            r.busy = true;
-+            r.get.setProgress(0f);
-+            io.execute(() -> ipaFlow(r));
-+        } else if (a.apk != null) {
-+            r.busy = true;
-+            r.get.setProgress(0f);
-+            io.execute(() -> apkFlow(r));
-+        } else if (a.play != null) {
-+            openPlay(a.play);
-+        } else {
-+            toast(t("No source for this app", "ما فيه مصدر لهذا التطبيق"));
-+        }
-+    }
-+
-+    private void ipaFlow(Row r) {
-+        StoreCatalog.App a = r.app;
-+        File file = new File(cacheDir(), safe(a.id) + ".ipa");
-+        try {
-+            download(a.ipa, file, r);
-+            verify(file, a.ipaSha256);
-+            if (StoreIpaCheck.encrypted(file)) {
-+                file.delete();
-+                ui.post(() -> {
-+                    done(r);
-+                    toast(t("This IPA is protected by the App Store; using the Android version",
-+                            "هذا التطبيق محمي من آب ستور، أستخدم نسخة أندرويد"));
-+                    if (a.apk != null) { r.busy = true; r.get.setProgress(0f); io.execute(() -> apkFlow(r)); }
-+                    else if (a.play != null) openPlay(a.play);
-+                });
-+                return;
-+            }
-+            ui.post(() -> {
-+                Intent send = new Intent(Installer.ACTION);
-+                send.setClipData(ClipData.newRawUri(null, Uri.fromFile(file)));
-+                Installer.handle(this, send);  // unpacks it into iOS and shows the install history
-+                prefs.edit().putBoolean("sent_" + a.id, true).apply();
-+                done(r);
-+                refresh();
-+            });
-+        } catch (Exception e) {
-+            Log.w(TAG, "IPA of " + a.id + " failed", e);
-+            file.delete();
-+            ui.post(() -> {
-+                done(r);
-+                toast(t("Download failed", "فشل التحميل") + ": " + e.getMessage());
-+            });
-+        }
-+    }
-+
-+    private void apkFlow(Row r) {
-+        StoreCatalog.App a = r.app;
-+        File file = new File(cacheDir(), safe(a.id) + ".apk");
-+        try {
-+            download(a.apk, file, r);
-+            verify(file, a.apkSha256);
-+            ui.post(() -> {
-+                done(r);
-+                try {
-+                    installApk(file);
-+                } catch (IOException | RuntimeException e) {
-+                    Log.w(TAG, "APK install failed", e);
-+                    toast(t("Install failed", "فشل التثبيت"));
++        // 1. An IPA the App Store did not encrypt runs inside iPadOS.
++        if (app != null && app.ipa != null && iosReady) {
++            File file = new File(cacheDir(c), safe(bundle) + ".ipa");
++            try {
++                download(app.ipa, file, t, 0.9f);
++                verify(file, app.ipaSha256);
++                if (!StoreIpaCheck.encrypted(file)) {
++                    Installer.handleFiles(c, Collections.singletonList(Uri.fromFile(file)));
++                    prefs.edit().putBoolean("installed_" + bundle, true).apply();
++                    t.progress = 1f;
++                    t.state = "done";
++                    return;
 +                }
-+            });
-+        } catch (Exception e) {
-+            Log.w(TAG, "APK of " + a.id + " failed", e);
-+            file.delete();
-+            ui.post(() -> {
-+                done(r);
-+                toast(t("Download failed", "فشل التحميل") + ": " + e.getMessage());
-+            });
++                file.delete();
++                t.message = "protected";  // the Android version below
++                t.progress = 0f;
++            } catch (IOException e) {
++                file.delete();
++                if (app.androidPackage == null) throw e;
++                Log.w(TAG, "IPA of " + bundle + " not used: " + e);
++                t.progress = 0f;
++            }
 +        }
-+    }
 +
-+    private void done(Row r) {
-+        r.busy = false;
-+        r.icon.setProgress(-1f);
-+        r.get.setLabel("GET");
-+        refresh();
-+    }
-+
-+    private void openPlay(String pkg) {
-+        try {
-+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=" + pkg)));
-+        } catch (RuntimeException e) {
-+            startActivity(new Intent(Intent.ACTION_VIEW,
-+                    Uri.parse("https://play.google.com/store/apps/details?id=" + pkg)));
-+        }
-+    }
-+
-+    /** Android asks the person to confirm: the system's own sheet (the receiver starts it). */
-+    private void installApk(File apk) throws IOException {
-+        if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
-+            toast(t("Allow installing apps from the store, then tap GET again",
-+                    "فعّل السماح بتثبيت التطبيقات من المتجر ثم اضغط احصل مرة ثانية"));
-+            startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-+                    Uri.parse("package:" + getPackageName())));
++        // 2. The Android app: a stub on iPadOS's Home Screen, and the app behind it.
++        String pkg = app != null ? app.androidPackage : null;
++        if (pkg == null) {  // nothing known about this app: the Play Store's search for its name
++            openPlaySearch(c, name);
++            t.message = "play-search";
++            t.state = "external";
 +            return;
 +        }
-+        PackageInstaller installer = getPackageManager().getPackageInstaller();
++        if (iosReady) makeStub(c, pkg, name, icon != null && !icon.isEmpty() ? icon : (app != null ? app.icon : null));
++        t.progress = 0.5f;
++        if (!androidInstalled(c, pkg)) {
++            if (app.apk != null) {
++                File apk = new File(cacheDir(c), safe(bundle) + ".apk");
++                download(app.apk, apk, t, 0.95f);
++                verify(apk, app.apkSha256);
++                installApk(c, apk);
++            } else {
++                openPlay(c, pkg);
++            }
++        }
++        prefs.edit().putBoolean("installed_" + bundle, true).apply();
++        t.progress = 1f;
++        t.state = "done";
++    }
++
++    // ---- the stub on iPadOS's Home Screen ----
++
++    private static void makeStub(Context c, String pkg, String name, String iconUrl) throws IOException {
++        Device device = Device.current(c);
++        File home = device.home(c);
++        File inbox = new InstallJobs(home).inbox;
++        if (!inbox.isDirectory() && !inbox.mkdirs()) throw new IOException("no inbox");
++        String id = InstallJobs.newId();
++        File stage = new File(home, "store-stage/" + id);
++        File app = new File(stage, "Payload/Stub" + shortHash(pkg) + ".app");
++        if (!app.mkdirs()) throw new IOException("cannot stage");
++        try {
++            File exe = new File(app, "Stub");
++            try (InputStream in = c.getAssets().open("bridge-stub/bridge-stub"); OutputStream out = new FileOutputStream(exe)) {
++                copy(in, out);
++            } catch (IOException e) {
++                throw new IOException("this build has no stub app", e);
++            }
++            exe.setExecutable(true, false);
++            Bitmap icon = null;
++            if (iconUrl != null && iconUrl.startsWith("https://")) {
++                try {
++                    byte[] data = fetch(iconUrl, 8000, 4 << 20);
++                    icon = BitmapFactory.decodeByteArray(data, 0, data.length);
++                } catch (IOException | RuntimeException e) {
++                    Log.i(TAG, "no icon for the stub: " + e);
++                }
++            }
++            if (icon == null) icon = tile(name);
++            png(icon, new File(app, "AppIcon60x60@2x.png"), 120);
++            png(icon, new File(app, "AppIcon76x76@2x~ipad.png"), 152);
++            png(icon, new File(app, "AppIcon83.5x83.5@2x~ipad.png"), 167);
++            try (OutputStream out = new FileOutputStream(new File(app, "Info.plist"))) {
++                out.write(stubPlist(pkg, name).getBytes("UTF-8"));
++            }
++            File entry = new File(inbox, id);
++            if (!stage.renameTo(entry)) throw new IOException("cannot publish the stub");
++            Installer.wakeInstaller(inbox);
++        } finally {
++            InstallJobs.deletePart(stage);
++        }
++    }
++
++    private static String stubPlist(String pkg, String name) {
++        String ident = stubIdentifier(pkg);
++        return "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++                + "<plist version=\"1.0\"><dict>\n"
++                + "<key>CFBundleIdentifier</key><string>" + xml(ident) + "</string>\n"
++                + "<key>CFBundleExecutable</key><string>Stub</string>\n"
++                + "<key>CFBundleName</key><string>" + xml(name) + "</string>\n"
++                + "<key>CFBundleDisplayName</key><string>" + xml(name) + "</string>\n"
++                + "<key>CFBundlePackageType</key><string>APPL</string>\n"
++                + "<key>CFBundleVersion</key><string>1</string>\n"
++                + "<key>CFBundleShortVersionString</key><string>1.0</string>\n"
++                + "<key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>\n"
++                + "<key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>\n"
++                + "<key>MinimumOSVersion</key><string>16.0</string>\n"
++                + "<key>LSRequiresIPhoneOS</key><true/>\n"
++                + "<key>UILaunchScreen</key><dict/>\n"
++                + "<key>IDAndroidPackage</key><string>" + xml(pkg) + "</string>\n"
++                + "<key>CFBundleIcons</key><dict><key>CFBundlePrimaryIcon</key><dict>"
++                + "<key>CFBundleIconFiles</key><array><string>AppIcon60x60</string></array></dict></dict>\n"
++                + "<key>CFBundleIcons~ipad</key><dict><key>CFBundlePrimaryIcon</key><dict>"
++                + "<key>CFBundleIconFiles</key><array><string>AppIcon60x60</string><string>AppIcon76x76</string>"
++                + "<string>AppIcon83.5x83.5</string></array></dict></dict>\n"
++                + "<key>UIApplicationSceneManifest</key><dict>"
++                + "<key>UIApplicationSupportsMultipleScenes</key><false/>"
++                + "<key>UISceneConfigurations</key><dict><key>UIWindowSceneSessionRoleApplication</key><array><dict>"
++                + "<key>UISceneConfigurationName</key><string>Default</string>"
++                + "<key>UISceneDelegateClassName</key><string>StubScene</string></dict></array></dict></dict>\n"
++                + "</dict></plist>\n";
++    }
++
++    static String stubIdentifier(String pkg) {
++        return "dev.idroid.stub." + pkg.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9.]", "-");
++    }
++
++    private static Bitmap tile(String name) {
++        Bitmap bm = Bitmap.createBitmap(512, 512, Bitmap.Config.ARGB_8888);
++        Canvas cv = new Canvas(bm);
++        Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
++        p.setColor(0xFF8E8E93);
++        cv.drawRect(0, 0, 512, 512, p);
++        p.setColor(0xFFFFFFFF);
++        p.setTextAlign(Paint.Align.CENTER);
++        p.setTypeface(Typeface.DEFAULT_BOLD);
++        p.setTextSize(280);
++        cv.drawText(name.isEmpty() ? "?" : name.substring(0, 1).toUpperCase(Locale.ROOT), 256, 350, p);
++        return bm;
++    }
++
++    private static void png(Bitmap src, File to, int size) throws IOException {
++        Bitmap scaled = Bitmap.createScaledBitmap(src, size, size, true);
++        try (OutputStream out = new FileOutputStream(to)) {
++            if (!scaled.compress(Bitmap.CompressFormat.PNG, 100, out)) throw new IOException("png");
++        }
++    }
++
++    private static String shortHash(String s) {
++        return Integer.toHexString(s.hashCode());
++    }
++
++    private static String xml(String s) {
++        return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
++    }
++
++    // ---- Android side ----
++
++    private static boolean androidInstalled(Context c, String pkg) {
++        return c.getPackageManager().getLaunchIntentForPackage(pkg) != null;
++    }
++
++    /** The Play Store's page for `pkg`, or the web one. Called also when a stub is tapped and the app is not there. */
++    public static void openPlay(Context c, String pkg) {
++        Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=" + pkg)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
++        try {
++            c.startActivity(i);
++        } catch (RuntimeException e) {
++            c.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://play.google.com/store/apps/details?id=" + pkg))
++                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
++        }
++    }
++
++    private static void openPlaySearch(Context c, String name) {
++        try {
++            String q = URLEncoder.encode(name, "UTF-8");
++            try {
++                c.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("market://search?q=" + q + "&c=apps"))
++                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
++            } catch (RuntimeException e) {
++                c.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://play.google.com/store/search?q=" + q + "&c=apps"))
++                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
++            }
++        } catch (java.io.UnsupportedEncodingException e) {
++            Log.w(TAG, "no UTF-8", e);
++        }
++    }
++
++    /** Android asks the person to confirm: its own sheet, which the receiver below starts. */
++    private static synchronized void installApk(Context c, File apk) throws IOException {
++        if (Build.VERSION.SDK_INT >= 26 && !c.getPackageManager().canRequestPackageInstalls()) {
++            c.startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + c.getPackageName()))
++                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
++            throw new IOException("allow installing apps from iDroid, then tap GET again");
++        }
++        if (!receiverReady) {
++            IntentFilter filter = new IntentFilter(RESULT);
++            BroadcastReceiver r = new BroadcastReceiver() {
++                @Override public void onReceive(Context ctx, Intent i) {
++                    int status = i.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE);
++                    if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
++                        Intent confirm = i.getParcelableExtra(Intent.EXTRA_INTENT);
++                        if (confirm != null) ctx.startActivity(confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
++                    }
++                }
++            };
++            if (Build.VERSION.SDK_INT >= 33) c.registerReceiver(r, filter, Context.RECEIVER_NOT_EXPORTED);
++            else c.registerReceiver(r, filter);
++            receiverReady = true;
++        }
++        PackageInstaller installer = c.getPackageManager().getPackageInstaller();
 +        int id = installer.createSession(new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL));
 +        try (PackageInstaller.Session s = installer.openSession(id)) {
-+            try (OutputStream out = s.openWrite("app", 0, apk.length());
-+                 InputStream in = new FileInputStream(apk)) {
-+                byte[] buf = new byte[65536];
-+                for (int k; (k = in.read(buf)) > 0; ) out.write(buf, 0, k);
++            try (OutputStream out = s.openWrite("app", 0, apk.length()); InputStream in = new FileInputStream(apk)) {
++                copy(in, out);
 +                s.fsync(out);
 +            }
-+            Intent result = new Intent(RESULT).setPackage(getPackageName());
-+            PendingIntent pending = PendingIntent.getBroadcast(this, id, result,
-+                    PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0));
++            android.app.PendingIntent pending = android.app.PendingIntent.getBroadcast(c, id,
++                    new Intent(RESULT).setPackage(c.getPackageName()),
++                    android.app.PendingIntent.FLAG_UPDATE_CURRENT
++                            | (Build.VERSION.SDK_INT >= 31 ? android.app.PendingIntent.FLAG_MUTABLE : 0));
 +            s.commit(pending.getIntentSender());
 +        }
 +    }
 +
-+    // ---- files ----
++    // ---- files and network ----
 +
-+    private File cacheDir() {
-+        File d = new File(getCacheDir(), "store");
++    private static File cacheDir(Context c) {
++        File d = new File(c.getCacheDir(), "store");
 +        d.mkdirs();
++        File[] old = d.listFiles();
++        long limit = System.currentTimeMillis() - 24L * 3600 * 1000;
++        if (old != null) for (File f : old) if (f.lastModified() < limit) f.delete();
 +        return d;
-+    }
-+
-+    /** Old downloads go: an IPA is read by the installer long before the next visit. */
-+    private void cleanCache() {
-+        File[] files = cacheDir().listFiles();
-+        if (files == null) return;
-+        long old = System.currentTimeMillis() - 24L * 3600 * 1000;
-+        for (File f : files) if (f.lastModified() < old) f.delete();
 +    }
 +
 +    private static String safe(String id) {
 +        return id.replaceAll("[^A-Za-z0-9_-]", "_");
 +    }
 +
-+    /** Fetches `url` into `file`; the ring on the icon and on the button follows the bytes. */
-+    private void download(String url, File file, Row r) throws IOException {
++    private static void copy(InputStream in, OutputStream out) throws IOException {
++        byte[] buf = new byte[65536];
++        for (int k; (k = in.read(buf)) > 0; ) out.write(buf, 0, k);
++    }
++
++    private static String text(byte[] data) throws IOException {
++        return new String(data, "UTF-8");
++    }
++
++    private static byte[] fetch(String url, int timeoutMs, int max) throws IOException {
++        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
++        c.setConnectTimeout(timeoutMs);
++        c.setReadTimeout(timeoutMs);
++        try {
++            if (c.getResponseCode() != 200) throw new IOException("HTTP " + c.getResponseCode());
++            try (InputStream in = c.getInputStream()) {
++                ByteArrayOutputStream out = new ByteArrayOutputStream();
++                byte[] buf = new byte[8192];
++                for (int k; (k = in.read(buf)) > 0; ) {
++                    out.write(buf, 0, k);
++                    if (out.size() > max) throw new IOException("too large");
++                }
++                return out.toByteArray();
++            }
++        } finally {
++            c.disconnect();
++        }
++    }
++
++    /** `url` into `file`; the task's progress goes from 0 to `top` with the bytes. */
++    private static void download(String url, File file, Task t, float top) throws IOException {
 +        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
 +        c.setConnectTimeout(15000);
 +        c.setReadTimeout(30000);
 +        try {
 +            if (c.getResponseCode() != 200) throw new IOException("HTTP " + c.getResponseCode());
-+            long total = c.getContentLengthLong();
-+            long got = 0, shown = 0;
++            long total = c.getContentLengthLong(), got = 0;
 +            File part = new File(file.getPath() + ".part");
 +            try (InputStream in = c.getInputStream(); OutputStream out = new FileOutputStream(part)) {
 +                byte[] buf = new byte[65536];
 +                for (int k; (k = in.read(buf)) > 0; ) {
 +                    out.write(buf, 0, k);
 +                    got += k;
-+                    long now = System.currentTimeMillis();
-+                    if (now - shown > 80) {
-+                        shown = now;
-+                        final float p = total > 0 ? got / (float) total : 2f;
-+                        ui.post(() -> {
-+                            if (p <= 1f) r.icon.setProgress(p); else r.icon.setProgress(0f);
-+                            r.get.setProgress(p);
-+                        });
-+                    }
++                    if (total > 0) t.progress = top * got / total;
 +                }
 +            }
-+            if (total > 0 && got != total) throw new IOException("incomplete");
++            if (total > 0 && got != total) throw new IOException("incomplete download");
 +            if (!part.renameTo(file)) throw new IOException("cannot keep the file");
 +        } finally {
 +            c.disconnect();
@@ -985,23 +1341,13 @@ index 0000000..edc92be
 +            throw new IOException(e);
 +        }
 +    }
-+
-+    // ---- small ----
-+
-+    private void toast(String s) {
-+        Toast.makeText(this, s, Toast.LENGTH_LONG).show();
-+    }
-+
-+    private static String t(String en, String ar) {
-+        return "ar".equals(Locale.getDefault().getLanguage()) ? ar : en;
-+    }
 +}
 diff --git a/app/src/dev/idroid/panel/StoreCatalog.java b/app/src/dev/idroid/panel/StoreCatalog.java
 new file mode 100644
-index 0000000..863cc7b
+index 0000000..cfd187c
 --- /dev/null
 +++ b/app/src/dev/idroid/panel/StoreCatalog.java
-@@ -0,0 +1,57 @@
+@@ -0,0 +1,59 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +package dev.idroid.panel;
 +
@@ -1017,6 +1363,7 @@ index 0000000..863cc7b
 +    /** One app. A source that is missing is null; StoreActivity picks the first that works. */
 +    static final class App {
 +        String id, name, subtitle, icon;
++        String bundle;               // the iOS bundle identifier, to match the App Store's listing
 +        String ipa, ipaSha256;       // an unencrypted IPA: runs inside iPadOS
 +        String apk, apkSha256;       // an Android APK, downloaded and installed
 +        String androidPackage;       // the Android app's package, to open it when installed
@@ -1034,6 +1381,7 @@ index 0000000..863cc7b
 +            a.id = o.optString("id", "");
 +            a.name = o.optString("name", "");
 +            if (a.id.isEmpty() || a.name.isEmpty()) continue;
++            a.bundle = text(o, "bundle");
 +            a.subtitle = text(o, "subtitle");
 +            a.icon = url(o, "icon");
 +            a.ipa = url(o, "ipa");
@@ -1057,6 +1405,132 @@ index 0000000..863cc7b
 +    private static String url(JSONObject o, String key) {
 +        String s = text(o, key);
 +        return s != null && s.startsWith("https://") ? s : null;
++    }
++}
+diff --git a/app/src/dev/idroid/panel/StoreGuest.java b/app/src/dev/idroid/panel/StoreGuest.java
+new file mode 100644
+index 0000000..fc44f5a
+--- /dev/null
++++ b/app/src/dev/idroid/panel/StoreGuest.java
+@@ -0,0 +1,120 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++package dev.idroid.panel;
++
++import android.content.Context;
++import android.content.SharedPreferences;
++import android.util.Log;
++
++import java.io.File;
++import java.io.FileOutputStream;
++import java.io.IOException;
++import java.nio.file.Files;
++
++/**
++ * The App Store of this project (guest/appstore, scripts/build-appstore.sh) in the root: put
++ * into iOS's install inbox (as the Assistant is, Installer), with the built-in App Store's icon
++ * images, and the built-in app tagged hidden so that SpringBoard leaves its icon out and ours,
++ * called App Store too, is the one on the Home Screen. Where the package carries no store
++ * (assets/appstore), nothing here does anything and the built-in one stays.
++ */
++final class StoreGuest {
++    private static final String TAG = "iDroid";
++    private static final String APP = "GuestAppStore.app";
++    private static final String BUNDLED = "assets/appstore/Payload/" + APP + "/";
++    private static final String MARKER = ".guestappstore";
++
++    private StoreGuest() { }
++
++    /** At every boot of an iPad's system, before the guest starts; harmless to repeat. */
++    static void prepare(Context c, File root) {
++        try {
++            if (!bundled(c)) return;
++            Device device = Device.current(c);
++            File home = device.home(c);
++            SharedPreferences prefs = c.getSharedPreferences("store", Context.MODE_PRIVATE);
++            @SuppressWarnings("deprecation")
++            long version = c.getPackageManager().getPackageInfo(c.getPackageName(), 0).versionCode;
++            File apple = first(root, "Applications/AppStore.app", "System/Applications/AppStore.app");
++            File inbox = new InstallJobs(home).inbox;
++            boolean there = installed(root);
++            if ((!there || prefs.getLong("appstore_staged", -1) != version) && !pending(inbox)) {
++                if (stage(c, home, inbox, apple)) prefs.edit().putLong("appstore_staged", version).apply();
++            }
++            if (apple != null) hide(apple);
++        } catch (IOException | RuntimeException | android.content.pm.PackageManager.NameNotFoundException e) {
++            Log.w(TAG, "cannot prepare the App Store", e);
++        }
++    }
++
++    private static boolean bundled(Context c) {
++        try (java.util.zip.ZipFile apk = new java.util.zip.ZipFile(c.getApplicationInfo().sourceDir)) {
++            java.util.zip.ZipEntry info = apk.getEntry(BUNDLED + "Info.plist");
++            java.util.zip.ZipEntry exe = apk.getEntry(BUNDLED + "GuestAppStore");
++            return info != null && exe != null && exe.getSize() > 0;
++        } catch (IOException e) {
++            return false;
++        }
++    }
++
++    private static File first(File root, String... paths) {
++        for (String p : paths) {
++            File f = new File(root, p);
++            if (new File(f, "Info.plist").isFile()) return f;
++        }
++        return null;
++    }
++
++    private static boolean installed(File root) {
++        File[] containers = new File(root, "private/var/containers/Bundle/Application").listFiles();
++        if (containers != null) for (File d : containers)
++            if (new File(d, APP + "/Info.plist").isFile()) return true;
++        return false;
++    }
++
++    /** Whether an earlier staging of ours still waits in the inbox for the installer. */
++    private static boolean pending(File inbox) {
++        File[] entries = inbox.listFiles();
++        if (entries != null) for (File e : entries)
++            if (new File(e, MARKER).exists()) return true;
++        return false;
++    }
++
++    private static boolean stage(Context c, File home, File inbox, File apple) throws IOException {
++        if (!inbox.isDirectory() && !inbox.mkdirs()) throw new IOException("no inbox");
++        String id = InstallJobs.newId();
++        File stage = new File(home, "store-stage/" + id);
++        try {
++            if (GuestFiles.copy(c, "assets/appstore/", stage) < 2) throw new IOException("could not stage the App Store");
++            File app = new File(stage, "Payload/" + APP);
++            File exe = new File(app, "GuestAppStore");
++            if (!exe.setExecutable(true, false)) Log.w(TAG, "cannot make the App Store's program executable");
++            if (apple != null) {
++                // The built-in app's icon images, so that ours looks the same as the one it replaces.
++                File[] files = apple.listFiles();
++                if (files != null) for (File f : files)
++                    if (f.isFile() && (f.getName().startsWith("AppIcon") || f.getName().equals("Assets.car")))
++                        Files.copy(f.toPath(), new File(app, f.getName()).toPath(),
++                                java.nio.file.StandardCopyOption.REPLACE_EXISTING);
++            }
++            if (!new File(stage, MARKER).createNewFile()) Log.w(TAG, "no marker for the staged App Store");
++            if (!stage.renameTo(new File(inbox, id))) throw new IOException("cannot publish the App Store");
++            Installer.wakeInstaller(inbox);
++            return true;
++        } finally {
++            InstallJobs.deletePart(stage);
++        }
++    }
++
++    /** SBAppTags = ["hidden"] in the built-in app's Info.plist; the original is kept beside it. */
++    private static void hide(File apple) throws IOException {
++        File plist = new File(apple, "Info.plist");
++        byte[] now = Files.readAllBytes(plist.toPath());
++        byte[] tagged = PlistTools.hidden(now);
++        if (tagged == null) return;  // already tagged, or not a plist this can read
++        File backup = new File(apple, "Info.plist.orig");
++        if (!backup.exists()) Files.write(backup.toPath(), now);
++        File fresh = new File(apple, "Info.plist.new");
++        try (FileOutputStream out = new FileOutputStream(fresh)) { out.write(tagged); }
++        if (!fresh.renameTo(plist)) throw new IOException("cannot tag the built-in App Store");
 +    }
 +}
 diff --git a/app/src/dev/idroid/panel/StoreIpaCheck.java b/app/src/dev/idroid/panel/StoreIpaCheck.java
@@ -1176,130 +1650,16 @@ index 0000000..1d86f05
 +        return (b[o] & 0xFF) << 24 | (b[o + 1] & 0xFF) << 16 | (b[o + 2] & 0xFF) << 8 | (b[o + 3] & 0xFF);
 +    }
 +}
-diff --git a/app/src/dev/idroid/panel/StoreViews.java b/app/src/dev/idroid/panel/StoreViews.java
-new file mode 100644
-index 0000000..7dfb5f5
---- /dev/null
-+++ b/app/src/dev/idroid/panel/StoreViews.java
-@@ -0,0 +1,108 @@
-+// SPDX-License-Identifier: GPL-3.0-or-later
-+package dev.idroid.panel;
-+
-+import android.content.Context;
-+import android.graphics.Bitmap;
-+import android.graphics.Canvas;
-+import android.graphics.Paint;
-+import android.graphics.Path;
-+import android.graphics.RectF;
-+import android.graphics.Typeface;
-+import android.view.View;
-+
-+/** The store's two drawn views: an app's icon (with the download's circle on it) and the GET button. */
-+final class StoreViews {
-+    private StoreViews() { }
-+
-+    /** An app icon in the squircle's rounded square; while it downloads, a circle fills over it. */
-+    static final class Icon extends View {
-+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-+        private final Path clip = new Path();
-+        private final RectF box = new RectF();
-+        private Bitmap bitmap;
-+        private String letter = "?";
-+        private float progress = -1f;  // -1: none; 0..1: the fraction downloaded
-+
-+        Icon(Context c) { super(c); }
-+
-+        void setBitmap(Bitmap b) { bitmap = b; invalidate(); }
-+        void setLetter(String name) { letter = name.isEmpty() ? "?" : name.substring(0, 1).toUpperCase(); invalidate(); }
-+        void setProgress(float p) { progress = p; invalidate(); }
-+
-+        @Override protected void onDraw(Canvas c) {
-+            float w = getWidth(), h = getHeight(), r = Math.min(w, h) * 0.2237f;
-+            box.set(0, 0, w, h);
-+            clip.reset();
-+            clip.addRoundRect(box, r, r, Path.Direction.CW);
-+            c.save();
-+            c.clipPath(clip);
-+            if (bitmap != null) {
-+                c.drawBitmap(bitmap, null, box, paint);
-+            } else {
-+                paint.setColor(0xFFD1D1D6);
-+                c.drawRect(box, paint);
-+                paint.setColor(0xFFFFFFFF);
-+                paint.setTextAlign(Paint.Align.CENTER);
-+                paint.setTypeface(Typeface.DEFAULT_BOLD);
-+                paint.setTextSize(h * 0.5f);
-+                c.drawText(letter, w / 2, h / 2 + h * 0.18f, paint);
-+            }
-+            if (progress >= 0f) {
-+                // Like the Home Screen's: the part still to come is dimmed, a pie that shrinks.
-+                paint.setColor(0x99000000);
-+                float sweep = 360f * (1f - Math.max(0f, Math.min(1f, progress)));
-+                RectF big = new RectF(-w * 0.2f, -h * 0.2f, w * 1.2f, h * 1.2f);
-+                c.drawArc(big, -90f + 360f - sweep, sweep, true, paint);
-+            }
-+            c.restore();
-+        }
-+    }
-+
-+    /** GET as a pill; a circle with a ring while it downloads, as on iPadOS. */
-+    static final class Get extends View {
-+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-+        private final RectF box = new RectF();
-+        private String label = "GET";
-+        private float progress = -1f;      // -1: the pill; 0..1 the ring; 2: working, no size known
-+        private long spun;
-+
-+        Get(Context c) { super(c); }
-+
-+        void setLabel(String s) { label = s; progress = -1f; invalidate(); }
-+        void setProgress(float p) { progress = p; invalidate(); }
-+
-+        @Override protected void onDraw(Canvas c) {
-+            float w = getWidth(), h = getHeight(), d = getResources().getDisplayMetrics().density;
-+            if (progress < 0f) {
-+                paint.setStyle(Paint.Style.FILL);
-+                paint.setColor(0xFFE9E9EF);
-+                box.set(0, 0, w, h);
-+                c.drawRoundRect(box, h / 2, h / 2, paint);
-+                paint.setColor(0xFF007AFF);
-+                paint.setTextAlign(Paint.Align.CENTER);
-+                paint.setTypeface(Typeface.DEFAULT_BOLD);
-+                paint.setTextSize(14 * d);
-+                c.drawText(label, w / 2, h / 2 + 5 * d, paint);
-+                return;
-+            }
-+            float size = Math.min(w, h) - 4 * d, cx = w / 2, cy = h / 2;
-+            box.set(cx - size / 2, cy - size / 2, cx + size / 2, cy + size / 2);
-+            paint.setStyle(Paint.Style.STROKE);
-+            paint.setStrokeWidth(2.5f * d);
-+            paint.setColor(0xFFD1D1D6);
-+            c.drawOval(box, paint);
-+            paint.setColor(0xFF007AFF);
-+            paint.setStrokeCap(Paint.Cap.ROUND);
-+            if (progress <= 1f) {
-+                c.drawArc(box, -90f, 360f * progress, false, paint);
-+            } else {
-+                spun = (spun + 12) % 360;
-+                c.drawArc(box, spun, 90f, false, paint);
-+                postInvalidateOnAnimation();
-+            }
-+            paint.setStyle(Paint.Style.FILL);
-+            float q = size * 0.14f;  // the stop square
-+            c.drawRoundRect(new RectF(cx - q, cy - q, cx + q, cy + q), 2 * d, 2 * d, paint);
-+        }
-+    }
-+}
 diff --git a/bridge-stub/main.m b/bridge-stub/main.m
 new file mode 100644
-index 0000000..5729164
+index 0000000..e3a4ab3
 --- /dev/null
 +++ b/bridge-stub/main.m
-@@ -0,0 +1,73 @@
+@@ -0,0 +1,80 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
-+// Step 1 test piece: a stub iPadOS app standing in for one Android app.
-+// Info.plist must carry the key IDAndroidPackage (e.g. "com.roblox.client").
-+// Build with the iOS SDK for arm64e, like the other guest programs.
++// A stub iPadOS app standing in for one Android app. StoreBackend writes its Info.plist (the
++// key IDAndroidPackage, e.g. "com.roblox.client"; the scene class StubScene) and icon.
++// Built by scripts/build-appstore.sh with the iOS SDK.
 +#import <UIKit/UIKit.h>
 +#include <arpa/inet.h>
 +#include <netinet/in.h>
@@ -1338,29 +1698,36 @@ index 0000000..5729164
 +}
 +
 +@interface StubDelegate : UIResponder <UIApplicationDelegate>
++@end
++@implementation StubDelegate
++@end
++
++// The scene the stub's Info.plist names (StubScene): a black screen, and the Android app is
++// asked for each time the icon is tapped.
++@interface StubScene : UIResponder <UIWindowSceneDelegate>
 +@property(strong, nonatomic) UIWindow *window;
 +@end
 +
-+@implementation StubDelegate
++@implementation StubScene
 +
-+- (BOOL)application:(UIApplication *)application
-+    didFinishLaunchingWithOptions:(NSDictionary *)options {
-+    self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
++- (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)options {
++    self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
 +    UIViewController *vc = [UIViewController new];
 +    vc.view.backgroundColor = UIColor.blackColor;
 +    self.window.rootViewController = vc;
 +    [self.window makeKeyAndVisible];
-+    return YES;
 +}
 +
 +// Runs on first launch and every time the icon is tapped again.
-+- (void)applicationDidBecomeActive:(UIApplication *)application {
++- (void)sceneDidBecomeActive:(UIScene *)scene {
 +    NSString *pkg = NSBundle.mainBundle.infoDictionary[@"IDAndroidPackage"];
 +    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
 +        BOOL ok = SendLaunch(pkg);
 +        NSLog(@"[idbridge] launch %@ -> %@", pkg, ok ? @"OK" : @"FAILED");
 +    });
 +}
++
++- (void)sceneDidDisconnect:(UIScene *)scene { self.window = nil; }
 +
 +@end
 +
@@ -1369,8 +1736,577 @@ index 0000000..5729164
 +        return UIApplicationMain(argc, argv, nil, NSStringFromClass([StubDelegate class]));
 +    }
 +}
+diff --git a/guest/appstore/Info.plist b/guest/appstore/Info.plist
+new file mode 100644
+index 0000000..8756f43
+--- /dev/null
++++ b/guest/appstore/Info.plist
+@@ -0,0 +1,49 @@
++<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
++<plist version="1.0"><dict>
++  <key>CFBundleIdentifier</key><string>dev.idroid.appstore</string>
++  <key>CFBundleExecutable</key><string>GuestAppStore</string>
++  <key>CFBundleName</key><string>App Store</string>
++  <key>CFBundleDisplayName</key><string>App Store</string>
++  <key>CFBundlePackageType</key><string>APPL</string>
++  <key>CFBundleVersion</key><string>1</string>
++  <key>CFBundleShortVersionString</key><string>1.0</string>
++  <key>CFBundleDevelopmentRegion</key><string>en</string>
++  <key>CFBundleLocalizations</key><array><string>en</string><string>ar</string></array>
++  <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
++  <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
++  <key>MinimumOSVersion</key><string>16.0</string>
++  <key>LSRequiresIPhoneOS</key><true/>
++  <key>UILaunchScreen</key><dict/>
++  <key>UIRequiresFullScreen</key><false/>
++  <key>UISupportedInterfaceOrientations</key><array>
++    <string>UIInterfaceOrientationPortrait</string>
++    <string>UIInterfaceOrientationLandscapeLeft</string>
++    <string>UIInterfaceOrientationLandscapeRight</string>
++  </array>
++  <key>UISupportedInterfaceOrientations~ipad</key><array>
++    <string>UIInterfaceOrientationPortrait</string>
++    <string>UIInterfaceOrientationPortraitUpsideDown</string>
++    <string>UIInterfaceOrientationLandscapeLeft</string>
++    <string>UIInterfaceOrientationLandscapeRight</string>
++  </array>
++  <key>NSAppTransportSecurity</key><dict>
++    <key>NSAllowsLocalNetworking</key><true/>
++  </dict>
++  <key>CFBundleIcons</key><dict><key>CFBundlePrimaryIcon</key><dict>
++    <key>CFBundleIconName</key><string>AppIcon</string>
++    <key>CFBundleIconFiles</key><array><string>AppIcon60x60</string></array>
++  </dict></dict>
++  <key>CFBundleIcons~ipad</key><dict><key>CFBundlePrimaryIcon</key><dict>
++    <key>CFBundleIconName</key><string>AppIcon</string>
++    <key>CFBundleIconFiles</key><array><string>AppIcon60x60</string><string>AppIcon76x76</string><string>AppIcon83.5x83.5</string></array>
++  </dict></dict>
++  <key>UIApplicationSceneManifest</key><dict>
++    <key>UIApplicationSupportsMultipleScenes</key><false/>
++    <key>UISceneConfigurations</key><dict>
++      <key>UIWindowSceneSessionRoleApplication</key><array><dict>
++        <key>UISceneConfigurationName</key><string>Default</string>
++        <key>UISceneDelegateClassName</key><string>StoreScene</string>
++      </dict></array>
++    </dict>
++  </dict>
++</dict></plist>
+diff --git a/guest/appstore/main.m b/guest/appstore/main.m
+new file mode 100644
+index 0000000..f944f42
+--- /dev/null
++++ b/guest/appstore/main.m
+@@ -0,0 +1,508 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// The App Store of this project, a UIKit app that runs inside iPadOS (scripts/build-appstore.sh).
++// It lists apps from the Android app's bridge (127.0.0.1:27050, BridgeServer / StoreBackend):
++// Apple's public iTunes Search API merged with store/catalog.json. GET asks the bridge to
++// install; the circle follows /status. It talks to nothing of Apple's but through the bridge.
++#import <UIKit/UIKit.h>
++#import <objc/runtime.h>
++
++#define BRIDGE @"http://127.0.0.1:27050"
++
++@interface LSApplicationWorkspace : NSObject
+++ (instancetype)defaultWorkspace;
++- (BOOL)openApplicationWithBundleID:(NSString *)identifier;
++@end
++
++static NSString *L(NSString *en, NSString *ar) {
++  return [NSLocale.preferredLanguages.firstObject hasPrefix:@"ar"] ? ar : en;
++}
++static CGRect Flip(CGRect r, CGFloat width, UIView *v) {
++  if (v.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionRightToLeft)
++    r.origin.x = width - r.origin.x - r.size.width;
++  return r;
++}
++static UIWindow *gWindow;
++
++#pragma mark - Network
++
++@interface Net : NSObject
+++ (void)get:(NSString *)path query:(NSDictionary *)query done:(void (^)(NSDictionary *json, NSString *error))done;
++@end
++@implementation Net
+++ (void)get:(NSString *)path query:(NSDictionary *)query done:(void (^)(NSDictionary *, NSString *))done {
++  NSURLComponents *c = [NSURLComponents componentsWithString:BRIDGE];
++  c.path = path;
++  NSMutableArray *items = [NSMutableArray array];
++  for (NSString *k in query) [items addObject:[NSURLQueryItem queryItemWithName:k value:[query[k] description]]];
++  if (items.count) c.queryItems = items;
++  NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:c.URL];
++  req.timeoutInterval = 30;
++  [[NSURLSession.sharedSession dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *r, NSError *e) {
++    NSDictionary *json = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
++    NSString *err = nil;
++    if (![json isKindOfClass:NSDictionary.class]) { json = nil; err = e.localizedDescription ?: @"no answer"; }
++    else if ([json[@"ok"] isEqual:@NO]) err = json[@"error"] ?: @"error";
++    dispatch_async(dispatch_get_main_queue(), ^{ done(err ? nil : json, err); });
++  }] resume];
++}
++@end
++
++#pragma mark - Images
++
++static NSCache *Images(void) {
++  static NSCache *cache; static dispatch_once_t once;
++  dispatch_once(&once, ^{ cache = [NSCache new]; cache.countLimit = 200; });
++  return cache;
++}
++static const void *kURLKey = &kURLKey;
++@interface UIImageView (Remote)
++- (void)loadURL:(NSString *)url;
++@end
++@implementation UIImageView (Remote)
++- (void)loadURL:(NSString *)url {
++  self.image = nil;
++  objc_setAssociatedObject(self, kURLKey, url, OBJC_ASSOCIATION_COPY_NONATOMIC);
++  if (!url.length) return;
++  UIImage *hit = [Images() objectForKey:url];
++  if (hit) { self.image = hit; return; }
++  NSURL *u = [NSURL URLWithString:url];
++  if (!u) return;
++  __weak UIImageView *weak = self;
++  [[NSURLSession.sharedSession dataTaskWithURL:u completionHandler:^(NSData *data, NSURLResponse *r, NSError *e) {
++    UIImage *img = data ? [UIImage imageWithData:data] : nil;
++    if (!img) return;
++    [Images() setObject:img forKey:url];
++    dispatch_async(dispatch_get_main_queue(), ^{
++      UIImageView *me = weak;
++      if (me && [objc_getAssociatedObject(me, kURLKey) isEqual:url]) me.image = img;
++    });
++  }] resume];
++}
++@end
++
++#pragma mark - Store state
++
++static NSString *const StoreChanged = @"StoreChanged";
++
++@interface Store : NSObject
++@property(nonatomic, strong) NSDictionary *sections;
++@property(nonatomic, copy) NSString *error;
++@property(nonatomic) BOOL loading;
+++ (instancetype)shared;
++- (void)reload;
++- (NSArray *)apps:(NSString *)key;
++- (NSDictionary *)stateOf:(NSDictionary *)app;
++- (void)get:(NSDictionary *)app;
++- (void)open:(NSDictionary *)app;
++@end
++
++@implementation Store {
++  NSMutableDictionary *_over;   // bundle -> {state, progress}: what the bridge reported since the list was read
++  NSTimer *_poll;
++}
+++ (instancetype)shared { static Store *s; static dispatch_once_t o; dispatch_once(&o, ^{ s = [Store new]; }); return s; }
++- (instancetype)init { if ((self = [super init])) _over = [NSMutableDictionary dictionary]; return self; }
++- (void)changed { [NSNotificationCenter.defaultCenter postNotificationName:StoreChanged object:nil]; }
++
++- (void)reload {
++  self.loading = YES; self.error = nil; [self changed];
++  [Net get:@"/featured" query:nil done:^(NSDictionary *json, NSString *err) {
++    self.loading = NO;
++    if (json) self.sections = json[@"sections"]; else self.error = err;
++    [self changed];
++  }];
++}
++- (NSArray *)apps:(NSString *)key { return self.sections[key] ?: @[]; }
++- (NSDictionary *)stateOf:(NSDictionary *)app {
++  NSDictionary *o = _over[app[@"bundle"]];
++  return o ?: @{@"state": app[@"state"] ?: @"get", @"progress": app[@"progress"] ?: @0};
++}
++
++- (void)alert:(NSString *)title message:(NSString *)message {
++  UIAlertController *a = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
++  [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
++  UIViewController *top = gWindow.rootViewController;
++  while (top.presentedViewController) top = top.presentedViewController;
++  [top presentViewController:a animated:YES completion:nil];
++}
++
++- (void)get:(NSDictionary *)app {
++  NSString *bundle = app[@"bundle"];
++  if (!bundle.length || [[self stateOf:app][@"state"] isEqual:@"busy"]) return;
++  _over[bundle] = @{@"state": @"busy", @"progress": @0};
++  [self changed];
++  [Net get:@"/install" query:@{@"bundle": bundle, @"name": app[@"name"] ?: @"", @"icon": app[@"icon"] ?: @""}
++      done:^(NSDictionary *json, NSString *err) {
++    if (err) { [self->_over removeObjectForKey:bundle]; [self changed]; [self alert:app[@"name"] message:err]; return; }
++    [self startPolling];
++  }];
++}
++
++- (void)startPolling {
++  if (_poll) return;
++  _poll = [NSTimer scheduledTimerWithTimeInterval:0.8 repeats:YES block:^(NSTimer *t) { [self tick]; }];
++}
++- (void)tick {
++  BOOL any = NO;
++  for (NSString *bundle in [_over.allKeys copy]) {
++    if (![_over[bundle][@"state"] isEqual:@"busy"]) continue;
++    any = YES;
++    [Net get:@"/status" query:@{@"bundle": bundle} done:^(NSDictionary *json, NSString *err) {
++      if (err) return;   // the next tick asks again
++      NSString *state = json[@"state"];
++      if ([state isEqual:@"busy"]) self->_over[bundle] = @{@"state": @"busy", @"progress": json[@"progress"] ?: @0};
++      else if ([state isEqual:@"done"]) self->_over[bundle] = @{@"state": @"installed", @"progress": @1};
++      else {
++        [self->_over removeObjectForKey:bundle];
++        if ([state isEqual:@"external"])
++          [self alert:L(@"Google Play", @"Google Play") message:L(@"Finish getting the app in Google Play.", @"أكمل تحميل التطبيق من Google Play.")];
++        else if ([state isEqual:@"error"]) [self alert:L(@"Could not get the app", @"تعذر تحميل التطبيق") message:json[@"message"] ?: @""];
++      }
++      [self changed];
++    }];
++  }
++  if (!any) { [_poll invalidate]; _poll = nil; }
++}
++
++- (void)open:(NSDictionary *)app {
++  NSString *ident = app[@"open"] ?: app[@"bundle"];
++  LSApplicationWorkspace *w = [NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace];
++  if (![w openApplicationWithBundleID:ident])
++    [self alert:app[@"name"] message:L(@"The app is not on the Home Screen yet.", @"التطبيق لم يظهر في الشاشة الرئيسية بعد.")];
++}
++@end
++
++#pragma mark - GET button
++
++@interface GetButton : UIControl
++- (void)setState:(NSString *)state progress:(float)progress;
++@end
++@implementation GetButton {
++  UILabel *_label; CAShapeLayer *_track, *_ring, *_stop; NSString *_state;
++}
++- (instancetype)initWithFrame:(CGRect)f {
++  if ((self = [super initWithFrame:f])) {
++    self.backgroundColor = [UIColor colorWithRed:0.47 green:0.47 blue:0.52 alpha:0.18];
++    _label = [UILabel new];
++    _label.font = [UIFont systemFontOfSize:15 weight:UIFontWeightBold];
++    _label.textColor = UIColor.systemBlueColor;
++    _label.textAlignment = NSTextAlignmentCenter;
++    [self addSubview:_label];
++    _track = [CAShapeLayer layer]; _ring = [CAShapeLayer layer]; _stop = [CAShapeLayer layer];
++    for (CAShapeLayer *l in @[_track, _ring]) { l.fillColor = nil; l.lineWidth = 2.5; [self.layer addSublayer:l]; }
++    _track.strokeColor = [UIColor colorWithWhite:0.6 alpha:0.35].CGColor;
++    _ring.strokeColor = UIColor.systemBlueColor.CGColor;
++    _ring.lineCap = kCALineCapRound;
++    _stop.fillColor = UIColor.systemBlueColor.CGColor;
++    [self.layer addSublayer:_stop];
++  }
++  return self;
++}
++- (void)layoutSubviews {
++  [super layoutSubviews];
++  _label.frame = self.bounds;
++  CGFloat d = MIN(self.bounds.size.height, 28) - 2;
++  CGPoint c = CGPointMake(CGRectGetMidX(self.bounds), CGRectGetMidY(self.bounds));
++  UIBezierPath *circle = [UIBezierPath bezierPathWithArcCenter:c radius:d / 2 startAngle:-M_PI_2 endAngle:M_PI * 1.5 clockwise:YES];
++  _track.path = circle.CGPath; _ring.path = circle.CGPath;
++  _ring.frame = _track.frame = self.bounds;
++  _ring.frame = self.bounds;
++  CGFloat q = d * 0.16;
++  _stop.path = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(c.x - q, c.y - q, q * 2, q * 2) cornerRadius:2].CGPath;
++  [self setState:_state ?: @"get" progress:_ring.strokeEnd];
++}
++- (void)setState:(NSString *)state progress:(float)progress {
++  _state = state;
++  BOOL busy = [state isEqual:@"busy"];
++  _label.hidden = busy;
++  _track.hidden = _ring.hidden = _stop.hidden = !busy;
++  self.backgroundColor = busy ? UIColor.clearColor : [UIColor colorWithRed:0.47 green:0.47 blue:0.52 alpha:0.18];
++  self.layer.cornerRadius = self.bounds.size.height / 2;
++  _label.text = [state isEqual:@"installed"] ? L(@"OPEN", @"فتح") : L(@"GET", @"احصل");
++  _ring.strokeEnd = MAX(0.05f, MIN(1.f, progress));
++  if (busy && progress < 0.02) {
++    if (![_ring animationForKey:@"spin"]) {
++      CABasicAnimation *a = [CABasicAnimation animationWithKeyPath:@"transform.rotation.z"];
++      a.toValue = @(M_PI * 2); a.duration = 1; a.repeatCount = HUGE_VALF;
++      [_ring addAnimation:a forKey:@"spin"];
++    }
++  } else [_ring removeAnimationForKey:@"spin"];
++}
++@end
++
++#pragma mark - Cells
++
++static NSString *Stars(NSDictionary *app) {
++  double r = [app[@"rating"] doubleValue]; long n = [app[@"ratings"] longValue];
++  if (r <= 0) return @"";
++  int full = (int)round(r);
++  NSMutableString *s = [NSMutableString string];
++  for (int i = 0; i < 5; i++) [s appendString:i < full ? @"★" : @"☆"];
++  if (n >= 1000000) [s appendFormat:@" %.1fM", n / 1e6]; else if (n >= 1000) [s appendFormat:@" %.1fK", n / 1e3];
++  else if (n > 0) [s appendFormat:@" %ld", n];
++  return s;
++}
++
++@interface BaseCell : UICollectionViewCell
++@property(nonatomic, strong) NSDictionary *app;
++@property(nonatomic, strong) GetButton *get;
++- (void)configure:(NSDictionary *)app;
++- (void)refreshState;
++@end
++@implementation BaseCell
++- (instancetype)initWithFrame:(CGRect)f {
++  if ((self = [super initWithFrame:f])) {
++    _get = [[GetButton alloc] initWithFrame:CGRectMake(0, 0, 78, 30)];
++    [_get addTarget:self action:@selector(tapped) forControlEvents:UIControlEventTouchUpInside];
++    self.contentView.layer.cornerRadius = 20; self.contentView.layer.cornerCurve = kCACornerCurveContinuous;
++    self.contentView.clipsToBounds = YES;
++  }
++  return self;
++}
++- (void)tapped {
++  NSDictionary *s = [Store.shared stateOf:self.app];
++  if ([s[@"state"] isEqual:@"installed"]) [Store.shared open:self.app];
++  else [Store.shared get:self.app];
++}
++- (void)refreshState {
++  NSDictionary *s = [Store.shared stateOf:self.app];
++  [self.get setState:s[@"state"] progress:[s[@"progress"] floatValue]];
++}
++- (void)configure:(NSDictionary *)app { self.app = app; [self refreshState]; }
++@end
++
++@interface AppCell : BaseCell
++@end
++@implementation AppCell {
++  UIImageView *_icon; UILabel *_title, *_sub, *_stars; UIScrollView *_shots;
++}
++- (instancetype)initWithFrame:(CGRect)f {
++  if ((self = [super initWithFrame:f])) {
++    self.contentView.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
++    _icon = [UIImageView new]; _icon.layer.cornerRadius = 16; _icon.layer.cornerCurve = kCACornerCurveContinuous;
++    _icon.clipsToBounds = YES; _icon.backgroundColor = UIColor.tertiarySystemFillColor;
++    _title = [UILabel new]; _title.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
++    _sub = [UILabel new]; _sub.font = [UIFont systemFontOfSize:13]; _sub.textColor = UIColor.secondaryLabelColor;
++    _stars = [UILabel new]; _stars.font = [UIFont systemFontOfSize:12]; _stars.textColor = UIColor.systemOrangeColor;
++    _shots = [UIScrollView new]; _shots.showsHorizontalScrollIndicator = NO;
++    _shots.semanticContentAttribute = UISemanticContentAttributeForceLeftToRight;
++    for (UIView *v in @[_icon, _title, _sub, _stars, _shots, self.get]) [self.contentView addSubview:v];
++  }
++  return self;
++}
++- (void)configure:(NSDictionary *)app {
++  [super configure:app];
++  [_icon loadURL:app[@"icon"]];
++  _title.text = app[@"name"]; _sub.text = app[@"subtitle"]; _stars.text = Stars(app);
++  for (UIView *v in [_shots.subviews copy]) [v removeFromSuperview];
++  NSArray *urls = app[@"screenshots"];
++  for (NSUInteger i = 0; i < MIN(urls.count, 5); i++) {
++    UIImageView *v = [UIImageView new]; v.contentMode = UIViewContentModeScaleAspectFill; v.clipsToBounds = YES;
++    v.layer.cornerRadius = 12; v.layer.cornerCurve = kCACornerCurveContinuous;
++    v.layer.borderWidth = 0.5; v.layer.borderColor = [UIColor colorWithWhite:0.5 alpha:0.3].CGColor;
++    v.backgroundColor = UIColor.tertiarySystemFillColor;
++    [v loadURL:urls[i]]; [_shots addSubview:v];
++  }
++  [self setNeedsLayout];
++}
++- (void)layoutSubviews {
++  [super layoutSubviews];
++  CGFloat w = self.contentView.bounds.size.width, h = self.contentView.bounds.size.height;
++  _icon.frame = Flip(CGRectMake(16, 16, 72, 72), w, self);
++  CGFloat tx = 104, tw = w - tx - 16 - 78 - 12;
++  _title.frame = Flip(CGRectMake(tx, 18, tw, 22), w, self);
++  _sub.frame = Flip(CGRectMake(tx, 41, tw, 18), w, self);
++  _stars.frame = Flip(CGRectMake(tx, 62, tw, 16), w, self);
++  self.get.frame = Flip(CGRectMake(w - 16 - 78, 37, 78, 30), w, self);
++  CGFloat top = 104, sh = MAX(0, h - top - 16);
++  _shots.frame = CGRectMake(0, top, w, sh);
++  CGFloat x = 16;
++  for (UIView *v in _shots.subviews) { v.frame = CGRectMake(x, 0, sh * 0.62, sh); x += sh * 0.62 + 10; }
++  _shots.contentSize = CGSizeMake(x + 6, sh);
++}
++@end
++
++@interface HeroCell : BaseCell
++@end
++@implementation HeroCell {
++  UIImageView *_art; CAGradientLayer *_shade; UILabel *_kicker, *_title, *_sub;
++}
++- (instancetype)initWithFrame:(CGRect)f {
++  if ((self = [super initWithFrame:f])) {
++    self.contentView.backgroundColor = UIColor.systemGray5Color;
++    _art = [UIImageView new]; _art.contentMode = UIViewContentModeScaleAspectFill; _art.clipsToBounds = YES;
++    _shade = [CAGradientLayer layer];
++    _shade.colors = @[(id)[UIColor colorWithWhite:0 alpha:0].CGColor, (id)[UIColor colorWithWhite:0 alpha:0.72].CGColor];
++    _kicker = [UILabel new]; _kicker.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
++    _kicker.textColor = [UIColor colorWithWhite:1 alpha:0.8];
++    _title = [UILabel new]; _title.font = [UIFont systemFontOfSize:28 weight:UIFontWeightBold]; _title.textColor = UIColor.whiteColor;
++    _sub = [UILabel new]; _sub.font = [UIFont systemFontOfSize:14]; _sub.textColor = [UIColor colorWithWhite:1 alpha:0.85];
++    [self.contentView addSubview:_art];
++    [self.contentView.layer addSublayer:_shade];
++    for (UIView *v in @[_kicker, _title, _sub, self.get]) [self.contentView addSubview:v];
++  }
++  return self;
++}
++- (void)configure:(NSDictionary *)app {
++  [super configure:app];
++  NSArray *shots = app[@"screenshots"];
++  [_art loadURL:shots.count ? shots[0] : app[@"icon"]];
++  _kicker.text = [app[@"subtitle"] uppercaseString]; _title.text = app[@"name"]; _sub.text = Stars(app);
++}
++- (void)layoutSubviews {
++  [super layoutSubviews];
++  CGFloat w = self.contentView.bounds.size.width, h = self.contentView.bounds.size.height;
++  _art.frame = self.contentView.bounds;
++  _shade.frame = CGRectMake(0, h * 0.35, w, h * 0.65);
++  _kicker.frame = Flip(CGRectMake(20, h - 104, w - 40, 16), w, self);
++  _title.frame = Flip(CGRectMake(20, h - 86, w - 40, 34), w, self);
++  _sub.frame = Flip(CGRectMake(20, h - 48, w - 140, 20), w, self);
++  self.get.frame = Flip(CGRectMake(w - 20 - 78, h - 52, 78, 30), w, self);
++}
++@end
++
++#pragma mark - Feed
++
++@interface FeedVC : UIViewController <UICollectionViewDataSource, UICollectionViewDelegateFlowLayout, UISearchResultsUpdating>
++@property(nonatomic, copy) NSString *key;      // today | games | apps | search
++@property(nonatomic) BOOL hero;
++@end
++@implementation FeedVC {
++  UICollectionView *_grid; UILabel *_note; UIButton *_retry; NSArray *_found; NSTimer *_debounce;
++}
++- (void)viewDidLoad {
++  [super viewDidLoad];
++  self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
++  UICollectionViewFlowLayout *layout = [UICollectionViewFlowLayout new];
++  layout.minimumLineSpacing = 16; layout.minimumInteritemSpacing = 16;
++  layout.sectionInset = UIEdgeInsetsMake(8, 20, 24, 20);
++  _grid = [[UICollectionView alloc] initWithFrame:self.view.bounds collectionViewLayout:layout];
++  _grid.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
++  _grid.backgroundColor = UIColor.clearColor;
++  _grid.dataSource = self; _grid.delegate = self; _grid.alwaysBounceVertical = YES;
++  [_grid registerClass:AppCell.class forCellWithReuseIdentifier:@"app"];
++  [_grid registerClass:HeroCell.class forCellWithReuseIdentifier:@"hero"];
++  UIRefreshControl *rc = [UIRefreshControl new];
++  [rc addTarget:self action:@selector(pull:) forControlEvents:UIControlEventValueChanged];
++  if (![self.key isEqual:@"search"]) _grid.refreshControl = rc;
++  [self.view addSubview:_grid];
++  _note = [UILabel new]; _note.numberOfLines = 0; _note.textAlignment = NSTextAlignmentCenter;
++  _note.textColor = UIColor.secondaryLabelColor; _note.font = [UIFont systemFontOfSize:16];
++  [self.view addSubview:_note];
++  _retry = [UIButton buttonWithType:UIButtonTypeSystem];
++  [_retry setTitle:L(@"Try again", @"حاول مرة أخرى") forState:UIControlStateNormal];
++  [_retry addTarget:self action:@selector(pull:) forControlEvents:UIControlEventTouchUpInside];
++  [self.view addSubview:_retry];
++  [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(storeChanged) name:StoreChanged object:nil];
++  if ([self.key isEqual:@"search"]) {
++    UISearchController *sc = [[UISearchController alloc] initWithSearchResultsController:nil];
++    sc.searchResultsUpdater = self; sc.obscuresBackgroundDuringPresentation = NO;
++    sc.searchBar.placeholder = L(@"Games, Apps and More", @"الألعاب والتطبيقات والمزيد");
++    self.navigationItem.searchController = sc; self.navigationItem.hidesSearchBarWhenScrolling = NO;
++    self.definesPresentationContext = YES;
++  }
++  [self storeChanged];
++}
++- (void)pull:(id)sender {
++  [Store.shared reload];
++  if ([sender isKindOfClass:UIRefreshControl.class]) [(UIRefreshControl *)sender endRefreshing];
++}
++- (NSArray *)items {
++  return [self.key isEqual:@"search"] ? (_found ?: @[]) : [Store.shared apps:self.key];
++}
++- (void)storeChanged {
++  BOOL search = [self.key isEqual:@"search"];
++  NSString *note = nil;
++  if (!search && ![self items].count) {
++    if (Store.shared.loading) note = L(@"Loading…", @"جارٍ التحميل…");
++    else if (Store.shared.error) note = [L(@"Can't reach the Android side of iDroid.\n", @"تعذر الاتصال بجانب أندرويد.\n") stringByAppendingString:Store.shared.error];
++    else note = L(@"Nothing here yet.", @"لا شيء هنا بعد.");
++  }
++  _note.text = note; _note.hidden = note == nil;
++  _retry.hidden = !(note && Store.shared.error && !Store.shared.loading);
++  [self.view setNeedsLayout];
++  // The list is read again only when it changed; a progress tick only repaints what is on screen.
++  NSUInteger count = [self items].count;
++  if ((NSInteger)count != [_grid numberOfItemsInSection:0]) [_grid reloadData];
++  else for (BaseCell *c in _grid.visibleCells) {
++    NSIndexPath *ip = [_grid indexPathForCell:c];
++    NSArray *items = [self items];
++    if (ip && ip.item < items.count) {
++      if (![c.app[@"bundle"] isEqual:items[ip.item][@"bundle"]]) [c configure:items[ip.item]]; else [c refreshState];
++    }
++  }
++}
++- (void)viewDidLayoutSubviews {
++  [super viewDidLayoutSubviews];
++  _note.frame = CGRectMake(40, self.view.bounds.size.height / 2 - 70, self.view.bounds.size.width - 80, 90);
++  _retry.frame = CGRectMake(self.view.bounds.size.width / 2 - 80, CGRectGetMaxY(_note.frame) + 4, 160, 40);
++}
++- (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)c {
++  [super viewWillTransitionToSize:size withTransitionCoordinator:c];
++  [_grid.collectionViewLayout invalidateLayout];
++}
++- (void)updateSearchResultsForSearchController:(UISearchController *)sc {
++  NSString *q = [sc.searchBar.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
++  [_debounce invalidate];
++  if (!q.length) { _found = @[]; [self storeChanged]; return; }
++  _debounce = [NSTimer scheduledTimerWithTimeInterval:0.45 repeats:NO block:^(NSTimer *t) {
++    [Net get:@"/search" query:@{@"q": q} done:^(NSDictionary *json, NSString *err) {
++      self->_found = json[@"apps"] ?: @[]; [self storeChanged];
++    }];
++  }];
++}
++- (NSInteger)collectionView:(UICollectionView *)v numberOfItemsInSection:(NSInteger)s { return [self items].count; }
++- (UICollectionViewCell *)collectionView:(UICollectionView *)v cellForItemAtIndexPath:(NSIndexPath *)ip {
++  BaseCell *c = [v dequeueReusableCellWithReuseIdentifier:self.hero ? @"hero" : @"app" forIndexPath:ip];
++  [c configure:[self items][ip.item]];
++  return c;
++}
++- (CGSize)collectionView:(UICollectionView *)v layout:(UICollectionViewLayout *)l sizeForItemAtIndexPath:(NSIndexPath *)ip {
++  CGFloat w = v.bounds.size.width - 40;
++  int cols = self.hero ? (w > 900 ? 2 : 1) : (w > 1100 ? 3 : (w > 700 ? 2 : 1));
++  CGFloat cw = floor((w - 16 * (cols - 1)) / cols);
++  return CGSizeMake(cw, self.hero ? MIN(cw * 0.72, 460) : 390);
++}
++@end
++
++#pragma mark - App
++
++@interface StoreScene : UIResponder <UIWindowSceneDelegate>
++@property(nonatomic, strong) UIWindow *window;
++@end
++@implementation StoreScene
++static UINavigationController *Tab(NSString *key, NSString *title, NSString *symbol, BOOL hero) {
++  FeedVC *vc = [FeedVC new]; vc.key = key; vc.hero = hero; vc.title = title;
++  UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
++  nav.navigationBar.prefersLargeTitles = YES;
++  nav.tabBarItem = [[UITabBarItem alloc] initWithTitle:title image:[UIImage systemImageNamed:symbol] tag:0];
++  return nav;
++}
++- (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)options {
++  UITabBarController *tabs = [UITabBarController new];
++  tabs.viewControllers = @[Tab(@"today", L(@"Today", @"اليوم"), @"doc.richtext", YES),
++                           Tab(@"games", L(@"Games", @"الألعاب"), @"gamecontroller", NO),
++                           Tab(@"apps", L(@"Apps", @"التطبيقات"), @"square.stack.3d.up", NO),
++                           Tab(@"search", L(@"Search", @"بحث"), @"magnifyingglass", NO)];
++  UITabBarAppearance *ap = [UITabBarAppearance new];
++  [ap configureWithDefaultBackground];
++  ap.backgroundEffect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterial];
++  tabs.tabBar.standardAppearance = ap; tabs.tabBar.scrollEdgeAppearance = ap;
++  self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
++  self.window.rootViewController = tabs;
++  [self.window makeKeyAndVisible];
++  gWindow = self.window;
++  [Store.shared reload];
++}
++- (void)sceneDidBecomeActive:(UIScene *)scene { if (!Store.shared.sections) [Store.shared reload]; }
++- (void)sceneDidDisconnect:(UIScene *)scene { self.window = nil; }
++@end
++
++@interface StoreDelegate : UIResponder <UIApplicationDelegate>
++@end
++@implementation StoreDelegate
++@end
++
++int main(int argc, char **argv) {
++  @autoreleasepool { return UIApplicationMain(argc, argv, nil, NSStringFromClass(StoreDelegate.class)); }
++}
 diff --git a/scripts/build-apk.sh b/scripts/build-apk.sh
-index 8917b64..0b1a81d 100755
+index 8917b64..0621146 100755
 --- a/scripts/build-apk.sh
 +++ b/scripts/build-apk.sh
 @@ -39,6 +39,13 @@ D8="$(tool "$BT/d8")"
@@ -1381,35 +2317,70 @@ index 8917b64..0b1a81d 100755
 +# its APK is signed with that repository's key, which only it can update.
 +if [ -n "$GITHUB_REPOSITORY" ]; then
 +  sed -i "s#\"tiann/iDroid\"#\"$GITHUB_REPOSITORY\"#" app/src/dev/idroid/panel/UpdateCheck.java
-+  # ...and the store reads the catalog of that repository.
-+  sed -i "s#\"tiann/iDroid\"#\"$GITHUB_REPOSITORY\"#" app/src/dev/idroid/panel/StoreActivity.java
++  # ...and the store's bridge reads the catalog of that repository.
++  sed -i "s#\"tiann/iDroid\"#\"$GITHUB_REPOSITORY\"#" app/src/dev/idroid/panel/StoreBackend.java
 +fi
  rm -rf "$O" && mkdir -p "$O/classes" "$O/dex" "$O/gen"
  "$BT/aapt2" compile --dir app/res -o "$O/res.zip"
  "$BT/aapt2" link --debug-mode -o "$O/base.apk" -I "$JAR" --manifest app/AndroidManifest.xml --java "$O/gen" \
-@@ -177,6 +184,13 @@ if [ -f build/guest-dns/idroid-dns-mac ]; then
+@@ -177,6 +184,18 @@ if [ -f build/guest-dns/idroid-dns-mac ]; then
  else
    echo "build-apk.sh: no build/guest-dns/idroid-dns-mac"
  fi
-+# Compile the iPadOS Android-Bridge Stub binary if present
-+if [ -f bridge-stub/main.m ] && command -v xcrun >/dev/null 2>&1; then
++# This project's App Store (runs inside iPadOS) and the stub app, built on a Mac by
++# scripts/build-appstore.sh; an APK built without them has no store and keeps the built-in one.
++if [ -d build/guest-appstore/Payload/GuestAppStore.app ]; then
++  mkdir -p "$O/assets/appstore"
++  cp -R build/guest-appstore/Payload "$O/assets/appstore/"
++  (cd "$O" && zip -q -r base.apk assets/appstore)
++fi
++if [ -f build/guest-appstore/bridge-stub/bridge-stub ]; then
 +  mkdir -p "$O/assets/bridge-stub"
-+  xcrun --sdk iphoneos clang -arch arm64 -O2 -fobjc-arc -framework UIKit -framework Foundation \
-+    bridge-stub/main.m -o "$O/assets/bridge-stub/bridge-stub"
++  cp build/guest-appstore/bridge-stub/bridge-stub "$O/assets/bridge-stub/"
 +  (cd "$O" && zip -q -r base.apk assets/bridge-stub)
 +fi
  if [ -d build/guest-installer/share ]; then
    mkdir -p "$O/assets/share"
    cp -R build/guest-installer/share/Payload "$O/assets/share/"
+diff --git a/scripts/build-appstore.sh b/scripts/build-appstore.sh
+new file mode 100755
+index 0000000..26a95fe
+--- /dev/null
++++ b/scripts/build-appstore.sh
+@@ -0,0 +1,24 @@
++#!/bin/sh
++# SPDX-License-Identifier: GPL-3.0-or-later
++
++# Builds the App Store that runs inside iPadOS (guest/appstore) and the stub app that stands in
++# for an Android app (bridge-stub), with the iOS SDK, as the other scripts/build-*.sh do (a Mac,
++# xcrun: GitHub's `xcode-27` runner builds it in the APK workflow). Into
++#   build/guest-appstore/Payload/GuestAppStore.app   (the app, ad hoc signed)
++#   build/guest-appstore/bridge-stub/bridge-stub     (the stub's program, ad hoc signed)
++# which build-apk.sh puts into the APK's assets, and the app puts into the guest (StoreGuest,
++# StoreBackend).
++set -e
++cd "$(dirname "$0")/.."
++O=build/guest-appstore
++rm -rf "$O"
++app="$O/Payload/GuestAppStore.app"
++mkdir -p "$app" "$O/bridge-stub"
++xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O1 -Wall -fobjc-arc \
++  -framework Foundation -framework UIKit guest/appstore/main.m -o "$app/GuestAppStore"
++cp guest/appstore/Info.plist "$app/Info.plist"
++codesign -f -s - "$app"
++xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O1 -Wall -fobjc-arc \
++  -framework Foundation -framework UIKit bridge-stub/main.m -o "$O/bridge-stub/bridge-stub"
++codesign -f -s - "$O/bridge-stub/bridge-stub"
++ls -l "$app/GuestAppStore" "$O/bridge-stub/bridge-stub"
 diff --git a/store/README.md b/store/README.md
 new file mode 100644
-index 0000000..e1755bd
+index 0000000..f3171b2
 --- /dev/null
 +++ b/store/README.md
-@@ -0,0 +1,20 @@
+@@ -0,0 +1,22 @@
 +# The store's catalog
 +
-+`catalog.json` is the list the Store app reads (from this repository's `main` branch, at
++`catalog.json` is the list the App Store inside iPadOS (guest/appstore) reads through the Android app's bridge (from this repository's `main` branch, at
 +`store/catalog.json`). Edit it on GitHub: the store picks the change up the next time it opens,
 +without a new build.
 +
@@ -1418,6 +2389,7 @@ index 0000000..e1755bd
 +| field | meaning |
 +| --- | --- |
 +| `id` | a short unique name (letters, digits, `-`, `_`) |
++| `bundle` | the app's iOS bundle identifier: its App Store listing (icon, screenshots, rating) is read from Apple's public iTunes Search API |
 +| `name`, `subtitle` | what the list shows |
 +| `icon` | `https://` link to a PNG |
 +| `ipa`, `ipaSha256` | `https://` link to an **unencrypted** `.ipa` (and its SHA-256, optional): runs inside iPadOS |
@@ -1425,20 +2397,46 @@ index 0000000..e1755bd
 +| `package` | the Android package name, to show OPEN once it is installed |
 +| `play` | the Play Store package name: GET opens its page there |
 +
-+GET picks by itself, in this order: IPA (if it is not encrypted by the App Store) → APK → Play
-+Store page. Only add files you have the right to distribute.
++GET picks by itself: an IPA the App Store did not encrypt is installed inside iPadOS; otherwise the
++Android app is used: a stub app with the app's icon is put on iPadOS's Home Screen, and the APK is
++downloaded and installed (Android asks to confirm) or its Play Store page is opened. Only add files you have the right to distribute.
 diff --git a/store/catalog.json b/store/catalog.json
 new file mode 100644
-index 0000000..356be61
+index 0000000..e789076
 --- /dev/null
 +++ b/store/catalog.json
-@@ -0,0 +1,9 @@
+@@ -0,0 +1,34 @@
 +{
 +  "apps": [
-+    { "id": "roblox",  "name": "Roblox",  "subtitle": "Android", "play": "com.roblox.client" },
-+    { "id": "discord", "name": "Discord", "subtitle": "Android", "play": "com.discord" },
-+    { "id": "whatsapp", "name": "WhatsApp", "subtitle": "Android", "play": "com.whatsapp" },
-+    { "id": "spotify", "name": "Spotify", "subtitle": "Android", "play": "com.spotify.music" },
-+    { "id": "youtube", "name": "YouTube", "subtitle": "Android", "play": "com.google.android.youtube" }
++    {
++      "id": "roblox",
++      "name": "Roblox",
++      "bundle": "com.roblox.robloxmobile",
++      "play": "com.roblox.client"
++    },
++    {
++      "id": "discord",
++      "name": "Discord",
++      "bundle": "com.hammerandchisel.discord",
++      "play": "com.discord"
++    },
++    {
++      "id": "whatsapp",
++      "name": "WhatsApp",
++      "bundle": "net.whatsapp.WhatsApp",
++      "play": "com.whatsapp"
++    },
++    {
++      "id": "spotify",
++      "name": "Spotify",
++      "bundle": "com.spotify.client",
++      "play": "com.spotify.music"
++    },
++    {
++      "id": "youtube",
++      "name": "YouTube",
++      "bundle": "com.google.ios.youtube",
++      "play": "com.google.android.youtube"
++    }
 +  ]
 +}

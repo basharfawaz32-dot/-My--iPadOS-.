@@ -43,8 +43,8 @@ command -v zip >/dev/null || { echo "build-apk.sh: no zip: it packs the APK (ins
 # its APK is signed with that repository's key, which only it can update.
 if [ -n "$GITHUB_REPOSITORY" ]; then
   sed -i "s#\"tiann/iDroid\"#\"$GITHUB_REPOSITORY\"#" app/src/dev/idroid/panel/UpdateCheck.java
-  # ...and the store reads the catalog of that repository.
-  sed -i "s#\"tiann/iDroid\"#\"$GITHUB_REPOSITORY\"#" app/src/dev/idroid/panel/StoreActivity.java
+  # ...and the store's bridge reads the catalog of that repository.
+  sed -i "s#\"tiann/iDroid\"#\"$GITHUB_REPOSITORY\"#" app/src/dev/idroid/panel/StoreBackend.java
 fi
 rm -rf "$O" && mkdir -p "$O/classes" "$O/dex" "$O/gen"
 "$BT/aapt2" compile --dir app/res -o "$O/res.zip"
@@ -184,11 +184,16 @@ if [ -f build/guest-dns/idroid-dns-mac ]; then
 else
   echo "build-apk.sh: no build/guest-dns/idroid-dns-mac"
 fi
-# Compile the iPadOS Android-Bridge Stub binary if present
-if [ -f bridge-stub/main.m ] && command -v xcrun >/dev/null 2>&1; then
+# This project's App Store (runs inside iPadOS) and the stub app, built on a Mac by
+# scripts/build-appstore.sh; an APK built without them has no store and keeps the built-in one.
+if [ -d build/guest-appstore/Payload/GuestAppStore.app ]; then
+  mkdir -p "$O/assets/appstore"
+  cp -R build/guest-appstore/Payload "$O/assets/appstore/"
+  (cd "$O" && zip -q -r base.apk assets/appstore)
+fi
+if [ -f build/guest-appstore/bridge-stub/bridge-stub ]; then
   mkdir -p "$O/assets/bridge-stub"
-  xcrun --sdk iphoneos clang -arch arm64 -O2 -fobjc-arc -framework UIKit -framework Foundation \
-    bridge-stub/main.m -o "$O/assets/bridge-stub/bridge-stub"
+  cp build/guest-appstore/bridge-stub/bridge-stub "$O/assets/bridge-stub/"
   (cd "$O" && zip -q -r base.apk assets/bridge-stub)
 fi
 if [ -d build/guest-installer/share ]; then

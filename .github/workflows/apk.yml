@@ -69,7 +69,7 @@ jobs:
         run: |
           INPUTS=$(git ls-files -s -- guest site/idroid-logo.svg scripts/build-camera.sh \
             scripts/build-audio.sh scripts/build-installer.sh scripts/build-dns.sh \
-            scripts/build-location.sh \
+            scripts/build-location.sh scripts/build-appstore.sh bridge-stub \
             scripts/build-gpu.sh gpu/env.sh gpu/sources.lock gpu/patches/reims-vgpu gpu/bundle)
           [ -n "$INPUTS" ]
           echo "key=ios-xcode-${XCODE_VERSION}-$(printf '%s\n' "$INPUTS" | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
@@ -111,6 +111,11 @@ jobs:
           scripts/build-installer.sh
           scripts/build-dns.sh
           scripts/build-location.sh
+      # This project's App Store and the stub app: a failure here leaves them out of the APK
+      # (and the built-in App Store as it is), it does not stop the build.
+      - name: App Store and stub app
+        run: |
+          scripts/build-appstore.sh || { echo "::warning::the App Store app did not build; the APK goes without it"; rm -rf build/guest-appstore; }
       - name: Metal bundles
         if: steps.bundle.outputs.cache-hit != 'true'
         run: |
@@ -121,8 +126,10 @@ jobs:
       - name: Pack
         run: |
           mkdir -p build/ios
+          EXTRA=""
+          [ -d build/guest-appstore ] && EXTRA="guest-appstore"
           tar -cf build/ios/ios.tar -C build camera guest-audio guest-audio-mac guest-installer guest-dns \
-            guest-location \
+            guest-location $EXTRA \
             gpu/bundle/reims-graphics.bundle gpu/bundle-watch/reims-graphics.bundle \
             gpu/bundle-mac/reims-graphics.bundle
           ls -l build/ios
