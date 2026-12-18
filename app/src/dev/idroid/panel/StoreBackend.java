@@ -100,29 +100,39 @@ public final class StoreBackend {
 
     // ---- listings ----
 
-    private static synchronized String featured(Context c) throws Exception {
+    private static final Object featuredLock = new Object();
+
+    // Not synchronized on the class: the helpers it starts read the catalog (also synchronized),
+    // and would wait for the lock it holds while it waits for them.
+    private static String featured(Context c) throws Exception {
         long now = System.currentTimeMillis();
-        if (featuredJson != null && now - featuredAt < FEATURED_TTL) return withStates(c, featuredJson);
+        synchronized (featuredLock) {
+            if (featuredJson != null && now - featuredAt < FEATURED_TTL) return withStates(c, featuredJson);
+        }
         List<StoreCatalog.App> catalog = catalog(c);
         List<Future<JSONObject>> lookups = new ArrayList<>();
         for (StoreCatalog.App a : catalog) lookups.add(pool.submit(() -> listing(c, a)));
         JSONArray today = new JSONArray();
         for (Future<JSONObject> f : lookups) today.put(f.get());
-        Future<JSONArray> games = pool.submit(() -> itunes(c, "games", 20, "Game"));
-        Future<JSONArray> apps = pool.submit(() -> itunes(c, "productivity", 20, null));
+        Future<JSONArray> games = pool.submit(() -> itunes(catalog, "games", 20, "Game"));
+        Future<JSONArray> apps = pool.submit(() -> itunes(catalog, "productivity", 20, null));
         JSONObject sections = new JSONObject().put("today", today)
                 .put("games", games.get()).put("apps", apps.get());
-        featuredJson = new JSONObject().put("ok", true).put("sections", sections).toString();
-        featuredAt = now;
-        return withStates(c, featuredJson);
+        String json = new JSONObject().put("ok", true).put("sections", sections).toString();
+        synchronized (featuredLock) {
+            featuredJson = json;
+            featuredAt = now;
+        }
+        return withStates(c, json);
     }
 
     private static String search(Context c, String term) throws Exception {
         if (term == null || term.trim().isEmpty()) return new JSONObject().put("ok", true).put("apps", new JSONArray()).toString();
-        JSONArray found = itunes(c, term.trim(), 25, null);
+        List<StoreCatalog.App> catalog = catalog(c);
+        JSONArray found = itunes(catalog, term.trim(), 25, null);
         String lower = term.trim().toLowerCase(Locale.ROOT);
         JSONArray out = new JSONArray();
-        for (StoreCatalog.App a : catalog(c))   // the catalog's own match first
+        for (StoreCatalog.App a : catalog)   // the catalog's own match first
             if (a.name.toLowerCase(Locale.ROOT).contains(lower)) out.put(listing(c, a));
         for (int i = 0; i < found.length(); i++) out.put(found.getJSONObject(i));
         return withStates(c, new JSONObject().put("ok", true).put("apps", out).toString());
@@ -160,11 +170,10 @@ public final class StoreBackend {
             o.put("open", stubIdentifier(a.androidPackage));
     }
 
-    private static JSONArray itunes(Context c, String term, int limit, String genreContains) throws Exception {
+    private static JSONArray itunes(List<StoreCatalog.App> catalog, String term, int limit, String genreContains) throws Exception {
         String url = "https://itunes.apple.com/search?term=" + URLEncoder.encode(term, "UTF-8")
                 + "&media=software&entity=software&limit=" + limit + "&country=" + country();
         JSONArray results = new JSONObject(text(fetch(url, 8000, 4 << 20))).getJSONArray("results");
-        List<StoreCatalog.App> catalog = catalog(c);
         JSONArray out = new JSONArray();
         for (int i = 0; i < results.length(); i++) {
             JSONObject r = results.getJSONObject(i);

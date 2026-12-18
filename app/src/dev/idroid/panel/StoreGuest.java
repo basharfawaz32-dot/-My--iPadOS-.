@@ -25,24 +25,122 @@ final class StoreGuest {
 
     private StoreGuest() { }
 
+    private static final String APPLE_ID = "com.apple.AppStore";
+    private static final String OURS_ID = "dev.idroid.appstore";
+
     /** At every boot of an iPad's system, before the guest starts; harmless to repeat. */
     static void prepare(Context c, File root) {
+        StringBuilder log = new StringBuilder();
+        File home = null;
         try {
             if (!bundled(c)) return;
             Device device = Device.current(c);
-            File home = device.home(c);
+            home = device.home(c);
             SharedPreferences prefs = c.getSharedPreferences("store", Context.MODE_PRIVATE);
             @SuppressWarnings("deprecation")
             long version = c.getPackageManager().getPackageInfo(c.getPackageName(), 0).versionCode;
-            File apple = first(root, "Applications/AppStore.app", "System/Applications/AppStore.app");
+            File apple = findApple(root, log);
             File inbox = new InstallJobs(home).inbox;
             boolean there = installed(root);
-            if ((!there || prefs.getLong("appstore_staged", -1) != version) && !pending(inbox)) {
-                if (stage(c, home, inbox, apple)) prefs.edit().putLong("appstore_staged", version).apply();
+            boolean wait = pending(inbox);
+            log.append("version=").append(version).append(" installed=").append(there)
+               .append(" pending=").append(wait).append(" staged=")
+               .append(prefs.getLong("appstore_staged", -1)).append('\n');
+            if ((!there || prefs.getLong("appstore_staged", -1) != version) && !wait) {
+                if (stage(c, home, inbox, apple, log)) prefs.edit().putLong("appstore_staged", version).apply();
+                wait = true;
             }
-            if (apple != null) hide(apple);
+            if (apple != null) {
+                try { hide(apple, log); } catch (IOException e) { log.append("hide failed: ").append(e).append('\n'); }
+            }
+            // Ours takes the place of the built-in one on the Home Screen and in the Dock.
+            if (there || wait) swapLayout(root, log);
         } catch (IOException | RuntimeException | android.content.pm.PackageManager.NameNotFoundException e) {
             Log.w(TAG, "cannot prepare the App Store", e);
+            log.append("error: ").append(e).append('\n');
+        } finally {
+            if (home != null) try {
+                Files.write(new File(home, "store-guest.log").toPath(), log.toString().getBytes("UTF-8"));
+            } catch (IOException e) {
+                Log.w(TAG, "no store log", e);
+            }
+        }
+    }
+
+    /** The built-in App Store: by its usual places first, then by looking for its identifier. */
+    private static File findApple(File root, StringBuilder log) {
+        File f = first(root, "Applications/AppStore.app", "System/Applications/AppStore.app");
+        if (f == null) {
+            String[] parents = {"Applications", "System/Applications", "private/var/containers/Bundle/Application"};
+            outer:
+            for (String parent : parents) {
+                File[] dirs = new File(root, parent).listFiles();
+                if (dirs == null) continue;
+                for (File d : dirs) {
+                    File[] cand = d.getName().endsWith(".app") ? new File[]{d} : d.listFiles();
+                    if (cand == null) continue;
+                    for (File a : cand) {
+                        File info = new File(a, "Info.plist");
+                        if (!a.getName().endsWith(".app") || !info.isFile() || info.length() > (1 << 20)) continue;
+                        try {
+                            if (contains(info, APPLE_ID)) { f = a; break outer; }
+                        } catch (IOException ignored) { }
+                    }
+                }
+            }
+        }
+        log.append("apple=").append(f == null ? "NOT FOUND" : f.getAbsolutePath()).append('\n');
+        if (f != null) {
+            File[] files = f.listFiles();
+            if (files != null) {
+                java.util.Arrays.sort(files);
+                int n = 0;
+                for (File x : files) {
+                    if (n++ >= 80) break;
+                    log.append("  ").append(x.getName()).append(' ').append(x.length()).append('\n');
+                }
+            }
+        } else {
+            for (String d : new String[]{"", "Applications", "System/Applications", "private/var/containers/Bundle/Application"}) {
+                String[] names = new File(root, d).list();
+                log.append("ls /").append(d).append(": ").append(names == null ? "-" : java.util.Arrays.toString(
+                        names.length > 40 ? java.util.Arrays.copyOf(names, 40) : names)).append('\n');
+            }
+        }
+        return f;
+    }
+
+    private static boolean contains(File f, String needle) throws IOException {
+        String text = new String(Files.readAllBytes(f.toPath()), java.nio.charset.StandardCharsets.ISO_8859_1);
+        return text.contains(needle);
+    }
+
+    /** SpringBoard's saved layout: the built-in App Store's place goes to ours. */
+    private static void swapLayout(File root, StringBuilder log) {
+        File dir = new File(root, "private/var/mobile/Library/SpringBoard");
+        File[] files = dir.listFiles();
+        log.append("springboard=").append(files == null ? "NOT FOUND " + dir : java.util.Arrays.toString(dir.list())).append('\n');
+        if (files == null) return;
+        for (File f : files) {
+            String n = f.getName();
+            if (!f.isFile() || !n.endsWith(".plist") || !n.contains("Icon") || f.length() > (4 << 20)) continue;
+            try {
+                byte[] data = Files.readAllBytes(f.toPath());
+                String text = new String(data, java.nio.charset.StandardCharsets.ISO_8859_1);
+                boolean hasApple = text.contains(APPLE_ID);
+                boolean hasOurs = text.contains(OURS_ID);
+                log.append("  ").append(n).append(" apple=").append(hasApple).append(" ours=").append(hasOurs).append('\n');
+                if (!hasApple || hasOurs) continue;
+                byte[] swapped = PlistTools.replaceString(data, APPLE_ID, OURS_ID);
+                if (swapped == null) { log.append("    cannot rewrite\n"); continue; }
+                File backup = new File(dir, n + ".orig");
+                if (!backup.exists()) Files.write(backup.toPath(), data);
+                File fresh = new File(dir, n + ".new");
+                try (FileOutputStream out = new FileOutputStream(fresh)) { out.write(swapped); }
+                log.append(fresh.renameTo(f) ? "    swapped\n" : "    rename failed\n");
+            } catch (IOException | RuntimeException e) {
+                log.append("  ").append(n).append(": ").append(e).append('\n');
+            }
         }
     }
 
@@ -79,7 +177,7 @@ final class StoreGuest {
         return false;
     }
 
-    private static boolean stage(Context c, File home, File inbox, File apple) throws IOException {
+    private static boolean stage(Context c, File home, File inbox, File apple, StringBuilder log) throws IOException {
         if (!inbox.isDirectory() && !inbox.mkdirs()) throw new IOException("no inbox");
         String id = InstallJobs.newId();
         File stage = new File(home, "store-stage/" + id);
@@ -88,17 +186,30 @@ final class StoreGuest {
             File app = new File(stage, "Payload/" + APP);
             File exe = new File(app, "GuestAppStore");
             if (!exe.setExecutable(true, false)) Log.w(TAG, "cannot make the App Store's program executable");
+            int copied = 0;
             if (apple != null) {
                 // The built-in app's icon images, so that ours looks the same as the one it replaces.
                 File[] files = apple.listFiles();
-                if (files != null) for (File f : files)
-                    if (f.isFile() && (f.getName().startsWith("AppIcon") || f.getName().equals("Assets.car")))
-                        Files.copy(f.toPath(), new File(app, f.getName()).toPath(),
-                                java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                if (files != null) for (File f : files) {
+                    String n = f.getName();
+                    if (f.isFile() && (n.startsWith("AppIcon") || n.startsWith("Icon") && n.endsWith(".png") || n.equals("Assets.car"))) {
+                        Files.copy(f.toPath(), new File(app, n).toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                        copied++;
+                        log.append("icon copied: ").append(n).append('\n');
+                    }
+                }
+            }
+            if (!new File(app, "AppIcon60x60@2x.png").isFile()) {
+                // Ours own, so that it never goes without one: blue, with the white A.
+                writeIcon(new File(app, "AppIcon60x60@2x.png"), 120);
+                writeIcon(new File(app, "AppIcon76x76@2x~ipad.png"), 152);
+                writeIcon(new File(app, "AppIcon83.5x83.5@2x~ipad.png"), 167);
+                log.append("icon: generated (copied ").append(copied).append(")\n");
             }
             if (!new File(stage, MARKER).createNewFile()) Log.w(TAG, "no marker for the staged App Store");
             if (!stage.renameTo(new File(inbox, id))) throw new IOException("cannot publish the App Store");
             Installer.wakeInstaller(inbox);
+            log.append("staged ").append(id).append('\n');
             return true;
         } finally {
             InstallJobs.deletePart(stage);
@@ -106,15 +217,36 @@ final class StoreGuest {
     }
 
     /** SBAppTags = ["hidden"] in the built-in app's Info.plist; the original is kept beside it. */
-    private static void hide(File apple) throws IOException {
+    private static void hide(File apple, StringBuilder log) throws IOException {
         File plist = new File(apple, "Info.plist");
         byte[] now = Files.readAllBytes(plist.toPath());
         byte[] tagged = PlistTools.hidden(now);
-        if (tagged == null) return;  // already tagged, or not a plist this can read
+        if (tagged == null) { log.append("hide: already tagged or unreadable\n"); return; }
         File backup = new File(apple, "Info.plist.orig");
         if (!backup.exists()) Files.write(backup.toPath(), now);
         File fresh = new File(apple, "Info.plist.new");
         try (FileOutputStream out = new FileOutputStream(fresh)) { out.write(tagged); }
         if (!fresh.renameTo(plist)) throw new IOException("cannot tag the built-in App Store");
+        log.append("hide: tagged\n");
+    }
+
+    private static void writeIcon(File out, int size) throws IOException {
+        android.graphics.Bitmap bmp = android.graphics.Bitmap.createBitmap(size, size, android.graphics.Bitmap.Config.ARGB_8888);
+        android.graphics.Canvas cv = new android.graphics.Canvas(bmp);
+        android.graphics.Paint p = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        p.setShader(new android.graphics.LinearGradient(0, 0, 0, size, 0xFF19C8FC, 0xFF1D62F0, android.graphics.Shader.TileMode.CLAMP));
+        cv.drawRect(0, 0, size, size, p);
+        p.setShader(null);
+        p.setColor(0xFFFFFFFF);
+        p.setStyle(android.graphics.Paint.Style.STROKE);
+        p.setStrokeWidth(size * 0.085f);
+        p.setStrokeCap(android.graphics.Paint.Cap.ROUND);
+        float l = size * 0.25f, r = size * 0.75f, t = size * 0.22f, b = size * 0.78f, m = size * 0.5f;
+        cv.drawLine(m, t, l, b, p);
+        cv.drawLine(m, t, r, b, p);
+        cv.drawLine(size * 0.36f, size * 0.60f, size * 0.64f, size * 0.60f, p);
+        try (FileOutputStream o = new FileOutputStream(out)) {
+            bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, o);
+        }
     }
 }

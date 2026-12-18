@@ -49,6 +49,52 @@ final class PlistTools {
         }
     }
 
+    /**
+     * `plist` with every string equal to `from` replaced by `to`, as XML; null if there is none
+     * to replace or it cannot be read. For SpringBoard's icon layout (StoreGuest).
+     */
+    static byte[] replaceString(byte[] plist, String from, String to) {
+        try {
+            String xml;
+            if (plist.length > 8 && new String(plist, 0, 6, StandardCharsets.ISO_8859_1).equals("bplist")) {
+                Object root = new Binary(plist).read();
+                int[] n = new int[1];
+                root = swap(root, from, to, n);
+                if (n[0] == 0) return null;
+                StringBuilder sb = new StringBuilder("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                        + "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                        + "<plist version=\"1.0\">\n");
+                write(sb, root);
+                sb.append("</plist>\n");
+                xml = sb.toString();
+            } else {
+                xml = new String(plist, StandardCharsets.UTF_8);
+                String a = "<string>" + esc(from) + "</string>";
+                if (!xml.contains(a)) return null;
+                xml = xml.replace(a, "<string>" + esc(to) + "</string>");
+            }
+            return xml.getBytes(StandardCharsets.UTF_8);
+        } catch (IOException | RuntimeException e) {
+            return null;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Object swap(Object o, String from, String to, int[] n) {
+        if (o instanceof Map) {
+            for (Map.Entry<Object, Object> e : ((Map<Object, Object>) o).entrySet())
+                e.setValue(swap(e.getValue(), from, to, n));
+            return o;
+        }
+        if (o instanceof List) {
+            List<Object> l = (List<Object>) o;
+            for (int i = 0; i < l.size(); i++) l.set(i, swap(l.get(i), from, to, n));
+            return o;
+        }
+        if (o instanceof String && o.equals(from)) { n[0]++; return to; }
+        return o;
+    }
+
     // ---- XML out ----
 
     private static void write(StringBuilder sb, Object o) {
