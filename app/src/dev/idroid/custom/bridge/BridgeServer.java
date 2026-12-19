@@ -125,6 +125,11 @@ public final class BridgeServer {
             Log.w(TAG, "rejected: " + pkg);
             return false;
         }
+        // As a window of iPadOS, where the stream server is running (tools/idroid-stream.sh).
+        if (dev.idroid.panel.StreamWindow.open(pkg)) {
+            Log.i(TAG, "opened " + pkg + " in a stream window");
+            return true;
+        }
         Intent i = app.getPackageManager().getLaunchIntentForPackage(pkg);
         if (i == null) {
             // Not installed (yet): its Play Store page, where the person can get it.

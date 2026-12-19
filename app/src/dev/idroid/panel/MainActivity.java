@@ -781,6 +781,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onStart() {
         super.onStart();
+        StreamWindow.host = this;  // Android apps in windows over iPadOS
         if (displayManager != null && !mac && !watch) displayManager.registerDisplayListener(displayListener, volumeHandler);
         if (orientationLock != null) orientationLock.start();
         if (panel != null && !mac && !watch) panel.syncRotation();
@@ -1054,6 +1055,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (StreamWindow.host == this) StreamWindow.host = null;
         if (visible == self) visible = null;
         self.clear();
         if (Kernel.onEnd == end) Kernel.onEnd = null;
