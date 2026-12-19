@@ -114,10 +114,13 @@ public final class StoreBackend {
         for (StoreCatalog.App a : catalog) lookups.add(pool.submit(() -> listing(c, a)));
         JSONArray today = new JSONArray();
         for (Future<JSONObject> f : lookups) today.put(f.get());
-        Future<JSONArray> games = pool.submit(() -> itunes(catalog, "games", 20, "Game"));
-        Future<JSONArray> apps = pool.submit(() -> itunes(catalog, "productivity", 20, null));
+        List<Future<JSONArray>> games = new ArrayList<>(), apps = new ArrayList<>();
+        for (String t : new String[]{"games", "action game", "puzzle game", "racing game", "strategy game"})
+            games.add(pool.submit(() -> itunes(catalog, t, 40, "Game")));
+        for (String t : new String[]{"social", "productivity", "photo video", "music", "education", "utilities"})
+            apps.add(pool.submit(() -> itunes(catalog, t, 30, null)));
         JSONObject sections = new JSONObject().put("today", today)
-                .put("games", games.get()).put("apps", apps.get());
+                .put("games", merge(games, 54)).put("apps", merge(apps, 54));
         String json = new JSONObject().put("ok", true).put("sections", sections).toString();
         synchronized (featuredLock) {
             featuredJson = json;
@@ -126,15 +129,68 @@ public final class StoreBackend {
         return withStates(c, json);
     }
 
+    /** The lists joined, one entry for each app, taken in turn from each so that the first rows are varied. */
+    private static JSONArray merge(List<Future<JSONArray>> lists, int max) throws Exception {
+        List<JSONArray> all = new ArrayList<>();
+        for (Future<JSONArray> f : lists) all.add(f.get());
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        JSONArray out = new JSONArray();
+        for (int i = 0; out.length() < max; i++) {
+            boolean any = false;
+            for (JSONArray a : all) {
+                if (i >= a.length()) continue;
+                any = true;
+                JSONObject o = a.getJSONObject(i);
+                if (seen.add(o.optString("bundle")) && out.length() < max) out.put(o);
+            }
+            if (!any) break;
+        }
+        return out;
+    }
+
+    /** Arabic names of well-known apps, as the store lists them. */
+    private static final String[][] ALIASES = {
+        {"واتساب", "whatsapp"}, {"واتس اب", "whatsapp"}, {"ديسكورد", "discord"}, {"دسكورد", "discord"},
+        {"يوتيوب", "youtube"}, {"انستقرام", "instagram"}, {"انستغرام", "instagram"}, {"سناب شات", "snapchat"},
+        {"سناب", "snapchat"}, {"تيك توك", "tiktok"}, {"تويتر", "x"}, {"فيسبوك", "facebook"}, {"ماسنجر", "messenger"},
+        {"تيليجرام", "telegram"}, {"تلقرام", "telegram"}, {"تلغرام", "telegram"}, {"روبلوكس", "roblox"},
+        {"سبوتيفاي", "spotify"}, {"انغامي", "anghami"}, {"نتفلكس", "netflix"}, {"شاهد", "shahid"},
+        {"قوقل", "google"}, {"جوجل", "google"}, {"جيميل", "gmail"}, {"خرائط", "maps"}, {"ترجمة", "translate"},
+        {"جمنيني", "gemini"}, {"شات جي بي تي", "chatgpt"}, {"زوم", "zoom"}, {"تيمز", "teams"}, {"اوبر", "uber"},
+        {"كريم", "careem"}, {"نون", "noon"}, {"امازون", "amazon"}, {"ببجي", "pubg"}, {"فورتنايت", "fortnite"},
+        {"ماين كرافت", "minecraft"}, {"كاميرا", "camera"}, {"قران", "quran"}, {"القران", "quran"}, {"صلاة", "prayer"},
+        {"بنك", "bank"}, {"ألعاب", "games"}, {"العاب", "games"}, {"لعبة", "game"}, {"تطبيقات", "apps"},
+    };
+
+    private static String latin(String term) {
+        String t = term.trim();
+        for (String[] a : ALIASES)
+            if (t.contains(a[0])) return t.replace(a[0], a[1]);
+        return t;
+    }
+
     private static String search(Context c, String term) throws Exception {
         if (term == null || term.trim().isEmpty()) return new JSONObject().put("ok", true).put("apps", new JSONArray()).toString();
         List<StoreCatalog.App> catalog = catalog(c);
-        JSONArray found = itunes(catalog, term.trim(), 25, null);
-        String lower = term.trim().toLowerCase(Locale.ROOT);
+        String mapped = latin(term);
+        JSONArray found = itunes(catalog, mapped, 25, null);
+        if (!mapped.equals(term.trim())) {   // an Arabic name: also as it was typed
+            try {
+                JSONArray more = itunes(catalog, term.trim(), 10, null);
+                for (int i = 0; i < more.length(); i++) found.put(more.getJSONObject(i));
+            } catch (Exception e) {
+                Log.i(TAG, "no results for the term as typed: " + e);
+            }
+        }
+        String lower = mapped.toLowerCase(Locale.ROOT);
+        java.util.Set<String> seen = new java.util.HashSet<>();
         JSONArray out = new JSONArray();
         for (StoreCatalog.App a : catalog)   // the catalog's own match first
-            if (a.name.toLowerCase(Locale.ROOT).contains(lower)) out.put(listing(c, a));
-        for (int i = 0; i < found.length(); i++) out.put(found.getJSONObject(i));
+            if (a.name.toLowerCase(Locale.ROOT).contains(lower) && seen.add(a.bundle != null ? a.bundle : a.id)) out.put(listing(c, a));
+        for (int i = 0; i < found.length(); i++) {
+            JSONObject o = found.getJSONObject(i);
+            if (seen.add(o.optString("bundle"))) out.put(o);
+        }
         return withStates(c, new JSONObject().put("ok", true).put("apps", out).toString());
     }
 
@@ -372,7 +428,8 @@ public final class StoreBackend {
 
         // 2. The Android app: a stub on iPadOS's Home Screen, and the app behind it.
         String pkg = app != null ? app.androidPackage : null;
-        if (pkg == null) {  // nothing known about this app: the Play Store's search for its name
+        if (pkg == null && app == null && iosReady) pkg = androidByLabel(c, name);   // already on the tablet
+        if (pkg == null) {  // nothing known about this app: the app store's search for its name
             openPlaySearch(c, name);
             t.message = "play-search";
             t.state = "external";
@@ -381,7 +438,7 @@ public final class StoreBackend {
         if (iosReady) makeStub(c, pkg, name, icon != null && !icon.isEmpty() ? icon : (app != null ? app.icon : null));
         t.progress = 0.5f;
         if (!androidInstalled(c, pkg)) {
-            if (app.apk != null) {
+            if (app != null && app.apk != null) {
                 File apk = new File(cacheDir(c), safe(bundle) + ".apk");
                 download(app.apk, apk, t, 0.95f);
                 verify(apk, app.apkSha256);
@@ -507,30 +564,67 @@ public final class StoreBackend {
         return c.getPackageManager().getLaunchIntentForPackage(pkg) != null;
     }
 
-    /** The Play Store's page for `pkg`, or the web one. Called also when a stub is tapped and the app is not there. */
-    public static void openPlay(Context c, String pkg) {
-        Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=" + pkg)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+    /** HONOR's own app market, where this tablet has it. */
+    private static final String HONOR_MARKET = "com.hihonor.appmarket";
+
+    private static boolean has(Context c, String pkg) {
+        try {
+            c.getPackageManager().getPackageInfo(pkg, 0);
+            return true;
+        } catch (android.content.pm.PackageManager.NameNotFoundException e) {
+            return false;
+        }
+    }
+
+    /** `uri` in HONOR's market if it is there, else in what handles market links (Play), else `web`. */
+    private static void openMarket(Context c, String uri, String web) {
+        Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(uri)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        if (has(c, HONOR_MARKET)) {
+            try {
+                c.startActivity(new Intent(i).setPackage(HONOR_MARKET));
+                return;
+            } catch (RuntimeException e) {
+                Log.i(TAG, "HONOR's market did not take " + uri);
+            }
+        }
         try {
             c.startActivity(i);
         } catch (RuntimeException e) {
-            c.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://play.google.com/store/apps/details?id=" + pkg))
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            c.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(web)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
         }
+    }
+
+    /** The app market's page for `pkg` (HONOR's, or Play), or the web one. Called also when a stub is tapped and the app is not there. */
+    public static void openPlay(Context c, String pkg) {
+        openMarket(c, "market://details?id=" + pkg, "https://play.google.com/store/apps/details?id=" + pkg);
     }
 
     private static void openPlaySearch(Context c, String name) {
         try {
             String q = URLEncoder.encode(name, "UTF-8");
-            try {
-                c.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("market://search?q=" + q + "&c=apps"))
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-            } catch (RuntimeException e) {
-                c.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://play.google.com/store/search?q=" + q + "&c=apps"))
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-            }
+            openMarket(c, "market://search?q=" + q + "&c=apps", "https://play.google.com/store/search?q=" + q + "&c=apps");
         } catch (java.io.UnsupportedEncodingException e) {
             Log.w(TAG, "no UTF-8", e);
         }
+    }
+
+    /** The package of an app on the tablet that is called `name` (or starts with it), or null. */
+    private static String androidByLabel(Context c, String name) {
+        if (name == null) return null;
+        String key = name.split("[:\\-\u2013\u2014|]")[0].trim().toLowerCase(Locale.ROOT);
+        if (key.length() < 3) return null;
+        android.content.pm.PackageManager pm = c.getPackageManager();
+        Intent main = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+        String partial = null;
+        for (android.content.pm.ResolveInfo r : pm.queryIntentActivities(main, 0)) {
+            String pkg = r.activityInfo.packageName;
+            if (pkg.equals(c.getPackageName())) continue;
+            String label = String.valueOf(r.loadLabel(pm)).trim().toLowerCase(Locale.ROOT);
+            if (label.equals(key)) return pkg;
+            if (partial == null && label.length() >= 4 && key.length() >= 4 && (label.startsWith(key) || key.startsWith(label)))
+                partial = pkg;
+        }
+        return partial;
     }
 
     /** Android asks the person to confirm: its own sheet, which the receiver below starts. */

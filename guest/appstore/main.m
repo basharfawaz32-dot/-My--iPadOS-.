@@ -477,7 +477,7 @@ static UILabel *Label(CGFloat size, UIFontWeight weight, UIColor *color) {
 @end
 @implementation FeedVC {
   UICollectionView *_grid; UILabel *_note; UIButton *_retry; NSArray *_found; NSTimer *_debounce;
-  NSArray<NSDictionary *> *_sections; NSString *_sig;
+  NSArray<NSDictionary *> *_sections; NSString *_sig; BOOL _typing;
 }
 - (void)viewDidLoad {
   [super viewDidLoad];
@@ -524,29 +524,48 @@ static UILabel *Label(CGFloat size, UIFontWeight weight, UIColor *color) {
   return [self.key isEqual:@"search"] ? (_found ?: @[]) : [Store.shared apps:self.key];
 }
 
-// What is on the page: Today is cards; Games and Apps have banners and lists; search, results.
+// `items` as lists of nine, each under its own title.
+static void AddLists(NSMutableArray *secs, NSArray *items, BOOL games, NSUInteger maxSections) {
+  NSArray *titles = games
+      ? @[L(@"Top Free Games", @"أفضل الألعاب المجانية"), L(@"Games We Love", @"ألعاب نحبها"), L(@"Popular Now", @"رائج الآن"),
+          L(@"New and Noteworthy", @"جديد ومميّز"), L(@"More to Explore", @"المزيد للاستكشاف")]
+      : @[L(@"Top Free Apps", @"أفضل التطبيقات المجانية"), L(@"Apps We Love", @"تطبيقات نحبها"), L(@"Popular Now", @"رائج الآن"),
+          L(@"New and Noteworthy", @"جديد ومميّز"), L(@"More to Explore", @"المزيد للاستكشاف")];
+  for (NSUInteger s = 0, i = 0; i < items.count && s < MIN(maxSections, titles.count); s++, i += 9)
+    [secs addObject:@{@"kind": @"list", @"title": titles[s], @"items": [items subarrayWithRange:NSMakeRange(i, MIN(9, items.count - i))]}];
+}
+
+// What is on the page: Today is cards and lists; Games and Apps have banners and lists; search, its
+// results, or suggestions before anything is typed.
 - (NSArray<NSDictionary *> *)buildSections {
   NSArray *items = [self items];
   NSMutableArray *secs = [NSMutableArray array];
-  if (!items.count) return secs;
+  BOOL search = [self.key isEqual:@"search"];
   if ([self.key isEqual:@"today"]) {
-    [secs addObject:@{@"kind": @"card", @"title": DateLine(), @"small": @YES, @"items": items}];
-  } else if ([self.key isEqual:@"search"]) {
-    [secs addObject:@{@"kind": @"result", @"items": items}];
+    if (items.count) [secs addObject:@{@"kind": @"card", @"title": DateLine(), @"small": @YES, @"items": items}];
+    AddLists(secs, [Store.shared apps:@"apps"], NO, 2);
+    AddLists(secs, [Store.shared apps:@"games"], YES, 2);
+  } else if (search) {
+    if (items.count) [secs addObject:@{@"kind": @"result", @"items": items}];
+    else if (!_typing) {
+      NSMutableArray *mix = [NSMutableArray array];
+      NSArray *a = [Store.shared apps:@"apps"], *g = [Store.shared apps:@"games"];
+      for (NSUInteger i = 0; i < MAX(a.count, g.count) && mix.count < 18; i++) {
+        if (i < a.count) [mix addObject:a[i]];
+        if (i < g.count) [mix addObject:g[i]];
+      }
+      for (NSUInteger i = 0; i < mix.count; i += 9)
+        [secs addObject:@{@"kind": @"list", @"title": i == 0 ? L(@"Suggested for You", @"مقترح لك") : L(@"Popular Now", @"رائج الآن"),
+                          @"items": [mix subarrayWithRange:NSMakeRange(i, MIN(9, mix.count - i))]}];
+    }
   } else {
     BOOL games = [self.key isEqual:@"games"];
     NSUInteger i = 0;
     if (items.count > 6) {
-      [secs addObject:@{@"kind": @"banner", @"items": [items subarrayWithRange:NSMakeRange(0, 3)],
-                        @"kick": L(@"FEATURED", @"مميّز")}];
+      [secs addObject:@{@"kind": @"banner", @"items": [items subarrayWithRange:NSMakeRange(0, 3)], @"kick": L(@"FEATURED", @"مميّز")}];
       i = 3;
     }
-    NSUInteger mid = MIN(items.count, i + 9), end = MIN(items.count, mid + 9);
-    [secs addObject:@{@"kind": @"list", @"title": games ? L(@"Top Free Games", @"أفضل الألعاب المجانية") : L(@"Top Free Apps", @"أفضل التطبيقات المجانية"),
-                      @"items": [items subarrayWithRange:NSMakeRange(i, mid - i)]}];
-    if (end > mid)
-      [secs addObject:@{@"kind": @"list", @"title": games ? L(@"Games We Love", @"ألعاب نحبها") : L(@"Apps We Love", @"تطبيقات نحبها"),
-                        @"items": [items subarrayWithRange:NSMakeRange(mid, end - mid)]}];
+    if (i < items.count) AddLists(secs, [items subarrayWithRange:NSMakeRange(i, items.count - i)], games, 5);
   }
   return secs;
 }
@@ -650,6 +669,7 @@ static UILabel *Label(CGFloat size, UIFontWeight weight, UIColor *color) {
 - (void)updateSearchResultsForSearchController:(UISearchController *)sc {
   NSString *q = [sc.searchBar.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
   [_debounce invalidate];
+  _typing = q.length > 0;
   if (!q.length) { _found = @[]; [self storeChanged]; return; }
   _debounce = [NSTimer scheduledTimerWithTimeInterval:0.45 repeats:NO block:^(NSTimer *t) {
     [Net get:@"/search" query:@{@"q": q} done:^(NSDictionary *json, NSString *err) {
