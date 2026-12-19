@@ -141,7 +141,7 @@ index 0000000..4efd713
 +          git push origin "HEAD:$BRANCH"
 +          git push -f origin "refs/tags/$TAG"
 diff --git a/app/AndroidManifest.xml b/app/AndroidManifest.xml
-index 73d5e8a..1fd83c5 100644
+index 73d5e8a..fd676ce 100644
 --- a/app/AndroidManifest.xml
 +++ b/app/AndroidManifest.xml
 @@ -11,6 +11,15 @@
@@ -160,6 +160,19 @@ index 73d5e8a..1fd83c5 100644
      <!-- Optional guest LAN access, requested from Settings on Android 17+. -->
      <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
      <!-- The first-run guide: the firmware's download (DownloadService) and the checks. -->
+@@ -48,6 +57,12 @@
+                 <action android:name="android.intent.action.MAIN" />
+                 <category android:name="android.intent.category.LAUNCHER" />
+             </intent-filter>
++            <!-- So that it can be chosen as the Home app (Settings > Default home app): iPadOS as the Home Screen. -->
++            <intent-filter>
++                <action android:name="android.intent.action.MAIN" />
++                <category android:name="android.intent.category.HOME" />
++                <category android:name="android.intent.category.DEFAULT" />
++            </intent-filter>
+             <!-- A long press on the app's icon: the settings. -->
+             <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />
+         </activity>
 diff --git a/app/res/anim/ios_close_enter.xml b/app/res/anim/ios_close_enter.xml
 new file mode 100644
 index 0000000..f5a09d3
