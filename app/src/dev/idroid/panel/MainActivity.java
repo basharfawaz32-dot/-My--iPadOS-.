@@ -275,6 +275,10 @@ public final class MainActivity extends Activity {
         if (hasWindowFocus()) GuestClipboard.onPanelFocus(this);
         Installer.handle(this, intent);
         handleQuickActions(intent);
+        // As the Home app: the Home button (or gesture) from anywhere lands on iPadOS's Home Screen, as on an iPad.
+        if (android.content.Intent.ACTION_MAIN.equals(intent.getAction())
+                && intent.hasCategory(android.content.Intent.CATEGORY_HOME)
+                && panel != null && !mac && !watch && panel.showsIos()) panel.home();
     }
 
     private void handleQuickActions(android.content.Intent intent) {
