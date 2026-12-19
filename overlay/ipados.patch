@@ -589,7 +589,7 @@ index 30b45bf..d9b674a 100644
      private static final String[] CRASH_DIRS = {
          "root/private/var/mobile/Library/Logs/CrashReporter", "root/private/var/root/Library/Logs/CrashReporter",
 diff --git a/app/src/dev/idroid/panel/MainActivity.java b/app/src/dev/idroid/panel/MainActivity.java
-index 1974506..db9a186 100644
+index 1974506..5ed062b 100644
 --- a/app/src/dev/idroid/panel/MainActivity.java
 +++ b/app/src/dev/idroid/panel/MainActivity.java
 @@ -193,6 +193,9 @@ public final class MainActivity extends Activity {
@@ -632,7 +632,23 @@ index 1974506..db9a186 100644
      /** The window's orientation from what the orientation lock is now (any thread). */
      private void syncRequestedOrientation() {
          if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
-@@ -766,6 +785,7 @@ public final class MainActivity extends Activity {
+@@ -700,6 +719,15 @@ public final class MainActivity extends Activity {
+     @Override
+     protected void onPause() {
+         resumed = false;
++        // The screen went off (the side button): iPadOS locks itself, as an iPad does, so that waking it shows
++        // iPadOS's own Lock Screen (the Android lock is set to None in this setup).
++        try {
++            android.os.PowerManager pm = getSystemService(android.os.PowerManager.class);
++            if (pm != null && !pm.isInteractive() && panel != null && !mac && !watch && panel.showsIos()) {
++                link.key(PanelLink.USAGE_POWER, true);
++                link.key(PanelLink.USAGE_POWER, false);
++            }
++        } catch (RuntimeException e) { android.util.Log.w("iDroid", "lock on screen off", e); }
+         returnKey.cancel();
+         if (bootHelp != null) bootHelp.hide();
+         if (performance != null) performance.stop();
+@@ -766,6 +794,7 @@ public final class MainActivity extends Activity {
      @Override
      protected void onStart() {
          super.onStart();
@@ -640,7 +656,7 @@ index 1974506..db9a186 100644
          if (displayManager != null && !mac && !watch) displayManager.registerDisplayListener(displayListener, volumeHandler);
          if (orientationLock != null) orientationLock.start();
          if (panel != null && !mac && !watch) panel.syncRotation();
-@@ -1039,6 +1059,7 @@ public final class MainActivity extends Activity {
+@@ -1039,6 +1068,7 @@ public final class MainActivity extends Activity {
  
      @Override
      protected void onDestroy() {

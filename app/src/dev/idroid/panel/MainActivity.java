@@ -719,6 +719,15 @@ public final class MainActivity extends Activity {
     @Override
     protected void onPause() {
         resumed = false;
+        // The screen went off (the side button): iPadOS locks itself, as an iPad does, so that waking it shows
+        // iPadOS's own Lock Screen (the Android lock is set to None in this setup).
+        try {
+            android.os.PowerManager pm = getSystemService(android.os.PowerManager.class);
+            if (pm != null && !pm.isInteractive() && panel != null && !mac && !watch && panel.showsIos()) {
+                link.key(PanelLink.USAGE_POWER, true);
+                link.key(PanelLink.USAGE_POWER, false);
+            }
+        } catch (RuntimeException e) { android.util.Log.w("iDroid", "lock on screen off", e); }
         returnKey.cancel();
         if (bootHelp != null) bootHelp.hide();
         if (performance != null) performance.stop();
