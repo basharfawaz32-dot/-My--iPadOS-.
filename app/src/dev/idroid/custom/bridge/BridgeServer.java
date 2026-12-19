@@ -139,10 +139,15 @@ public final class BridgeServer {
         i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         try {
             // Opens as an iPadOS app does: growing out of the icon's place over a receding Home Screen.
-            android.os.Bundle anim = android.app.ActivityOptions
-                    .makeCustomAnimation(app, dev.idroid.panel.R.anim.ios_launch_enter, dev.idroid.panel.R.anim.ios_launch_exit)
-                    .toBundle();
-            app.startActivity(i, anim);
+            android.app.ActivityOptions opts = android.app.ActivityOptions
+                    .makeCustomAnimation(app, dev.idroid.panel.R.anim.ios_launch_enter, dev.idroid.panel.R.anim.ios_launch_exit);
+            // Where the system has floating windows (enable_freeform_support, set over ADB), the app opens as
+            // a window over iPadOS, not instead of it; elsewhere the bounds are ignored and it opens full screen.
+            android.util.DisplayMetrics dm = app.getResources().getDisplayMetrics();
+            int w = Math.round(dm.widthPixels * 0.62f), h = Math.round(dm.heightPixels * 0.78f);
+            int x = (dm.widthPixels - w) / 2, y = (dm.heightPixels - h) / 2;
+            opts.setLaunchBounds(new android.graphics.Rect(x, y, x + w, y + h));
+            app.startActivity(i, opts.toBundle());
             Log.i(TAG, "launched " + pkg);
             return true;
         } catch (RuntimeException e) {
