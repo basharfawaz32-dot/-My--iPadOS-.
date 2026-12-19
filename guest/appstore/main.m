@@ -552,8 +552,7 @@ static UILabel *Label(CGFloat size, UIFontWeight weight, UIColor *color) {
 }
 
 - (NSCollectionLayoutSection *)layoutSection:(NSInteger)s width:(CGFloat)width {
-  if (s >= (NSInteger)_sections.count) return nil;
-  NSDictionary *sec = _sections[s];
+  NSDictionary *sec = s < (NSInteger)_sections.count ? _sections[s] : @{@"kind": @"list"};
   NSString *kind = sec[@"kind"];
   CGFloat w = MAX(width, 320), side = 20, gap = 16;
   NSCollectionLayoutItem *item = [NSCollectionLayoutItem itemWithLayoutSize:
@@ -663,7 +662,9 @@ static UILabel *Label(CGFloat size, UIFontWeight weight, UIColor *color) {
 - (UICollectionViewCell *)collectionView:(UICollectionView *)v cellForItemAtIndexPath:(NSIndexPath *)ip {
   NSDictionary *sec = _sections[ip.section];
   NSString *kind = sec[@"kind"];
-  BaseCell *c = [v dequeueReusableCellWithReuseIdentifier:kind forIndexPath:ip];
+  // banners are cards and lists are rows: only these three are registered
+  NSString *reuse = [kind isEqual:@"banner"] ? @"card" : ([kind isEqual:@"list"] ? @"row" : kind);
+  BaseCell *c = [v dequeueReusableCellWithReuseIdentifier:reuse forIndexPath:ip];
   if ([kind isEqual:@"card"])
     c.kicker = ip.item == 0 ? L(@"APP OF THE DAY", @"تطبيق اليوم") : L(@"GREAT TO GET", @"يستحق التجربة");
   else if ([kind isEqual:@"banner"]) c.kicker = sec[@"kick"];

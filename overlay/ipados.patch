@@ -180,6 +180,45 @@ index 0000000..6f36661
 +        android:interpolator="@android:interpolator/accelerate_quad"
 +        android:duration="280" />
 +</set>
+diff --git a/app/res/anim/ios_launch_enter.xml b/app/res/anim/ios_launch_enter.xml
+new file mode 100644
+index 0000000..2305644
+--- /dev/null
++++ b/app/res/anim/ios_launch_enter.xml
+@@ -0,0 +1,16 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- An Android app opened from its icon on iPadOS: it grows from the icon's place, a little
++     above the middle where the stub's splash holds it, to the whole screen, as iPadOS's apps do. -->
++<set xmlns:android="http://schemas.android.com/apk/res/android"
++    android:shareInterpolator="false">
++    <scale
++        android:fromXScale="0.22" android:toXScale="1.0"
++        android:fromYScale="0.22" android:toYScale="1.0"
++        android:pivotX="50%" android:pivotY="45%"
++        android:interpolator="@android:interpolator/decelerate_cubic"
++        android:duration="420" />
++    <alpha
++        android:fromAlpha="0.0" android:toAlpha="1.0"
++        android:interpolator="@android:interpolator/decelerate_quad"
++        android:duration="200" />
++</set>
+diff --git a/app/res/anim/ios_launch_exit.xml b/app/res/anim/ios_launch_exit.xml
+new file mode 100644
+index 0000000..807e2d2
+--- /dev/null
++++ b/app/res/anim/ios_launch_exit.xml
+@@ -0,0 +1,11 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- iPadOS behind an opening app: it recedes a little, as the Home Screen does. -->
++<set xmlns:android="http://schemas.android.com/apk/res/android"
++    android:shareInterpolator="false">
++    <scale
++        android:fromXScale="1.0" android:toXScale="0.94"
++        android:fromYScale="1.0" android:toYScale="0.94"
++        android:pivotX="50%" android:pivotY="45%"
++        android:interpolator="@android:interpolator/decelerate_cubic"
++        android:duration="420" />
++</set>
 diff --git a/app/res/anim/ios_open_enter.xml b/app/res/anim/ios_open_enter.xml
 new file mode 100644
 index 0000000..9277517
@@ -223,10 +262,10 @@ index 0000000..8b13789
 +
 diff --git a/app/src/dev/idroid/custom/bridge/BridgeServer.java b/app/src/dev/idroid/custom/bridge/BridgeServer.java
 new file mode 100644
-index 0000000..b12213c
+index 0000000..fa50d1f
 --- /dev/null
 +++ b/app/src/dev/idroid/custom/bridge/BridgeServer.java
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,153 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +// A loopback server inside the Android app. Two kinds of client:
 +// - a stub iPadOS app sends one line with an Android package name; the app is launched;
@@ -367,7 +406,11 @@ index 0000000..b12213c
 +        }
 +        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
 +        try {
-+            app.startActivity(i);
++            // Opens as an iPadOS app does: growing out of the icon's place over a receding Home Screen.
++            android.os.Bundle anim = android.app.ActivityOptions
++                    .makeCustomAnimation(app, dev.idroid.panel.R.anim.ios_launch_enter, dev.idroid.panel.R.anim.ios_launch_exit)
++                    .toBundle();
++            app.startActivity(i, anim);
 +            Log.i(TAG, "launched " + pkg);
 +            return true;
 +        } catch (RuntimeException e) {
@@ -2112,10 +2155,10 @@ index 0000000..8756f43
 +</dict></plist>
 diff --git a/guest/appstore/main.m b/guest/appstore/main.m
 new file mode 100644
-index 0000000..bb3427d
+index 0000000..bb10bc4
 --- /dev/null
 +++ b/guest/appstore/main.m
-@@ -0,0 +1,722 @@
+@@ -0,0 +1,723 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +// The App Store of this project, a UIKit app that runs inside iPadOS (scripts/build-appstore.sh).
 +// It lists apps from the Android app's bridge (127.0.0.1:27050, BridgeServer / StoreBackend):
@@ -2670,8 +2713,7 @@ index 0000000..bb3427d
 +}
 +
 +- (NSCollectionLayoutSection *)layoutSection:(NSInteger)s width:(CGFloat)width {
-+  if (s >= (NSInteger)_sections.count) return nil;
-+  NSDictionary *sec = _sections[s];
++  NSDictionary *sec = s < (NSInteger)_sections.count ? _sections[s] : @{@"kind": @"list"};
 +  NSString *kind = sec[@"kind"];
 +  CGFloat w = MAX(width, 320), side = 20, gap = 16;
 +  NSCollectionLayoutItem *item = [NSCollectionLayoutItem itemWithLayoutSize:
@@ -2781,7 +2823,9 @@ index 0000000..bb3427d
 +- (UICollectionViewCell *)collectionView:(UICollectionView *)v cellForItemAtIndexPath:(NSIndexPath *)ip {
 +  NSDictionary *sec = _sections[ip.section];
 +  NSString *kind = sec[@"kind"];
-+  BaseCell *c = [v dequeueReusableCellWithReuseIdentifier:kind forIndexPath:ip];
++  // banners are cards and lists are rows: only these three are registered
++  NSString *reuse = [kind isEqual:@"banner"] ? @"card" : ([kind isEqual:@"list"] ? @"row" : kind);
++  BaseCell *c = [v dequeueReusableCellWithReuseIdentifier:reuse forIndexPath:ip];
 +  if ([kind isEqual:@"card"])
 +    c.kicker = ip.item == 0 ? L(@"APP OF THE DAY", @"تطبيق اليوم") : L(@"GREAT TO GET", @"يستحق التجربة");
 +  else if ([kind isEqual:@"banner"]) c.kicker = sec[@"kick"];

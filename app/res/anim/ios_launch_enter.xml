@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- An Android app opened from its icon on iPadOS: it grows from the icon's place, a little
+     above the middle where the stub's splash holds it, to the whole screen, as iPadOS's apps do. -->
+<set xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shareInterpolator="false">
+    <scale
+        android:fromXScale="0.22" android:toXScale="1.0"
+        android:fromYScale="0.22" android:toYScale="1.0"
+        android:pivotX="50%" android:pivotY="45%"
+        android:interpolator="@android:interpolator/decelerate_cubic"
+        android:duration="420" />
+    <alpha
+        android:fromAlpha="0.0" android:toAlpha="1.0"
+        android:interpolator="@android:interpolator/decelerate_quad"
+        android:duration="200" />
+</set>

@@ -138,7 +138,11 @@ public final class BridgeServer {
         }
         i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         try {
-            app.startActivity(i);
+            // Opens as an iPadOS app does: growing out of the icon's place over a receding Home Screen.
+            android.os.Bundle anim = android.app.ActivityOptions
+                    .makeCustomAnimation(app, dev.idroid.panel.R.anim.ios_launch_enter, dev.idroid.panel.R.anim.ios_launch_exit)
+                    .toBundle();
+            app.startActivity(i, anim);
             Log.i(TAG, "launched " + pkg);
             return true;
         } catch (RuntimeException e) {
