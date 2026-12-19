@@ -35,6 +35,19 @@ index 5d2e0da..8077c1a 100644
              gpu/bundle/reims-graphics.bundle gpu/bundle-watch/reims-graphics.bundle \
              gpu/bundle-mac/reims-graphics.bundle
            ls -l build/ios
+diff --git a/.github/workflows/docker.yml b/.github/workflows/docker.yml
+index dc356ee..9d4d04b 100644
+--- a/.github/workflows/docker.yml
++++ b/.github/workflows/docker.yml
+@@ -41,6 +41,8 @@ permissions:
+ 
+ jobs:
+   build:
++    # An image name cannot start with "-", as this repository's does: nothing to build then.
++    if: ${{ !startsWith(github.event.repository.name, '-') }}
+     runs-on: ubuntu-24.04-arm
+     timeout-minutes: 30
+     permissions:
 diff --git a/.github/workflows/sync-upstream.yml b/.github/workflows/sync-upstream.yml
 new file mode 100644
 index 0000000..4efd713

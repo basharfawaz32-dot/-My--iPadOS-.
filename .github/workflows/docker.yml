@@ -41,6 +41,8 @@ permissions:
 
 jobs:
   build:
+    # An image name cannot start with "-", as this repository's does: nothing to build then.
+    if: ${{ !startsWith(github.event.repository.name, '-') }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     permissions:
