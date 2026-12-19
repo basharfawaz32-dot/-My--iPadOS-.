@@ -470,9 +470,91 @@ static UILabel *Label(CGFloat size, UIFontWeight weight, UIColor *color) {
 }
 @end
 
+#pragma mark - App page
+
+@interface DetailVC : UIViewController
+@property(nonatomic, strong) NSDictionary *app;
+@end
+@implementation DetailVC {
+  UIScrollView *_scroll, *_shots; IconView *_icon; GetButton *_get;
+  UILabel *_title, *_sub, *_meta, *_previewHdr, *_desc; NSMutableArray<UIImageView *> *_shotViews;
+}
+- (void)viewDidLoad {
+  [super viewDidLoad];
+  self.view.backgroundColor = UIColor.systemBackgroundColor;
+  self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
+  _scroll = [[UIScrollView alloc] initWithFrame:self.view.bounds];
+  _scroll.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+  _scroll.alwaysBounceVertical = YES;
+  [self.view addSubview:_scroll];
+  _icon = [IconView new]; [_icon loadURL:self.app[@"icon"]];
+  _title = Label(26, UIFontWeightBold, UIColor.labelColor); _title.numberOfLines = 2; _title.text = self.app[@"name"];
+  _sub = Label(15, UIFontWeightRegular, UIColor.secondaryLabelColor); _sub.text = self.app[@"subtitle"];
+  _meta = Label(14, UIFontWeightRegular, UIColor.secondaryLabelColor);
+  NSString *stars = Stars(self.app);
+  double r = [self.app[@"rating"] doubleValue];
+  _meta.text = r > 0 ? [NSString stringWithFormat:@"%.1f  %@", r, stars] : @"";
+  _get = [[GetButton alloc] initWithFrame:CGRectMake(0, 0, 76, 30)];
+  [_get addTarget:self action:@selector(tapped) forControlEvents:UIControlEventTouchUpInside];
+  _previewHdr = Label(22, UIFontWeightBold, UIColor.labelColor); _previewHdr.text = L(@"Preview", @"معاينة");
+  _shots = [UIScrollView new]; _shots.showsHorizontalScrollIndicator = NO;
+  _shots.semanticContentAttribute = UISemanticContentAttributeForceLeftToRight;
+  _shotViews = [NSMutableArray array];
+  NSArray *urls = self.app[@"screenshots"];
+  for (NSUInteger i = 0; i < MIN(urls.count, 10); i++) {
+    UIImageView *v = [UIImageView new]; v.contentMode = UIViewContentModeScaleAspectFill; v.clipsToBounds = YES;
+    v.layer.cornerRadius = 14; v.layer.cornerCurve = kCACornerCurveContinuous;
+    v.layer.borderWidth = 0.5; v.layer.borderColor = [UIColor colorWithWhite:0.5 alpha:0.3].CGColor;
+    v.backgroundColor = UIColor.tertiarySystemFillColor;
+    [v loadURL:urls[i]]; [_shots addSubview:v]; [_shotViews addObject:v];
+  }
+  _desc = Label(15, UIFontWeightRegular, UIColor.labelColor); _desc.numberOfLines = 0; _desc.text = self.app[@"desc"];
+  for (UIView *v in @[_icon, _title, _sub, _meta, _get, _previewHdr, _shots, _desc]) [_scroll addSubview:v];
+  _previewHdr.hidden = _shots.hidden = _shotViews.count == 0;
+  [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(refresh) name:StoreChanged object:nil];
+  [self refresh];
+}
+- (void)tapped {
+  if ([[Store.shared stateOf:self.app][@"state"] isEqual:@"installed"]) [Store.shared open:self.app];
+  else [Store.shared get:self.app];
+}
+- (void)refresh {
+  NSDictionary *s = [Store.shared stateOf:self.app];
+  [_get setState:s[@"state"] progress:[s[@"progress"] floatValue]];
+}
+- (void)viewDidLayoutSubviews {
+  [super viewDidLayoutSubviews];
+  CGFloat w = self.view.bounds.size.width, y = 16;
+  _scroll.frame = self.view.bounds;
+  _icon.frame = Flip(CGRectMake(20, y, 118, 118), w, self.view);
+  CGFloat tx = 154, tw = w - tx - 20;
+  _title.frame = Flip(CGRectMake(tx, y, tw, 60), w, self.view);
+  [_title sizeToFit];
+  _title.frame = Flip(CGRectMake(tx, y, tw, MIN(_title.frame.size.height, 64)), w, self.view);
+  _sub.frame = Flip(CGRectMake(tx, y + 66, tw, 20), w, self.view);
+  _get.frame = Flip(CGRectMake(tx, y + 118 - 30, 76, 30), w, self.view);
+  y += 118 + 14;
+  _meta.frame = Flip(CGRectMake(20, y, w - 40, 20), w, self.view);
+  y += _meta.text.length ? 36 : 12;
+  if (_shotViews.count) {
+    _previewHdr.frame = Flip(CGRectMake(20, y, w - 40, 28), w, self.view);
+    y += 38;
+    CGFloat sh = MIN(w > 900 ? 460 : 400, MAX(240, w * 0.9)), sw = sh * 0.5, x = 20;
+    _shots.frame = CGRectMake(0, y, w, sh);
+    for (UIImageView *v in _shotViews) { v.frame = CGRectMake(x, 0, sw, sh); x += sw + 12; }
+    _shots.contentSize = CGSizeMake(x + 8, sh);
+    y += sh + 20;
+  }
+  CGSize fit = [_desc sizeThatFits:CGSizeMake(w - 40, CGFLOAT_MAX)];
+  _desc.frame = Flip(CGRectMake(20, y, w - 40, fit.height), w, self.view);
+  y += fit.height + 40;
+  _scroll.contentSize = CGSizeMake(w, y);
+}
+@end
+
 #pragma mark - Feed
 
-@interface FeedVC : UIViewController <UICollectionViewDataSource, UISearchResultsUpdating>
+@interface FeedVC : UIViewController <UICollectionViewDataSource, UICollectionViewDelegate, UISearchResultsUpdating>
 @property(nonatomic, copy) NSString *key;      // today | games | apps | search
 @end
 @implementation FeedVC {
@@ -490,7 +572,7 @@ static UILabel *Label(CGFloat size, UIFontWeight weight, UIColor *color) {
   _grid = [[UICollectionView alloc] initWithFrame:self.view.bounds collectionViewLayout:layout];
   _grid.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
   _grid.backgroundColor = UIColor.clearColor;
-  _grid.dataSource = self; _grid.alwaysBounceVertical = YES;
+  _grid.dataSource = self; _grid.delegate = self; _grid.alwaysBounceVertical = YES;
   [_grid registerClass:CardCell.class forCellWithReuseIdentifier:@"card"];
   [_grid registerClass:RowCell.class forCellWithReuseIdentifier:@"row"];
   [_grid registerClass:ResultCell.class forCellWithReuseIdentifier:@"result"];
@@ -531,8 +613,9 @@ static void AddLists(NSMutableArray *secs, NSArray *items, BOOL games, NSUIntege
           L(@"New and Noteworthy", @"جديد ومميّز"), L(@"More to Explore", @"المزيد للاستكشاف")]
       : @[L(@"Top Free Apps", @"أفضل التطبيقات المجانية"), L(@"Apps We Love", @"تطبيقات نحبها"), L(@"Popular Now", @"رائج الآن"),
           L(@"New and Noteworthy", @"جديد ومميّز"), L(@"More to Explore", @"المزيد للاستكشاف")];
-  for (NSUInteger s = 0, i = 0; i < items.count && s < MIN(maxSections, titles.count); s++, i += 9)
-    [secs addObject:@{@"kind": @"list", @"title": titles[s], @"items": [items subarrayWithRange:NSMakeRange(i, MIN(9, items.count - i))]}];
+  for (NSUInteger s = 0, i = 0; i < items.count && s < maxSections; s++, i += 9)
+    [secs addObject:@{@"kind": @"list", @"title": titles[MIN(s, titles.count - 1)],
+                      @"items": [items subarrayWithRange:NSMakeRange(i, MIN(9, items.count - i))]}];
 }
 
 // What is on the page: Today is cards and lists; Games and Apps have banners and lists; search, its
@@ -542,9 +625,9 @@ static void AddLists(NSMutableArray *secs, NSArray *items, BOOL games, NSUIntege
   NSMutableArray *secs = [NSMutableArray array];
   BOOL search = [self.key isEqual:@"search"];
   if ([self.key isEqual:@"today"]) {
-    if (items.count) [secs addObject:@{@"kind": @"card", @"title": DateLine(), @"small": @YES, @"items": items}];
-    AddLists(secs, [Store.shared apps:@"apps"], NO, 2);
-    AddLists(secs, [Store.shared apps:@"games"], YES, 2);
+    if (items.count) [secs addObject:@{@"kind": @"banner", @"today": @YES, @"title": DateLine(), @"small": @YES, @"items": items}];
+    AddLists(secs, [Store.shared apps:@"apps"], NO, 4);
+    AddLists(secs, [Store.shared apps:@"games"], YES, 4);
   } else if (search) {
     if (items.count) [secs addObject:@{@"kind": @"result", @"items": items}];
     else if (!_typing) {
@@ -565,7 +648,7 @@ static void AddLists(NSMutableArray *secs, NSArray *items, BOOL games, NSUIntege
       [secs addObject:@{@"kind": @"banner", @"items": [items subarrayWithRange:NSMakeRange(0, 3)], @"kick": L(@"FEATURED", @"مميّز")}];
       i = 3;
     }
-    if (i < items.count) AddLists(secs, [items subarrayWithRange:NSMakeRange(i, items.count - i)], games, 5);
+    if (i < items.count) AddLists(secs, [items subarrayWithRange:NSMakeRange(i, items.count - i)], games, NSUIntegerMax);
   }
   return secs;
 }
@@ -592,7 +675,7 @@ static void AddLists(NSMutableArray *secs, NSArray *items, BOOL games, NSUIntege
     section.interGroupSpacing = gap;
     section.contentInsets = NSDirectionalEdgeInsetsMake(4, side, 24, side);
   } else if ([kind isEqual:@"banner"]) {
-    CGFloat gw = w > 900 ? floor((w - 2 * side - gap) / 2) : w - 2 * side - 12, gh = MIN(gw * 0.8, 420);
+    CGFloat gw = w > 900 ? floor((w - 2 * side - gap) / 2) : w - 2 * side - 12, gh = [sec[@"today"] boolValue] ? MIN(gw * 1.08, 560) : MIN(gw * 0.8, 420);
     NSCollectionLayoutGroup *g = [NSCollectionLayoutGroup horizontalGroupWithLayoutSize:
         [NSCollectionLayoutSize sizeWithWidthDimension:[NSCollectionLayoutDimension absoluteDimension:gw]
                                        heightDimension:[NSCollectionLayoutDimension absoluteDimension:gh]]
@@ -648,8 +731,10 @@ static void AddLists(NSMutableArray *secs, NSArray *items, BOOL games, NSUIntege
   }
   if (![sig isEqual:_sig]) {
     _sig = sig; _sections = secs;
-    [_grid reloadData];
-    [_grid.collectionViewLayout invalidateLayout];
+    [UIView performWithoutAnimation:^{
+      [self->_grid reloadData];
+      [self->_grid layoutIfNeeded];
+    }];
   } else for (BaseCell *c in _grid.visibleCells) {
     NSIndexPath *ip = [_grid indexPathForCell:c];
     if (!ip) continue;
@@ -677,6 +762,11 @@ static void AddLists(NSMutableArray *secs, NSArray *items, BOOL games, NSUIntege
     }];
   }];
 }
+- (void)collectionView:(UICollectionView *)v didSelectItemAtIndexPath:(NSIndexPath *)ip {
+  DetailVC *d = [DetailVC new];
+  d.app = _sections[ip.section][@"items"][ip.item];
+  [self.navigationController pushViewController:d animated:YES];
+}
 - (NSInteger)numberOfSectionsInCollectionView:(UICollectionView *)v { return _sections.count; }
 - (NSInteger)collectionView:(UICollectionView *)v numberOfItemsInSection:(NSInteger)s { return [_sections[s][@"items"] count]; }
 - (UICollectionViewCell *)collectionView:(UICollectionView *)v cellForItemAtIndexPath:(NSIndexPath *)ip {
@@ -687,7 +777,8 @@ static void AddLists(NSMutableArray *secs, NSArray *items, BOOL games, NSUIntege
   BaseCell *c = [v dequeueReusableCellWithReuseIdentifier:reuse forIndexPath:ip];
   if ([kind isEqual:@"card"])
     c.kicker = ip.item == 0 ? L(@"APP OF THE DAY", @"تطبيق اليوم") : L(@"GREAT TO GET", @"يستحق التجربة");
-  else if ([kind isEqual:@"banner"]) c.kicker = sec[@"kick"];
+  else if ([kind isEqual:@"banner"])
+    c.kicker = [sec[@"today"] boolValue] ? (ip.item == 0 ? L(@"APP OF THE DAY", @"تطبيق اليوم") : L(@"GREAT TO GET", @"يستحق التجربة")) : sec[@"kick"];
   c.last = (ip.item % 3 == 2) || ip.item == (NSInteger)[sec[@"items"] count] - 1;
   [c configure:sec[@"items"][ip.item]];
   return c;

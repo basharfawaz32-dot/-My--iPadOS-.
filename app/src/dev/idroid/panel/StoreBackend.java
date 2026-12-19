@@ -116,11 +116,11 @@ public final class StoreBackend {
         for (Future<JSONObject> f : lookups) today.put(f.get());
         List<Future<JSONArray>> games = new ArrayList<>(), apps = new ArrayList<>();
         for (String t : new String[]{"games", "action game", "puzzle game", "racing game", "strategy game"})
-            games.add(pool.submit(() -> itunes(catalog, t, 40, "Game")));
+            games.add(pool.submit(() -> itunes(catalog, t, 100, "Game")));
         for (String t : new String[]{"social", "productivity", "photo video", "music", "education", "utilities"})
-            apps.add(pool.submit(() -> itunes(catalog, t, 30, null)));
+            apps.add(pool.submit(() -> itunes(catalog, t, 60, null)));
         JSONObject sections = new JSONObject().put("today", today)
-                .put("games", merge(games, 54)).put("apps", merge(apps, 54));
+                .put("games", merge(games, 150)).put("apps", merge(apps, 150));
         String json = new JSONObject().put("ok", true).put("sections", sections).toString();
         synchronized (featuredLock) {
             featuredJson = json;
