@@ -213,20 +213,63 @@ public final class StoreBackend {
         JSONObject root = new JSONObject(json);
         SharedPreferences prefs = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         JSONObject sections = root.optJSONObject("sections");
+        List<String> plists = null;
+        for (String k : prefs.getAll().keySet())
+            if (k.startsWith("installed_")) { plists = guestPlists(c); break; }
         if (sections != null) {
             java.util.Iterator<String> keys = sections.keys();
-            while (keys.hasNext()) mark(prefs, sections.getJSONArray(keys.next()));
+            while (keys.hasNext()) mark(c, prefs, sections.getJSONArray(keys.next()), plists);
         }
-        if (root.has("apps")) mark(prefs, root.getJSONArray("apps"));
+        if (root.has("apps")) mark(c, prefs, root.getJSONArray("apps"), plists);
         return root.toString();
     }
 
-    private static void mark(SharedPreferences prefs, JSONArray apps) throws JSONException {
+    /** The Info.plists of the apps in iOS's root, as text; null where that cannot be told (no system, not started). */
+    private static List<String> guestPlists(Context c) {
+        try {
+            Device device = Device.current(c);
+            if (!device.ios() || !device.installed(c)) return null;
+            File root = new File(device.home(c), "root");
+            File[] dirs = new File(root, "private/var/containers/Bundle/Application").listFiles();
+            if (dirs == null) return null;
+            File[] waiting = new InstallJobs(device.home(c)).inbox.listFiles();
+            if (waiting != null) for (File w : waiting)
+                if (!w.getName().startsWith(".")) return null;   // an install is still on its way
+            List<String> out = new ArrayList<>();
+            for (File d : dirs) {
+                File[] apps = d.listFiles();
+                if (apps != null) for (File a : apps) {
+                    File info = new File(a, "Info.plist");
+                    if (a.getName().endsWith(".app") && info.isFile() && info.length() < (1 << 20))
+                        out.add(new String(java.nio.file.Files.readAllBytes(info.toPath()), java.nio.charset.StandardCharsets.ISO_8859_1));
+                }
+            }
+            return out;
+        } catch (IOException | RuntimeException e) {
+            return null;
+        }
+    }
+
+    /** Whether an app that was got is still on iPadOS: removing it in Settings makes GET come back. */
+    private static boolean gone(Context c, SharedPreferences prefs, String bundle, List<String> plists) {
+        if (plists == null) return false;
+        if (System.currentTimeMillis() - prefs.getLong("installedAt_" + bundle, 0) < 5 * 60 * 1000L) return false;
+        StoreCatalog.App app = find(c, bundle);
+        String stub = app != null && app.androidPackage != null ? stubIdentifier(app.androidPackage) : null;
+        for (String p : plists)
+            if (p.contains(bundle) || stub != null && p.contains(stub)) return false;
+        return true;
+    }
+
+    private static void mark(Context c, SharedPreferences prefs, JSONArray apps, List<String> plists) throws JSONException {
         for (int i = 0; i < apps.length(); i++) {
             JSONObject a = apps.getJSONObject(i);
             String bundle = a.optString("bundle");
             Task t = tasks.get(bundle);
-            String state = t != null && "busy".equals(t.state) ? "busy"
+            boolean busy = t != null && "busy".equals(t.state);
+            if (!busy && prefs.getBoolean("installed_" + bundle, false) && gone(c, prefs, bundle, plists))
+                prefs.edit().remove("installed_" + bundle).apply();
+            String state = busy ? "busy"
                     : prefs.getBoolean("installed_" + bundle, false) ? "installed" : "get";
             a.put("state", state);
             if (t != null && "busy".equals(t.state)) a.put("progress", t.progress);
@@ -311,7 +354,7 @@ public final class StoreBackend {
                 verify(file, app.ipaSha256);
                 if (!StoreIpaCheck.encrypted(file)) {
                     Installer.handleFiles(c, Collections.singletonList(Uri.fromFile(file)));
-                    prefs.edit().putBoolean("installed_" + bundle, true).apply();
+                    prefs.edit().putBoolean("installed_" + bundle, true).putLong("installedAt_" + bundle, System.currentTimeMillis()).apply();
                     t.progress = 1f;
                     t.state = "done";
                     return;
@@ -347,7 +390,7 @@ public final class StoreBackend {
                 openPlay(c, pkg);
             }
         }
-        prefs.edit().putBoolean("installed_" + bundle, true).apply();
+        prefs.edit().putBoolean("installed_" + bundle, true).putLong("installedAt_" + bundle, System.currentTimeMillis()).apply();
         t.progress = 1f;
         t.state = "done";
     }
