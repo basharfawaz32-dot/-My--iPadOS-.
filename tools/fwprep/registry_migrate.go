@@ -114,9 +114,8 @@ func maxRegistryID(v value) uint64 {
 	return uint64(maxID)
 }
 
-// Legacy local IPSW installs only have the generated registry. Replace or add the
-// battery service and add the motion sensors' and the ringer's services under AppleARMPE
-// while preserving every other registry entry.
+// Legacy local IPSW installs only have the generated registry. Refresh synthetic
+// services under AppleARMPE, preserving their IDs and all other registry entries.
 func migrateRegistry(dir string) error {
 	path := filepath.Join(dir, registryFile)
 	v, err := readRegistry(path)
@@ -137,20 +136,29 @@ func migrateRegistry(dir string) error {
 			class, _ := node.get("class")
 			name, _ := node.get("name")
 			names[name] = true
-			if class == vStr("AppleSmartBattery") {
-				entryID, _ := node.get("id")
-				id, ok := entryID.(vNum)
-				if !ok {
-					return fmt.Errorf("invalid battery registry ID")
-				}
-				services[i] = nodeValue(batteryService(&ids{uint64(id)}))
+			var replace func(*ids) *regNode
+			switch {
+			case class == vStr("AppleSmartBattery"):
+				replace = batteryService
 				battery = true
+			case name == vStr("gamepad"):
+				replace = gamepadService
+			case name == vStr("mouse"):
+				replace = mouseService
+			default:
+				continue
 			}
+			entryID, _ := node.get("id")
+			id, ok := entryID.(vNum)
+			if !ok {
+				return fmt.Errorf("invalid %v registry ID", name)
+			}
+			services[i] = nodeValue(replace(&ids{uint64(id)}))
 		}
 		if !battery {
 			services = append(services, nodeValue(batteryService(next)))
 		}
-		for _, n := range append(motionServices(&ids{}), ringerService(&ids{})) {
+		for _, n := range append(motionServices(&ids{}), ringerService(&ids{}), keyboardService(&ids{}), gamepadService(&ids{}), mouseService(&ids{}), lightService(&ids{})) {
 			if !names[vStr(n.name)] {
 				n.id = next.take()
 				services = append(services, nodeValue(n))
@@ -159,6 +167,7 @@ func migrateRegistry(dir string) error {
 		// The children key already exists on the parsed node.
 		platform.set("children", services)
 		singleFramebufferLayer(v)
+		addBacklightControl(v, next)
 		return writeRegistryAndStamp(dir, v, registryVersion)
 	}
 	return fmt.Errorf("registry has no AppleARMPE node")
@@ -202,4 +211,30 @@ func readRegistry(path string) (value, error) {
 		return nil, fmt.Errorf("invalid registry root")
 	}
 	return v, nil
+}
+
+// Old phone roots can lack the separate DeviceTree file. Their registry still
+// holds the panel properties needed by backlightService.
+func addBacklightControl(v value, next *ids) {
+	node, children, ok := registryNodes(v)
+	if !ok {
+		return
+	}
+	if name, _ := node.get("name"); name == vStr("backlight") {
+		for _, child := range children {
+			service, _, _ := registryNodes(child)
+			if class, _ := service.get("class"); class == vStr("AppleARMBacklight") {
+				return
+			}
+		}
+		props, _ := node.get("props")
+		if d, ok := props.(vDict); ok {
+			service := backlightService(&regNode{props: d}, next)
+			node.set("children", append(children, nodeValue(service)))
+		}
+		return
+	}
+	for _, child := range children {
+		addBacklightControl(child, next)
+	}
 }
